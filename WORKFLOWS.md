@@ -1,0 +1,124 @@
+# WORKFLOWS.md — Development, testing, debugging, and deployment
+
+How work moves through this repository. Rules are in `AGENTS.md`, gates in `STANDARDS.md`,
+roles in `AGENT_ROLES.md`.
+
+> **Status 2026-12-16:** the commands below are the intended interface. None exist yet;
+> they are created in M0 (tasks M0-03 to M0-09). Remove this note when `make up` and
+> `make test` work from a clean clone.
+
+## 1. Milestone pipeline
+
+Every milestone runs the same five stages. A stage hands off a file, not a chat message.
+
+| Stage | Role | Input | Output (the handoff) |
+| --- | --- | --- | --- |
+| 1. Design | `design` | Plan sections for the milestone, current `docs/API_SPEC.md` | Updated `docs/PRD.md` / `docs/API_SPEC.md`: endpoints, schemas, error codes, state tables |
+| 2. Architecture | `architect` | Stage 1 output, `DECISIONS.md` | Updated `docs/ARCHITECTURE.md`, `docs/DATA_MODEL.md`, `docs/FAILURE_MATRIX.md`; new ADRs; task breakdown confirmed in `docs/TASKS.md` |
+| 3. Development | `developer` | One task from `docs/TASKS.md` plus the stage 1–2 docs | Code, migration, unit tests; task marked ready for QA |
+| 4. QA | `qa` | The diff and the acceptance criteria — not the developer's summary | Integration/concurrency/security/failure tests, a pass/fail report with exact commands and counts |
+| 5. Deployment | `deploy` | Green QA report | Compose/CI/dashboards/benchmark updates; milestone runs from a clean clone |
+
+Then the coordinator writes the milestone report (section 7) and the user decides whether to advance.
+
+Loops: a QA failure goes back to stage 3 with the failing test. A design or contract
+problem found in stage 3 or 4 goes back to stage 1 or 2 — the developer does not patch the contract.
+
+## 2. Development loop (one task)
+
+1. Read the task in `docs/TASKS.md`, the ADRs it cites, and the files it touches.
+2. `git status`; create a branch `m<N>/<task-id>-<slug>`.
+3. Write the failing test first where the behaviour is a rule (policy, state machine, money, reservation).
+4. Implement in the right layer: domain → application → infrastructure → router.
+5. Schema change: `uv run alembic revision -m "<what>"`, write upgrade and downgrade, run both.
+6. Run the commit gate (section 3, tier 1) until green.
+7. Update docs touched by the change; add an ADR if a new choice was made.
+8. Hand to QA with: task id, branch, what changed, how to run it. No claims about correctness.
+
+## 3. Testing workflow
+
+| Tier | Command (planned) | Runs | When |
+| --- | --- | --- | --- |
+| 1. Fast | `make check` → ruff, mypy, import-linter, `pytest tests/unit tests/property` | No containers | Every commit |
+| 2. Integration | `make test-integration` → `pytest tests/integration tests/contract` | Testcontainers PostgreSQL (and Redis/Redpanda where needed) | Every PR |
+| 3. Concurrency + security | `make test-concurrency`, `make test-security` | Real PostgreSQL, many connections | Every PR that touches spending, grants, idempotency, auth, approvals |
+| 4. Failure injection | `make test-failure` | Compose stack with containers stopped/killed mid-flow | End of M5 and M6, then every milestone |
+| 5. Load | `make bench` → k6 scenarios in `load/` | Full Compose stack | End of M3, M5, M6, M9 |
+| All | `make test` | Tiers 1–3 | Milestone gate |
+
+Rules:
+
+- Concurrency tests assert the invariant from the database after the run, not from HTTP responses alone.
+- After every tier-3 and tier-4 run, execute the reconciliation query (bucket totals equal the
+  sum of reservation rows). A mismatch fails the run even if all assertions passed.
+- A flaky test is a bug. Reproduce with a fixed Hypothesis seed or a loop; never add a retry to hide it.
+- Report results as: command, passed/failed/skipped counts, duration, commit SHA.
+
+## 4. Debugging playbooks
+
+Start every investigation by getting the `correlation_id` and reading `audit_events` for it in order.
+
+**Budget bucket does not reconcile**
+1. Run the reconciliation query for the bucket; note which counter is off and by how much.
+2. List reservations for the bucket by status; look for one that changed state twice or not at all.
+3. Check audit events for that purchase request: a release and a commit for the same reservation means a missing conditional transition.
+4. Reproduce with a concurrency test before changing code.
+
+**Outbox backlog growing**
+1. `outbox_events` where `published_at IS NULL`: count, oldest `created_at`, `last_error`.
+2. Is Redpanda reachable from the publisher container? Is the publisher process running?
+3. If rows have high `attempt_count` and the same error, it is a poison event — fix the cause; do not delete the row.
+4. Business state is safe while the backlog exists; say so in the incident note.
+
+**Execution stuck in `EXECUTING`**
+1. Find the `execution_attempts` row: `attempt_count`, `last_error`, `started_at`.
+2. Ask the simulator for that `execution_id`. If it has a result, the worker died after success — re-run the worker; it must converge without a second effect.
+3. If the simulator has no record, the worker died before the call — retry is safe.
+4. Never fix by editing rows by hand; if the worker cannot recover, that is the bug.
+
+**Idempotency returns 409 unexpectedly**
+Compare the canonical request hash of both payloads. Usual causes: currency case, key ordering, or a field the client regenerates per call.
+
+**Cross-tenant test fails open**
+Treat as a release blocker. Find the query that lacks tenant scope; add the negative test before the fix.
+
+## 5. Local environment
+
+| Command (planned) | Does |
+| --- | --- |
+| `make up` / `make down` | Start/stop PostgreSQL, Redis, Redpanda, API, workers, simulator |
+| `make migrate` | `alembic upgrade head` |
+| `make seed` | `scripts/seed_demo.py` — synthetic tenant, agent, policy, credential |
+| `make logs` | Follow structured logs |
+| `make demo` | Deterministic agent end-to-end purchase (from M5/M8) |
+
+PowerShell 5.1 has no `&&`; chain with `;` or use Git Bash. Plain `python` is 3.14 on this
+machine — always go through `uv run`.
+
+## 6. Deployment pipeline
+
+**CI (every PR, from M0):** lint → types → import boundaries → unit/property → integration →
+concurrency/security → secret scan and dependency audit → build images. Any red step blocks merge.
+
+**Release (from M6):** all milestone gates green → tag (`v0.1.0` at M6) → images built from the tag.
+
+**Hosted (M9 only):** one EC2 host running Compose behind Caddy with TLS; secrets from
+SSM/secret manager, never in the repo or image; PostgreSQL backup and a restore drill that is
+actually run; smoke test of the synthetic purchase flow; rollback is redeploying the previous tag.
+Deploying and any action that costs money or is publicly visible needs the user's explicit go-ahead each time.
+
+## 7. Milestone report (plan §16)
+
+Written by the coordinator at the end of every milestone, saved as `docs/reports/M<N>.md`:
+
+1. What was implemented.
+2. Files/modules created or modified.
+3. Database migrations and constraints added.
+4. API endpoints and contracts changed.
+5. Security and concurrency considerations addressed.
+6. Exact tests/commands executed and actual results.
+7. Known limitations and remaining risks.
+8. Acceptance criteria met / not met.
+9. Next milestone proposal.
+
+Then: update `MEMORY.md` current state, add an iteration-log entry in `DECISIONS.md`, tick `docs/TASKS.md`.
