@@ -9,7 +9,7 @@ Owner: `qa`. Rules come from `AGENTS.md` (Testing), `STANDARDS.md` §4–§6, an
 | --- | --- | --- | --- | --- | --- |
 | 1. Fast | `tests/unit` (`tests/property` from M1) | Nothing | `make check` | the five lines of the `check` recipe (§2) | Every commit (G1) |
 | 2. Integration | `tests/integration` (`tests/contract` from M2) | Docker | — (planned `make test-integration`) | `uv run pytest tests/integration` | Every PR (G2) |
-| 3. Concurrency + security | `tests/concurrency`, `tests/security` | Docker (concurrency); nothing (current security tests) | — (planned `make test-concurrency`, `make test-security`) | `uv run pytest tests/concurrency` / `uv run pytest tests/security` | Every PR touching spending, grants, idempotency, auth, approvals |
+| 3. Concurrency + security | `tests/concurrency`, `tests/security` | Docker (concurrency); nothing (current security tests) | — (planned `make test-concurrency`, `make test-security`) | `uv run pytest tests/concurrency` / `uv run pytest tests/security` | Every PR touching spending, grants, idempotency, auth, approvals, or the identity schema |
 | 4. Failure injection | `tests/failure` | Compose stack | planned `make test-failure` | — | End of M5 and M6, then every milestone |
 | 5. Load | `load/` (k6) | Compose stack | planned `make bench` | — | End of M3, M5, M6, M9 |
 | All | `tests/` | Docker | `make test` | `uv run pytest tests` | Milestone gate (G3) |
@@ -85,6 +85,12 @@ Fixtures:
 
 Every test module in `tests/integration` sets `pytestmark = pytest.mark.integration`.
 
+`tests/concurrency/conftest.py` re-exports the same `postgres` and `migrator` fixtures, so the
+concurrency tier uses an identical, separately started container. `uv run pytest tests`
+therefore runs two PostgreSQL containers (512 MiB cap each) for part of the session. On a
+memory-starved Windows host this has crashed Docker Desktop (M1-03 QA, 2026-12-17: "paging file
+is too small"); running the tiers one after another avoids it.
+
 ### Requirements
 
 - Docker running and reachable by the current user (Docker Desktop on Windows and macOS,
@@ -143,6 +149,49 @@ When the role tests were written (M0-12) they were run once against a deliberate
 database (bootstrap without the PUBLIC revoke; `agentpay_app` given CREATE on the schema,
 CREATEDB, and TRUNCATE by default privilege) and failed as expected.
 
+### M1 identity schema (M1-03) and function EXECUTE (M1-14)
+
+`I` = `tests/integration/test_identity_schema.py` (developer), `Q` =
+`tests/integration/test_identity_schema_qa.py` (QA), `C` =
+`tests/concurrency/test_identity_schema_races.py` (QA). Every row runs as `agentpay_app`
+unless it says otherwise.
+
+| Guarantee | Test |
+| --- | --- |
+| SQLAlchemy metadata builds the same columns, constraints (including CHECK text), and indexes (including partial predicates) as the migration | `I::test_sqlalchemy_tables_build_the_same_catalog_as_the_migration` |
+| `alembic check` is clean at head and reports FK, nullability, index, unique, default, and type drift (it cannot see CHECKs, partial predicates, triggers, functions, or privileges; the row above and the privilege rows cover those) | `I::test_alembic_check_finds_no_difference_...`, `Q::test_alembic_check_reports_column_key_index_and_default_drift` |
+| Every CHECK constraint rejects a violating row, by constraint name; every CHECK has a case | `I::test_check_constraint_rejects_a_violating_row`, `I::test_every_check_constraint_has_a_rejection_case` |
+| Exactly the DATA_MODEL §3 columns are nullable; every other column rejects an explicit NULL, even where it has a default | `Q::test_exactly_the_data_model_columns_are_nullable`, `Q::test_every_required_column_rejects_an_explicit_null` |
+| Credential lifetime is 24 h to 8760 h in any session TimeZone, across DST | `I::test_credential_lifetime_bounds_are_exact_hours_in_any_session_timezone` (infinite timestamps: strict xfail below) |
+| Primary keys, `(issuer, subject)`, credential hash, one replacement per credential, one tenant per human are unique | `I` unique-constraint tests |
+| Tenant and agent names are unique case-insensitively, including non-ASCII letters (needs a non-C `LC_CTYPE`, asserted) | `I::test_tenant_names_are_unique_...`, `I::test_agent_names_...`, `Q::test_the_database_folds_non_ascii_case`, `Q::test_*_names_differing_only_in_non_ascii_case_collide` |
+| At most one current credential per agent; an `AGENT_REVOKED` credential stays current, so a revoked agent can never gain a new one | `I::test_an_agent_has_at_most_one_current_credential`, `I::test_a_credential_revoked_with_its_agent_still_counts_as_current`, `Q::test_a_revoked_credentials_slot_cannot_be_taken_by_a_new_current_credential` |
+| A credential (and a rotation chain) cannot reference another tenant's agent or credential | `I::test_a_credentials_tenant_must_be_its_agents_tenant`, `I::test_a_credential_can_only_replace_...`, `Q::test_a_credential_cannot_name_another_tenants_agent_in_either_column_order`, `Q::test_a_rotation_cannot_chain_onto_another_tenants_credential` |
+| Application privileges are exactly DATA_MODEL §4: no DELETE, no TRUNCATE, column-limited UPDATE; PUBLIC has nothing on any table or column | `I::test_application_role_privileges_are_exactly_data_model_section_4`, `I::test_application_role_cannot_*`, `Q::test_public_holds_no_privilege_on_any_table_or_column` |
+| Identity columns (`tenant_id`, `agent_id`, `scopes`, ...) cannot be changed by UPDATE or by `ON CONFLICT DO UPDATE` | `I::test_application_role_cannot_update_a_column_outside_its_grant`, `Q::test_the_application_cannot_move_a_credential_or_membership_to_another_tenant`, `Q::test_a_granted_column_cannot_smuggle_a_frozen_one_through_an_upsert` |
+| `audit_events` and `security_events` are append-only: UPDATE, DELETE, upsert-update, MERGE, writable CTEs, row locks, ACCESS EXCLUSIVE, TRUNCATE, rules, RLS changes, and COPY to a server file are all refused | `I::test_event_tables_are_append_only_...`, `Q::test_event_rows_cannot_be_changed_by_upsert`, `Q::test_event_rows_cannot_be_changed_locked_or_exfiltrated_to_a_file` |
+| The rows the rotation and CLI paths lock can be locked; `tenants` cannot (no UPDATE grant) | `I::test_application_role_can_lock_agent_and_credential_rows`, `Q::test_the_cli_and_rotation_paths_can_lock_their_rows`, `Q::test_tenants_cannot_be_locked_by_the_application` |
+| A revoked agent or credential cannot be reopened or rewritten, by single-row, multi-row, `UPDATE ... FROM`, or upsert; the application cannot disable the trigger (`session_replication_role`, `DISABLE TRIGGER`, `DROP`, `CREATE OR REPLACE`, `SET ROLE`) | `I::test_a_revoked_*`, `Q::test_a_multi_row_update_...`, `Q::test_an_update_from_join_...`, `Q::test_an_upsert_cannot_reopen_*`, `Q::test_the_application_role_cannot_switch_the_trigger_off` |
+| M1-14: the application role cannot execute a function or call a procedure the migrator creates, in `agentpay` or `public`, until EXECUTE is granted; the trigger still fires without it; no function is `SECURITY DEFINER`; no sequences exist | `I::test_application_role_cannot_execute_a_migrator_function_unless_granted`, `I::test_a_new_migrator_function_grants_execute_to_its_owner_only`, `I::test_nobody_but_the_owner_...`, `Q::test_the_application_role_cannot_call_a_migrator_procedure`, `Q::test_the_function_default_also_covers_schema_public`, `Q::test_the_application_role_can_still_fire_the_trigger_without_execute`, `Q::test_the_schema_has_no_sequences_and_no_security_definer_functions` |
+| Each downgrade removes what its upgrade added; downgrade to base leaves no object, privilege dependency, or default ACL behind (only bootstrap's grant on `public` and `alembic_version`) | `I::test_each_downgrade_removes_exactly_what_its_upgrade_added`, `Q::test_downgrade_to_base_leaves_no_object_privilege_or_default_behind` |
+| Under 16 concurrent `agentpay_app` transactions with no application lock, the database alone admits exactly one: current credential per agent, lock-free rotation of one credential, case-variant tenant and agent names, membership of one human; an unguarded reopen racing a revoke never leaves the agent unrevoked. Each outcome is checked by querying the database afterwards | `C` (6 tests) |
+
+Weakened-schema proof (M1-03 QA, 2026-12-17). A throwaway pytest plugin applied these as the
+superuser to the Testcontainers session database after `upgrade head`, and the named tests
+failed (31 failed in `I` + `Q`; 6 of 6 failed in `C`):
+
+| Weakening | Tests that failed |
+| --- | --- |
+| Drop `tenants_name_length` | `I` CHECK cases for it, `I::test_every_check_constraint_has_a_rejection_case`, `I` catalog comparison |
+| `GRANT DELETE ON audit_events TO agentpay_app` | `I` cannot-delete, exact-privileges, append-only; `Q` MERGE DELETE, writable-CTE DELETE, ACCESS EXCLUSIVE lock |
+| Drop trigger `agents_forbid_reopen` | `I::test_a_revoked_agent_cannot_be_reopened` (3), `Q` multi-row and upsert reopen; `C` reopen-vs-revoke race |
+| `GRANT EXECUTE` on the trigger function and the migrator's default to PUBLIC | `I` M1-14 tests (3); `Q` procedure, `public` function, no-`SECURITY DEFINER`/no-EXECUTE, trigger-without-EXECUTE |
+| Partial index narrowed to `WHERE revocation_reason IS NULL` | `I::test_a_credential_revoked_with_its_agent_still_counts_as_current`, `I` catalog comparison, `Q` revoked-slot test |
+| `GRANT UPDATE (tenant_id) ON agent_credentials` | `I` frozen-column case and exact privileges |
+| Composite credential FK replaced by `FOREIGN KEY (agent_id)` | `I::test_a_credentials_tenant_must_be_its_agents_tenant`, `I` catalog and `alembic check`; `Q` cross-tenant credential test |
+| `security_events.correlation_id` made nullable | `Q` nullable and NOT NULL tests, `I` catalog and `alembic check` |
+| Drop the one-current index, `replaces_key`, both name indexes, one-tenant-per-human; drop the agent trigger | every `C` test |
+
 ### Known defects held as strict xfails
 
 A strict xfail documents a defect that is not fixed yet. It fails the run (XPASS) as soon as
@@ -157,6 +206,11 @@ the defect is fixed, so the marker must then be removed. Current list:
 | `tests/security/test_secret_and_text_scrubbing.py::test_command_line_password_flags_are_scrubbed` | `--password S` and `--password=S` (a logged argv) keep the secret |
 | `tests/security/test_secret_and_text_scrubbing.py::test_header_and_yaml_style_lines_are_scrubbed` | unquoted `Name: value` lines (`password: S`, `X-Api-Key: S`) and cookie headers (`Cookie: sid=S`, `Set-Cookie: sid=S`) keep the secret |
 | `tests/security/test_secret_and_text_scrubbing.py::test_basic_credentials_outside_a_header_are_scrubbed` | `Basic <base64>` is scrubbed only after an `Authorization` header name |
+| `tests/integration/test_identity_schema_qa.py::test_lifetime_check_rejects_infinite_timestamps` (`infinity`, `-infinity`) | QA-M1-03-1: `agent_credentials_lifetime` accepts `created_at = expires_at = 'infinity'` (a credential that never expires) and `'-infinity'`, because `±infinity + interval` is `±infinity` and both bounds hold |
+
+On 2026-12-17 (M1-03 QA run) the seven `test_secret_and_text_scrubbing.py` entries above
+reported XPASS(strict) against the developer's uncommitted `secret.py` / `logging.py` work. They
+stay listed until that work is verified by QA and the markers are removed.
 
 Fixed and now asserted normally:
 

@@ -27,10 +27,12 @@ migrate:
 	uv run alembic upgrade head
 
 # Upgrade, full downgrade, upgrade again: every revision must have a working downgrade.
+# Then alembic check: the SQLAlchemy metadata matches the migrated database.
 migrate-check:
 	uv run alembic upgrade head
 	uv run alembic downgrade base
 	uv run alembic upgrade head
+	uv run alembic check
 
 # Needs a migrated database. Checks the application role can do DML but no DDL.
 verify-db-roles:

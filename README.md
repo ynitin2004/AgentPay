@@ -54,7 +54,7 @@ mode), and the API. Every port is published on `127.0.0.1` only.
 | `make test` | `uv run pytest tests` |
 | `make check` | `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy packages apps`, `uv run lint-imports`, `uv run pytest tests/unit` |
 | `make migrate` | `uv run alembic upgrade head` |
-| `make migrate-check` | `uv run alembic upgrade head`, then `uv run alembic downgrade base`, then `uv run alembic upgrade head` |
+| `make migrate-check` | `uv run alembic upgrade head`, then `uv run alembic downgrade base`, then `uv run alembic upgrade head`, then `uv run alembic check` (metadata matches the migrated database) |
 | `make verify-db-roles` | `uv run python scripts/verify_db_roles.py` |
 | `make ci-local` | `make check`, then `uv run bandit -r packages apps -q`, `uv run pip-audit --skip-editable` |
 

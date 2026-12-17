@@ -43,6 +43,10 @@ Date every environment fact. Delete entries that stop being true; do not append 
   `infra/postgres/bootstrap-roles.sh`, re-run it standalone or `docker compose down -v` (deletes local data).
 - Integration tests need Docker; set `AGENTPAY_TEST_REQUIRE_DOCKER=1` so a missing daemon errors instead of skipping.
 - `Settings` reads `.env` (environment variables win). Test fixtures isolate from it.
+- **Memory limit (2026-12-17):** a full `pytest tests` run starts two 512 MiB Postgres containers
+  (integration + concurrency). Two agents doing that at once exhausted the Windows paging file;
+  Docker Desktop restarted and restarted the LedgerGuard stack too. Only one agent at a time may run
+  Docker-backed tests; others run `tests/unit` and `tests/security` only.
 
 ## Assessment findings (2026-12-16)
 

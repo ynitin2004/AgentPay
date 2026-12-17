@@ -135,7 +135,7 @@ The `status` filter of `GET /v1/agents` is applied on the same index scan; a sep
 | `scopes` | `text[]` | Sorted, no duplicates (domain), ≤ 16, only scopes accepted at issue |
 | `replaces_credential_id` | `uuid` null | The credential this one rotated out |
 | `created_at` | `timestamptz` | |
-| `expires_at` | `timestamptz` | `created_at` + 1 to 365 whole days |
+| `expires_at` | `timestamptz` | `created_at` + 24 to 8760 hours (1 to 365 days of exactly 24 h) |
 | `revoked_at` | `timestamptz` null | |
 | `revocation_reason` | `text` null | `ROTATED` \| `AGENT_REVOKED`; set together with `revoked_at` |
 | `last_used_at` | `timestamptz` null | Coarse, at most one write per 60 s (§7.1) |
@@ -169,9 +169,11 @@ CREATE TABLE agentpay.agent_credentials (
       AND array_position(scopes, NULL) IS NULL
       AND scopes <@ ARRAY['purchase:create', 'purchase:read']::text[]),   -- widened by the M5 migration
   CONSTRAINT agent_credentials_not_self_replacing CHECK (replaces_credential_id <> id),
+  -- Fixed hours, not '1 day'/'365 days': timestamptz + a day interval follows the session
+  -- TimeZone and is 23 h or 25 h across a DST change; an interval of hours never varies.
   CONSTRAINT agent_credentials_lifetime CHECK (
-      expires_at >= created_at + interval '1 day'
-      AND expires_at <= created_at + interval '365 days'),
+      expires_at >= created_at + interval '24 hours'
+      AND expires_at <= created_at + interval '8760 hours'),
   CONSTRAINT agent_credentials_revocation_reason_valid CHECK (
       revocation_reason IN ('ROTATED', 'AGENT_REVOKED')),
   CONSTRAINT agent_credentials_revocation_consistent CHECK (
@@ -379,22 +381,29 @@ an unauthenticated flood writes one row per request; see §15.
 
 Column privileges (§4) already make identity columns such as `tenant_id` immutable for the
 application. The one rule they cannot express is "a revoked row stays revoked", so one trigger
-function guards both tables:
+function guards both tables. The field tests are nested under the table test: a flat
+`IF TG_TABLE_NAME = 'agents' AND OLD.status = ...` fails on `agent_credentials` rows, because
+PL/pgSQL resolves every record field an expression names before evaluating it ("record "old"
+has no field "status"").
 
 ```sql
 CREATE FUNCTION agentpay.forbid_identity_reopen() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-  IF TG_TABLE_NAME = 'agents' AND OLD.status = 'REVOKED'
-     AND (NEW.status IS DISTINCT FROM OLD.status OR NEW.revoked_at IS DISTINCT FROM OLD.revoked_at) THEN
-    RAISE EXCEPTION 'agent % is revoked', OLD.id USING ERRCODE = 'check_violation',
-          CONSTRAINT = 'agents_revoked_is_terminal';
-  END IF;
-  IF TG_TABLE_NAME = 'agent_credentials' AND OLD.revoked_at IS NOT NULL
-     AND (NEW.revoked_at IS DISTINCT FROM OLD.revoked_at
-          OR NEW.revocation_reason IS DISTINCT FROM OLD.revocation_reason) THEN
-    RAISE EXCEPTION 'credential % is revoked', OLD.id USING ERRCODE = 'check_violation',
-          CONSTRAINT = 'agent_credentials_revoked_is_terminal';
+  IF TG_TABLE_NAME = 'agents' THEN
+    IF OLD.status = 'REVOKED'
+       AND (NEW.status IS DISTINCT FROM OLD.status
+            OR NEW.revoked_at IS DISTINCT FROM OLD.revoked_at) THEN
+      RAISE EXCEPTION 'agent % is revoked', OLD.id USING ERRCODE = 'check_violation',
+            CONSTRAINT = 'agents_revoked_is_terminal';
+    END IF;
+  ELSIF TG_TABLE_NAME = 'agent_credentials' THEN
+    IF OLD.revoked_at IS NOT NULL
+       AND (NEW.revoked_at IS DISTINCT FROM OLD.revoked_at
+            OR NEW.revocation_reason IS DISTINCT FROM OLD.revocation_reason) THEN
+      RAISE EXCEPTION 'credential % is revoked', OLD.id USING ERRCODE = 'check_violation',
+            CONSTRAINT = 'agent_credentials_revoked_is_terminal';
+    END IF;
   END IF;
   RETURN NEW;
 END $$;
@@ -414,7 +423,17 @@ revoking PUBLIC EXECUTE. The migration revokes EXECUTE on it from PUBLIC explici
 
 The baseline (ADR-054) default privileges give `agentpay_app` SELECT, INSERT, UPDATE, DELETE
 on every table the migrator creates. The M1 migration narrows that per table, in the same
-revision that creates the tables, after the `CREATE TABLE` statements:
+revision that creates the tables, after the `CREATE TABLE` statements.
+
+Where each part lives (none of it is in the baseline `cc84b7d51d61`, which is already applied
+to existing databases and is not edited):
+
+- The per-table `REVOKE`/`GRANT` statements below are in revision `18bb3aa4fb5a` (M1 identity).
+- The function-EXECUTE default (M1-14) is in revision `da22c6d2308c`, which runs before it:
+  `ALTER DEFAULT PRIVILEGES FOR ROLE agentpay_migrator REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`.
+  It is the global form, without `IN SCHEMA agentpay`, because per-schema default privileges
+  can only add to the global defaults, never remove from them; the per-schema `REVOKE` would
+  be a silent no-op and every new function would still be executable by PUBLIC.
 
 ```sql
 -- No M1 use case deletes; no use case updates a tenant.
@@ -455,7 +474,8 @@ Resulting privileges of `agentpay_app`:
 TRUNCATE, REFERENCES, and TRIGGER were never granted (ADR-054). `SELECT ... FOR UPDATE`
 needs UPDATE on at least one column, which every locked table above has (`tenants` is never
 locked in M1). The migration's downgrade drops the tables; the default privileges stay as the
-baseline set them. The migration role keeps full rights as owner; append-only protects
+baseline and `da22c6d2308c` set them (downgrading `da22c6d2308c` restores PostgreSQL's
+built-in function-EXECUTE default). The migration role keeps full rights as owner; append-only protects
 against the running application, not against a migration.
 
 ---

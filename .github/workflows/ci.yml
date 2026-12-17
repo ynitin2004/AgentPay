@@ -122,6 +122,8 @@ jobs:
         run: uv run alembic downgrade base
       - name: alembic upgrade head (again)
         run: uv run alembic upgrade head
+      - name: alembic check (metadata matches the migrated database)
+        run: uv run alembic check
       - name: Verify database roles
         run: uv run python scripts/verify_db_roles.py
 
