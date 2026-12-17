@@ -86,6 +86,16 @@ class Settings(BaseSettings):
     # Readiness must answer fast; a dependency slower than this is treated as unreachable.
     readiness_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
 
+    # Agent credential hash peppers (DATA_MODEL §5.4, §13). No defaults: a process that issues
+    # or verifies credentials builds its keyring with
+    # agentpay.infrastructure.credential_keyring.credential_keyring_from_settings, which refuses
+    # to start when they are missing or weak. Alembic needs none, so they are optional here.
+    credential_pepper: SecretStr | None = None
+    credential_pepper_id: str | None = None
+    # Comma-separated key_id:pepper pairs still accepted for verification during a rotation;
+    # empty means none. Parsed and checked by credential_keyring_from_settings.
+    credential_peppers_previous: SecretStr | None = None
+
     @field_validator("redpanda_bootstrap_servers")
     @classmethod
     def _validate_brokers(cls, value: str) -> str:

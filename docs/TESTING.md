@@ -192,6 +192,83 @@ failed (31 failed in `I` + `Q`; 6 of 6 failed in `C`):
 | `security_events.correlation_id` made nullable | `Q` nullable and NOT NULL tests, `I` catalog and `alembic check` |
 | Drop the one-current index, `replaces_key`, both name indexes, one-tenant-per-human; drop the agent trigger | every `C` test |
 
+### M1 credential lifecycle (M1-04)
+
+`U` = `tests/unit/test_identity_credentials.py`, `tests/unit/test_credential_use_cases.py`,
+`tests/unit/test_credential_infrastructure.py` (developer, in-memory fakes); `UQ` =
+`tests/unit/test_credentials_qa.py`; `I4` = `tests/integration/test_credentials.py`
+(developer); `IQ` = `tests/integration/test_credentials_qa.py`; `CQ` =
+`tests/concurrency/test_credentials_races.py`. Database tests run as `agentpay_app` through the
+real use cases and the SQL Unit of Work.
+
+| Guarantee | Test |
+| --- | --- |
+| The stored hash is the specified HMAC, 32 bytes, never equal to or containing the secret, the decoded secret, or the presented credential; no row in any identity table contains the secret (text or hex) after register, rotate, authenticate, revoke | `U::test_mac_*`, `I4::test_stored_hash_is_the_keyed_mac_never_the_secret`, `IQ::test_no_row_in_any_identity_table_contains_a_secret_or_the_presented_credential` |
+| The hash depends on the credential ID: a hash copied onto another credential's row by someone who can write the table never verifies | `U::test_mac_depends_on_the_credential_id`, `I4::test_hash_depends_on_the_credential_id`, `IQ::test_a_hash_transplanted_onto_another_credential_row_never_verifies` |
+| The secret is hashed as presented: two strings that base64-decode to the same 32 bytes do not both verify | `UQ::test_secret_text_is_hashed_as_presented_not_base64_decoded` |
+| After rotation the old credential fails (`credential_rotated`) and the new one passes; a retried rotation conflicts and recovery by rotating the current credential works (F-29) | `U::test_after_rotation_*`, `I4::test_after_rotation_*`, `IQ::test_a_lost_rotation_response_is_recovered_by_rotating_the_current_credential` |
+| Parsing accepts exactly the documented pattern at fixed offsets and raises only `MalformedCredentialError` (Hypothesis, up to 700 generated cases per run); look-alike Unicode, wrong case, padding, `+`/`/`, NUL, BOM, extra underscores, unhyphenated IDs are rejected; a 16.8 MB value is rejected in under 0.5 s | `U::test_parse_*`, `UQ::test_parse_*`, `UQ::test_every_documented_value_parses_at_fixed_offsets` |
+| Unknown ID and wrong secret do the same in-process work (one MAC with the current key, one `hmac.compare_digest`); acceptance goes through `compare_digest` | `UQ::test_unknown_id_*`, `UQ::test_known_id_with_a_wrong_secret_does_the_same_work`, `UQ::test_a_correct_secret_is_accepted_through_compare_digest` |
+| No secret or pepper in any log line (JSON formatter and raw record), exception, `repr`, or audit metadata across a full flow; no hash in audit metadata in any encoding; the key-unavailable ERROR log names the credential ID only | `UQ::test_no_secret_in_any_log_line_repr_exception_or_audit_metadata`, `UQ::test_audit_metadata_carries_no_hash_in_any_encoding`, `UQ::test_key_unavailable_logs_an_error_without_the_pepper_or_secret`, `U::test_audit_rows_never_carry_the_secret` |
+| Pepper settings: missing or empty pepper or ID, malformed or repeated key IDs, weak or local-literal hosted peppers (current and previous, counted in UTF-8 bytes) all raise `CredentialPepperConfigurationError`; no message echoes a pepper; `Settings` never renders one | `U::test_*_stops_startup`, `UQ::test_*pepper*`, `UQ::test_no_configuration_error_echoes_a_pepper` |
+| `CREDENTIAL_PEPPERS_PREVIOUS` parsing: `""` means none; whitespace-only, a trailing comma, whitespace after a key ID, an upper-case or repeated key ID, a comma inside a pepper, and Unicode whitespace (U+00A0, U+3000) at a pepper's edge stop startup; line breaks before a key ID are layout; inner whitespace and colons stay in the pepper; key IDs are ASCII, 1–16 characters | `U::test_an_empty_previous_peppers_variable_means_none`, `U::test_blank_previous_entries_*`, `U::test_a_pepper_with_edge_whitespace_*`, `U::test_a_pepper_holding_the_entry_separator_*`, `UQ::test_previous_peppers_parse_to_exactly_these_keys`, `UQ::test_pepper_setting_edge_cases_stop_startup`, `UQ::test_the_longest_key_id_is_accepted` |
+| A missing pepper stops **process** startup | **Not met**: `UQ::test_the_api_process_refuses_to_start_without_a_pepper` (strict xfail QA-M1-04-1) |
+| Re-hash under the current pepper on success only; never for a wrong secret, a revoked, or an expired credential; an active credential under an unloaded key fails closed (`AuthenticationUnavailableError`, nothing written), a revoked one is `secret_unverifiable` | `U::test_success_under_an_old_key_*`, `I4::test_success_under_a_previous_pepper_*`, `UQ::test_*rehashed*`, `IQ::test_no_rehash_for_*`, `IQ::test_an_active_credential_under_an_unloaded_key_fails_closed_without_writing` |
+| `last_used_at`: at most one write per 60 s (exact boundary), never backwards (clock stepped back, and 48 concurrent writers watched by a poller), never on a revoked row, never on a rejection | `U::test_last_used_*`, `I4::test_last_used_at_*`, `UQ::test_last_used_*`, `IQ::test_last_used_at_never_moves_backwards_through_the_use_case`, `CQ::test_last_used_at_is_monotonic_under_concurrent_writers` |
+| Expiry is exclusive at microsecond precision; rotated-and-expired reports rotation; agent-revoked is attributed to the tenant; a suspended agent authenticates and can be rotated | `UQ::test_expiry_instant_boundary`, `IQ::test_expiry_boundary_at_microsecond_precision`, `UQ::test_rotated_and_expired_reports_rotation`, `UQ::test_agent_revoked_*`, `UQ::test_suspended_agent_can_be_rotated` |
+| The audit row is in the same transaction as the change: an audit insert that fails rolls back register, rotate, revoke, and both kinds of update (F-28) | `IQ::test_a_failed_audit_insert_rolls_back_*` |
+| Names: NFC and case variants (including the Kelvin sign) collide; a revoked agent's name stays taken; another tenant may reuse it; renaming to a case variant of one's own name works; edge whitespace and format characters (20 code points) and controls (C0, DEL, C1) are rejected; lone surrogates (U+D800–DFFF), the 12 Unicode bidi controls and the 4 Hangul fillers are rejected in every position, on register and rename, before any statement (QA-M1-04-2, fixed) | `U::test_*name*`, `U::test_lone_surrogates_are_rejected_anywhere`, `U::test_bidi_controls_and_hangul_fillers_are_rejected_anywhere`, `UQ::test_*name*`, `UQ::test_invisible_*`, `UQ::test_lone_surrogates_are_rejected`, `UQ::test_bidi_controls_and_hangul_fillers_are_rejected_in_any_position`, `IQ::test_nfc_and_case_variants_collide_in_the_database`, `IQ::test_a_revoked_agents_name_*`, `IQ::test_a_lone_surrogate_name_is_a_validation_error_not_a_driver_error` |
+| A name that renders blank is rejected | **Not met**: `UQ::test_a_name_that_renders_blank_is_rejected` (strict xfail QA-M1-04-4) |
+| Lifetimes 1 and 365 days are stored as exactly 24 h × days; 0, 366, negative, bool, float, string, `None`, huge values are rejected before any unit of work opens (register and rotate) | `U::test_lifetime_*`, `UQ::test_bad_lifetimes_*`, `UQ::test_lifetime_bounds_*`, `IQ::test_lifetime_bounds_are_stored_exactly` |
+| Revocation is idempotent (second call writes nothing, same timestamps); revoking after rotation leaves the `ROTATED` row's `revoked_at` untouched and audits only the live credential | `U::test_revoke_*`, `UQ::test_a_second_revoke_changes_nothing_at_all`, `UQ::test_revoke_after_rotation_*`, `IQ::test_revoke_after_rotation_keeps_the_rotated_rows_revocation` |
+| Cross-tenant: get, update (name and status), revoke, rotate → not found, nothing changes, no audit row in either tenant; every repository method called with another tenant's ID reaches no row; a foreign credential ID in a rotation is a conflict; a listing position from tenant A yields only tenant B rows | `U::test_*another_tenants*`, `I4::test_other_tenants_agents_are_not_found_and_unchanged`, `UQ::test_every_use_case_treats_another_tenants_agent_as_absent`, `IQ::test_repositories_never_reach_another_tenants_rows`, `IQ::test_every_use_case_returns_not_found_for_another_tenants_agent` |
+| UUIDv7: version and variant bits, embedded time within the real clock's window, extreme timestamps, random fields vary within one millisecond, order across milliseconds, 80,000 IDs from 16 threads unique | `U::test_uuid7_*`, `UQ::test_uuid7_*` |
+| F-25: 12 rotations naming one credential, forced to queue on the agent row → 1 winner, 11 `credential_rotation_conflict`, a two-row chain | `I4::test_concurrent_rotations_have_one_winner_and_one_conflict`, `CQ::test_twelve_rotations_of_one_credential_have_exactly_one_winner` |
+| F-26: rotation and revocation in both forced orders and 10 free-running pairs → agent always `REVOKED`, every credential revoked, rotation either issued-then-revoked or `agent_revoked` | `CQ::test_rotation_and_revocation_serialize_in_either_order`, `CQ::test_free_running_rotate_and_revoke_pairs_on_ten_agents` |
+| F-27: 8 threads authenticating while the credential is rotated → before the rotation only success, after it only `credential_rotated`, never an error | `CQ::test_authentication_racing_rotation_never_fails_open_or_errors` |
+| F-36: 12 concurrent registrations of NFC/case variants of one name → exactly one agent | `CQ::test_concurrent_registrations_of_one_name_admit_exactly_one` |
+| F-37 and repeated revoke: PATCH racing revoke always ends `REVOKED` with consistent audit; 8 concurrent revokes write one `agent.revoked` | `CQ::test_patch_and_revoke_races_always_end_revoked`, `CQ::test_eight_concurrent_revocations_write_one_audit_row` |
+| 8 rotators × 6 attempts build one linear chain with one current credential | `CQ::test_eight_rotators_build_one_linear_chain` |
+| F-39: re-hash racing a rotation leaves a hash consistent with its `hash_key_id` | `CQ::test_concurrent_rehash_and_rotation_leave_a_consistent_hash` |
+| QA-M1-04-3 (fixed): a re-hash with a due `last_used_at` write is one UPDATE after a `FOR UPDATE` of the credential row alone, and does not deadlock with a concurrent authentication, rotation, or revocation queued on the row; nor with a rotation (holding the agent, queued on the credential) and a revocation (queued on the agent) at once; nor in 32 free-running contenders on 4 agents (24 re-hashing authentications, 4 rotations, 4 revocations). Afterwards the stored hash matches its `hash_key_id` | `CQ::test_rehash_after_a_last_used_write_does_not_deadlock[authentication,rotation,revocation]`, `CQ::test_rehash_holding_the_row_while_rotation_and_revocation_both_queue`, `CQ::test_free_running_rehash_rotation_and_revocation_never_deadlock` |
+| A credential rotated or revoked after the authentication's unlocked read (committed before `lock_for_use`, or committed while `lock_for_use` waits) gets no re-hash and no `last_used_at`; the row is byte-identical to what the contender left; the next authentication is rejected with the right reason | `CQ::test_revoked_between_the_read_and_the_lock_writes_nothing[rotation,revocation]`, `CQ::test_revoked_while_waiting_for_the_lock_writes_nothing[rotation,revocation]` |
+
+**Identity reconciliation.** `CQ` runs `RECONCILIATION_SQL` (in that file) after every test over
+the tenants the test created and fails on any row. It checks: exactly one current credential per
+agent; a live agent has exactly one unrevoked credential and a revoked agent none; a replaced
+credential is `ROTATED` and every `ROTATED` one was replaced; per tenant, `agent.created` =
+agents, `agent.credential_rotated` = credentials with `replaces_credential_id`, `agent.revoked` =
+revoked agents; each rotation audit matches its chain link and each revocation audit matches the
+agent's `AGENT_REVOKED` credentials. `CQ::test_reconciliation_detects_a_broken_identity_state`
+proves the query reports an injected stray audit row.
+
+Mutation proof (M1-04 QA, 2026-12-17, uncommitted tree on `acc6a49`). Each mutation was applied
+to production code, the listed tiers were run, and the file was restored byte for byte (SHA-256
+checked):
+
+| Mutation | Failed (developer tests) | Failed (QA tests) |
+| --- | --- | --- |
+| M1: credential ID removed from the MAC input | `U` construction and ID-dependence (2), `I4::test_hash_depends_on_the_credential_id` | `IQ` hash transplant |
+| M2: `==` instead of `hmac.compare_digest` in `verify_credential_mac` | **none** | `UQ` compare-digest spies (2) |
+| M2b: unknown ID skips the dummy MAC | **none** | `UQ::test_unknown_id_computes_one_mac_with_the_current_key_and_compares_it` |
+| M3a: rotation does not revoke the old row | `U` (7), `I4` (4) | `UQ` (6), `IQ` (4) |
+| M3b: verification ignores `ROTATED` | `U` (2), `I4` (2) | `UQ` (1), `IQ` (1), `CQ` auth-vs-rotation |
+| M4: register writes the audit row in a second transaction | `U::test_register_creates_agent_credential_and_audit_in_one_commit` only (counts fake commits); `I4` none | `IQ::test_a_failed_audit_insert_rolls_back_registration` |
+| M5: agent row read without `FOR UPDATE` | `I4::test_concurrent_rotations_have_one_winner_and_one_conflict` | `CQ` (6 of the race tests; the 2 deadlock xfails XPASS) |
+| M6: `last_used_at` update without the 60 s predicate | `I4::test_last_used_at_never_moves_backwards_or_stamps_a_revoked_row` | `CQ::test_last_used_at_is_monotonic_under_concurrent_writers` |
+
+Mutation proof of the QA-M1-04-2 and QA-M1-04-3 fixes (M1-04 QA re-verification, 2026-12-17,
+uncommitted tree on `acc6a49`). Same method: each file copied first, mutated with the editor,
+restored with the editor, SHA-256 compared with the copy.
+
+| Mutation | Failed (developer tests) | Failed (QA tests) |
+| --- | --- | --- |
+| D1: `record_use` before `lock_for_use` in the re-hash path of `AuthenticateAgent` (two UPDATEs again) | not run (only `CQ` was run against D1) | `CQ` (6): deadlock `[rotation]`, `[revocation]`, three-way, free-running (21 `DeadlockDetected`), both read-then-lock cases (the first UPDATE now holds the row, so the contender blocks). The deadlock detail names `SELECT 1 FROM agentpay.agents x ... FOR KEY SHARE OF x`, the foreign-key check: this confirms the cause stated in DATA_MODEL §7.2. The old xfail reason (stronger lock for the unique `credential_hash`) named the wrong cause |
+| D2: `SqlCredentialRepository.rehash` runs `record_use` and then its UPDATE (two statements inside the repository) | `I4` none | `CQ` (4): deadlock `[rotation]`, `[revocation]`, three-way, free-running; `IQ` none |
+| D3: `lock_for_use` skipped (re-hash UPDATE without the locking read) | `U` (3: two use-case tests and `UQ::test_after_rehash_only_the_current_pepper_is_needed`, all because the fake refuses `rehash` without `lock_for_use`) | `CQ` (8), all structural: the pause hooks wait for a contender queued on a row lock that is no longer taken, or spy on `lock_for_use`. `CQ::test_free_running_rehash_rotation_and_revocation_never_deadlock` and the reconciliation still passed: the conditional UPDATE re-evaluates its `WHERE` and `CASE` on the newest row version under READ COMMITTED, so the lock is defensive, not load-bearing |
+| N1: surrogate (`Cs`) check removed from `normalize_name` | `U::test_lone_surrogates_are_rejected_anywhere` (4) | `UQ::test_lone_surrogates_are_rejected` (4), `IQ::test_a_lone_surrogate_name_is_a_validation_error_not_a_driver_error` |
+| N2: bidi-control and Hangul-filler list removed from `normalize_name` | `U::test_bidi_controls_and_hangul_fillers_are_rejected_anywhere` (16) | `UQ::test_bidi_controls_and_hangul_fillers_are_rejected_in_any_position` (16), `UQ::test_a_name_that_only_becomes_bad_after_nfc_is_judged_after_nfc` |
+
 ### Known defects held as strict xfails
 
 A strict xfail documents a defect that is not fixed yet. It fails the run (XPASS) as soon as
@@ -204,6 +281,8 @@ the defect is fixed, so the marker must then be removed. Current list:
 | `tests/security/test_secret_and_text_scrubbing.py::test_header_style_pairs_inside_quoted_strings_are_scrubbed` | M1-21 QA: a `Name: value` pair inside a quoted string (`{"note": "password: S"}`) keeps the secret; rule 5i refuses a name preceded by a quote |
 | `tests/security/test_secret_and_text_scrubbing.py::test_percent_encoded_nested_query_secrets_are_scrubbed` | M1-21 QA: a percent-encoded query inside a query value (`?next=%2Fcb%3Ftoken%3DS`) is not decoded, so the token is logged |
 | `tests/integration/test_identity_schema_qa.py::test_lifetime_check_rejects_infinite_timestamps` (`infinity`, `-infinity`) | QA-M1-03-1: `agent_credentials_lifetime` accepts `created_at = expires_at = 'infinity'` (a credential that never expires) and `'-infinity'`, because `±infinity + interval` is `±infinity` and both bounds hold |
+| `tests/unit/test_credentials_qa.py::test_the_api_process_refuses_to_start_without_a_pepper` | QA-M1-04-1: nothing calls `credential_keyring_from_settings` at process startup; `apps.api.main.build_app` builds with no pepper set (planned for M1-05) |
+| `tests/unit/test_credentials_qa.py::test_a_name_that_renders_blank_is_rejected` (13 code points) | QA-M1-04-4 (Low): a name made only of blank-rendering code points is accepted, e.g. U+034F, U+FE0F, U+180B, U+17B4, U+E0100, reserved U+2065 / U+FFF0, and U+2800 braille blank. These are Unicode `Default_Ignorable_Code_Point` characters outside `Cf` (plus U+2800), so neither the edge rule (`Zs`/`Zl`/`Zp`/`Cf`) nor the bidi/Hangul list sees them; the same characters are accepted at a name's edges |
 
 Fixed and now asserted normally:
 
@@ -218,6 +297,12 @@ Fixed and now asserted normally:
   `pass1`), abbreviations (`privKey`, `ssh_key`, `pem`, `conn_str`), non-URL free text
   (libpq conninfo, `Authorization: Bearer` line, bare `access_token=`, `#access_token=`
   fragment), and dataclass / set / bytes values.
+- M1-04 QA re-verification (2026-12-17): QA-M1-04-2 (lone-surrogate name was a 500; bidi
+  controls and Hangul fillers now rejected anywhere) and QA-M1-04-3 (re-hash on use deadlocked
+  with a concurrent rotation or revocation). Observations closed: an empty
+  `CREDENTIAL_PEPPERS_PREVIOUS` now means none; a comma can no longer be part of a pepper;
+  edge whitespace is refused for current and previous peppers alike; a failed `BEGIN` returns
+  the connection to the pool (`U::test_a_failed_begin_returns_the_connection_to_the_pool`).
 - M1-21 QA verification (QA R1, R2, S1, T1-T3 from M1-13): `scrub_text` no longer recurses
   (`a=a=a=…` and `GET /a=a=a=…` are logged normally), runs in linear time on pathological
   input (21 shapes at 100,000 characters, each well under 1 s), and caps one string at
@@ -231,6 +316,9 @@ Fixed and now asserted normally:
   passed / failed / skipped / xfailed counts, the duration, and the commit SHA (plus "with
   uncommitted changes" if the tree was dirty). If something could not be run, say so and why.
   Skipped integration tests are not a pass of the integration tier.
+- **Identity reconciliation (M1).** The identity tier's query is `RECONCILIATION_SQL` in
+  `tests/concurrency/test_credentials_races.py` (§4, "M1 credential lifecycle"); it runs after
+  every test in that file and any row it returns fails the test.
 - **Reconciliation query.** From M3, after every concurrency (tier 3) and failure-injection
   (tier 4) run, execute the reconciliation query: for every budget bucket, the bucket's
   `reserved_minor` and `committed_minor` equal the sums over its reservation rows by status,

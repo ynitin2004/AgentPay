@@ -1,0 +1,39 @@
+"""Ports the identity use cases need from the outside world (DATA_MODEL §14)."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Protocol
+
+from agentpay.domain.secret import Secret
+
+
+class Clock(Protocol):
+    def now(self) -> datetime:
+        """The current time, timezone-aware. One clock source per comparison."""
+        ...
+
+
+class IdGenerator(Protocol):
+    def new_id(self) -> uuid.UUID:
+        """A new primary key (UUIDv7, ADR-062)."""
+        ...
+
+
+class SecretGenerator(Protocol):
+    def new_secret(self) -> Secret:
+        """A new agent secret: 32 CSPRNG bytes as 43 base64url characters (DATA_MODEL §5.1)."""
+        ...
+
+
+class CredentialKeyring(Protocol):
+    """The credential hash peppers this process holds (DATA_MODEL §5.4)."""
+
+    def current(self) -> tuple[str, Secret]:
+        """``(key_id, key)`` used for every new hash."""
+        ...
+
+    def get(self, key_id: str) -> Secret | None:
+        """The key named ``key_id`` (current or previous), or ``None`` if it is not loaded."""
+        ...

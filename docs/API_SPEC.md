@@ -61,8 +61,14 @@ points to §12 (open questions) instead of deciding.
   `agent_id` as a query parameter is `422 forbidden_field`.
 - **No request header other than `Authorization` influences identity or tenant.** Headers such
   as `X-Tenant-ID` are not part of the contract and are ignored.
-- Strings: no ASCII control characters (U+0000–U+001F, U+007F); no leading or trailing
-  whitespace; lengths are counted in Unicode code points after JSON decoding.
+- Strings: no control characters (Unicode category `Cc`, which includes C0, U+007F and C1
+  U+0080–U+009F); no leading or trailing whitespace or invisible characters (categories `Zs`, `Zl`,
+  `Zp`, `Cf`, e.g. U+00A0, U+200B, U+FEFF); names are NFC-normalised before validation and
+  uniqueness; lengths are counted in Unicode code points after JSON decoding and normalisation.
+- Names also reject, anywhere in the value, with `422 validation_error`: surrogate code points
+  (category `Cs`, e.g. a lone `\ud800` JSON escape, which is not valid UTF-8); bidirectional
+  controls (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069); and the Hangul fillers
+  (U+115F, U+1160, U+3164, U+FFA0), which render blank.
 
 ### 1.5 Pagination (list endpoints)
 

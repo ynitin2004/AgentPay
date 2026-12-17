@@ -1,0 +1,45 @@
+"""The audit action catalogue and its per-action metadata allow-lists (DATA_MODEL §11.1).
+
+The database checks only the action's format; this enum is the catalogue (DATA_MODEL §3.6).
+No metadata value is ever a secret, token, hash, or presented credential.
+"""
+
+from __future__ import annotations
+
+from enum import StrEnum
+
+
+class AuditAction(StrEnum):
+    TENANT_CREATED = "tenant.created"
+    AGENT_CREATED = "agent.created"
+    AGENT_UPDATED = "agent.updated"
+    AGENT_CREDENTIAL_ROTATED = "agent.credential_rotated"
+    AGENT_REVOKED = "agent.revoked"
+    AUTH_REJECTED = "auth.rejected"
+    ACCESS_DENIED = "access.denied"
+    RESOURCE_NOT_FOUND = "resource.not_found"
+    REQUEST_REJECTED = "request.rejected"
+    MEMBERSHIP_ROLE_GRANTED = "membership.role_granted"
+
+
+class ResourceType(StrEnum):
+    TENANT = "tenant"
+    AGENT = "agent"
+    AGENT_CREDENTIAL = "agent_credential"
+    TENANT_MEMBERSHIP = "tenant_membership"
+
+
+METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
+    AuditAction.TENANT_CREATED: frozenset({"name"}),
+    AuditAction.AGENT_CREATED: frozenset({"name", "credential_id", "scopes", "expires_at"}),
+    AuditAction.AGENT_UPDATED: frozenset({"changes"}),
+    AuditAction.AGENT_CREDENTIAL_ROTATED: frozenset(
+        {"old_credential_id", "new_credential_id", "scopes", "expires_at"}
+    ),
+    AuditAction.AGENT_REVOKED: frozenset({"revoked_credential_ids"}),
+    AuditAction.AUTH_REJECTED: frozenset({"reason"}),
+    AuditAction.ACCESS_DENIED: frozenset({"reason", "required", "method", "path"}),
+    AuditAction.RESOURCE_NOT_FOUND: frozenset({"requested_id_valid", "method", "path"}),
+    AuditAction.REQUEST_REJECTED: frozenset({"forbidden_fields", "method", "path"}),
+    AuditAction.MEMBERSHIP_ROLE_GRANTED: frozenset({"human_principal_id", "role"}),
+}

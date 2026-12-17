@@ -71,7 +71,7 @@ dev = [
 
 # Layer boundaries from docs/ARCHITECTURE.md §4 (ADR-049). A module in parentheses is an
 # optional layer: the contract holds once it exists. Contracts whose source modules do not
-# exist yet (application, events, agent_runtime) are added by the task that creates them.
+# exist yet (events, agent_runtime) are added by the task that creates them.
 [tool.importlinter]
 root_packages = ["agentpay", "apps"]
 include_external_packages = true
@@ -81,7 +81,7 @@ name = "Core layers"
 type = "layers"
 layers = [
   "agentpay.infrastructure",
-  "(agentpay.application)",
+  "agentpay.application",
   "(agentpay.identity) | (agentpay.policy) | (agentpay.spending) | (agentpay.approvals) | (agentpay.authorization) | (agentpay.execution) | (agentpay.audit) | (agentpay.events)",
   "agentpay.domain",
 ]
@@ -89,15 +89,29 @@ layers = [
 [[tool.importlinter.contracts]]
 name = "Domain and rule modules are pure"
 type = "forbidden"
-# Feature rule modules (identity, policy, spending, approvals, authorization, execution, audit)
-# join source_modules when they are created; import-linter rejects a missing source module.
-source_modules = ["agentpay.domain"]
+# Feature rule modules (policy, spending, approvals, authorization, execution) join
+# source_modules when they are created; import-linter rejects a missing source module.
+source_modules = ["agentpay.domain", "agentpay.identity", "agentpay.audit"]
 # Standard library only (§4 rule 1). The HTTP stack is listed under every distribution name it
 # ships as (httpx/httpcore and httpx2/httpcore2), plus the ASGI server and its async runtime.
+# jwt (PyJWT), cryptography and prometheus_client are M1 runtime libraries for infrastructure
+# and observability only (DATA_MODEL §14).
 forbidden_modules = ["fastapi", "starlette", "pydantic", "pydantic_settings", "sqlalchemy",
                      "alembic", "psycopg", "redis", "confluent_kafka", "httpx", "httpx2",
                      "httpcore", "httpcore2", "uvicorn", "anyio", "opentelemetry",
+                     "jwt", "cryptography", "prometheus_client",
                      "agentpay.observability"]
+
+[[tool.importlinter.contracts]]
+# docs/ARCHITECTURE.md §4 rule 3: use cases depend on domain, the feature modules, and the
+# protocols they define. agentpay.infrastructure is already blocked by the layers contract.
+name = "Application depends on protocols only"
+type = "forbidden"
+source_modules = ["agentpay.application"]
+forbidden_modules = ["fastapi", "starlette", "sqlalchemy", "alembic", "psycopg", "redis",
+                     "confluent_kafka", "httpx", "httpx2", "httpcore", "httpcore2", "uvicorn",
+                     "anyio", "pydantic_settings", "jwt", "cryptography", "prometheus_client",
+                     "opentelemetry", "agentpay.observability"]
 
 [[tool.importlinter.contracts]]
 # docs/ARCHITECTURE.md §4 rules 4 and 7: routers and middleware depend on injected callables
@@ -110,7 +124,7 @@ type = "forbidden"
 source_modules = ["apps.api"]
 forbidden_modules = ["agentpay.infrastructure", "sqlalchemy", "alembic", "psycopg", "redis",
                      "confluent_kafka", "httpx", "httpx2", "httpcore", "httpcore2",
-                     "pydantic_settings", "uvicorn"]
+                     "pydantic_settings", "uvicorn", "jwt", "cryptography", "prometheus_client"]
 ignore_imports = [
   "apps.api.app -> agentpay.infrastructure.*",
   "apps.api.main -> agentpay.infrastructure.*",

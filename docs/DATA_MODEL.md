@@ -546,11 +546,13 @@ because the pepper lives outside the database (ADR-015).
 | --- | --- |
 | `CREDENTIAL_PEPPER` | Current pepper. Secret (`SecretStr`). Its UTF-8 bytes are the HMAC key. **No default in `Settings`.** |
 | `CREDENTIAL_PEPPER_ID` | Key ID of the current pepper, `^[a-z0-9][a-z0-9-]{0,15}$`. Written to `hash_key_id` on every new hash. |
-| `CREDENTIAL_PEPPERS_PREVIOUS` | Optional. Comma-separated `key_id:pepper` pairs still accepted for verification. Must not repeat the current ID. |
+| `CREDENTIAL_PEPPERS_PREVIOUS` | Optional. Comma-separated `key_id:pepper` pairs still accepted for verification; empty means none. Must not repeat the current ID. Whitespace is allowed only before a key ID. |
 
 - **Startup validation (fail closed):** a process that verifies or issues credentials (API,
   CLI) refuses to start if `CREDENTIAL_PEPPER` or `CREDENTIAL_PEPPER_ID` is missing, a key ID is
-  malformed or duplicated, or — when `environment = hosted` — any pepper is shorter than 32 bytes
+  malformed or duplicated, any pepper (current or previous) is empty, starts or ends with
+  whitespace, or contains a comma (the entry separator, so a current pepper can always move to
+  `_PREVIOUS` intact), or — when `environment = hosted` — any pepper is shorter than 32 bytes
   or equals the local-only literal. Generate hosted peppers with 32 random bytes, base64url.
 - **Local development:** Compose, the Makefile, and `.env.example` supply
   `CREDENTIAL_PEPPER=agentpay-local-only` and `CREDENTIAL_PEPPER_ID=local`, exactly like the
@@ -615,19 +617,43 @@ UPDATE agentpay.agent_credentials
   stamping a now-revoked row.
 - The update locks only the credential row, only when it writes, and only until the short
   transaction commits. It never waits on the agent row, so it cannot deadlock with rotation
-  (which locks agent → credential).
+  (which locks agent → credential). It must be the transaction's only UPDATE of the row: when
+  a re-hash is also due, §7.2 folds both into one statement.
 
 ### 7.2 Re-hash on use (pepper rotation)
 
-If the verified row's `hash_key_id` ≠ current ID, the same transaction runs:
+If the verified row's `hash_key_id` ≠ current ID, the same transaction locks the credential
+row alone and then makes the re-hash and the §7.1 write **one** statement, in place of the
+§7.1 statement:
 
 ```sql
+SELECT id FROM agentpay.agent_credentials
+ WHERE id = :credential_id AND revoked_at IS NULL
+   FOR UPDATE;            -- zero rows: revoked meanwhile, no write
+
 UPDATE agentpay.agent_credentials
-   SET credential_hash = :new_hash, hash_key_id = :current_id
- WHERE id = :credential_id AND hash_key_id = :old_id AND revoked_at IS NULL;
+   SET credential_hash = CASE WHEN hash_key_id = :old_id THEN :new_hash ELSE credential_hash END,
+       hash_key_id     = CASE WHEN hash_key_id = :old_id THEN :current_id ELSE hash_key_id END,
+       last_used_at    = CASE WHEN last_used_at IS NULL
+                                OR last_used_at < :now - interval '60 seconds'
+                              THEN :now ELSE last_used_at END
+ WHERE id = :credential_id AND revoked_at IS NULL
+   AND (hash_key_id = :old_id
+        OR last_used_at IS NULL OR last_used_at < :now - interval '60 seconds');
 ```
 
-Zero rows (a concurrent request already re-hashed it, or it was revoked) is fine.
+Zero rows (a concurrent request already re-hashed it and stamped `last_used_at`, or it was
+revoked) is fine.
+
+- **Why one statement (QA-M1-04-3).** PostgreSQL re-runs a row's foreign-key checks on an
+  UPDATE of a row version the same transaction created, even when no key column changes. As
+  two UPDATEs, the second one's check takes `FOR KEY SHARE` on the agent row and waits behind
+  a rotation or revocation that holds the agent row `FOR UPDATE` and is itself queued on this
+  credential row: a deadlock. The locking read does not create a row version, so it does not
+  trigger the check.
+- **Why `FOR UPDATE`.** `credential_hash` is a unique key, so the UPDATE needs the
+  `FOR UPDATE` row lock anyway; taking it first means the UPDATE never waits for a stronger
+  lock, and a queued authentication waits on the lock instead of re-hashing twice.
 
 ### 7.3 Rejection records
 
