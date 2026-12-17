@@ -335,7 +335,7 @@ proven (ADR-059 (5)). ADR-064 also records platform-level privilege changes here
 | `credential_id` | `uuid` null | The parsed `agp_<credential_id>` prefix (R4, R5). No FK: it may not exist |
 | `human_issuer`, `human_subject` | `text` null | Only from a **verified** token (R13–R15) or the CLI; never from an unverified JWT |
 | `request_method` | `text` null | Null for CLI events |
-| `request_path` | `text` null | Path only, no query string; ≤ 2048 characters |
+| `request_path` | `text` null | Path only, no query string; ≤ 2048 characters. HTTP events store the server-decoded path percent-encoded again (`normalise_request_path`, QA-M1-18-5), so a decoded `?`, `#`, `%`, control or non-ASCII character is stored as its `%XX` escape and an over-long path is cut at 2048 characters; the row is never refused for its path |
 | `client_address` | `inet` null | Socket peer address in M1, best effort (ADR-068): null when the server reports no peer or a peer that is not an IP address. Never taken from a forwarding header in M1; proxy-header trust is decided with hosting (M9-02). Null for CLI events |
 | `correlation_id` | `text` | As audit (including the `agp_` exclusion, ADR-069) |
 
@@ -479,6 +479,51 @@ locked in M1). The migration's downgrade drops the tables; the default privilege
 baseline and `da22c6d2308c` set them (downgrading `da22c6d2308c` restores PostgreSQL's
 built-in function-EXECUTE default). The migration role keeps full rights as owner; append-only protects
 against the running application, not against a migration.
+
+### 4.1 `public.alembic_version` and the readiness schema check (ADR-071 *Proposed*, M1-12)
+
+`alembic_version` stays in schema `public`, owned by `agentpay_migrator` (ADR-054). The
+baseline default privileges cover schema `agentpay` only, so until M1-12 the application role
+has no privilege on it. `/readyz` needs to read it, and only to read it.
+
+Revision (new, M1-12; `down_revision = "4f0ffc4a5b5a"`, the M1-22 schema hardening; file
+`migrations/versions/20261217_<rev>_readiness_reads_schema_revision.py`):
+
+```sql
+-- upgrade
+GRANT SELECT ON public.alembic_version TO agentpay_app;
+-- downgrade
+REVOKE SELECT ON public.alembic_version FROM agentpay_app;
+```
+
+Alembic creates `alembic_version` before it runs the first revision (online and `--sql`), so
+the table always exists when this statement runs. If the table is ever dropped and recreated
+outside Alembic, the grant is lost and readiness reports `503`: the failure is visible, not silent.
+
+| Object | SELECT | INSERT | UPDATE | DELETE | TRUNCATE |
+| --- | --- | --- | --- | --- | --- |
+| `public.alembic_version` (from this revision) | yes | no | no | no | no |
+| `public.alembic_version` (before it, and after its downgrade) | no | no | no | no | no |
+
+Readiness query, run as `agentpay_app` on the fresh connection the login check opens (no pool,
+autocommit, `statement_timeout` = readiness timeout), never inside a business transaction:
+
+```sql
+SELECT version_num FROM public.alembic_version;
+```
+
+| Result | `/readyz` `postgres` |
+| --- | --- |
+| Exactly one row, equal to `EXPECTED_SCHEMA_REVISION` | reachable |
+| Exactly one row, a revision in `KNOWN_SCHEMA_REVISIONS` other than the last (database behind) | unavailable, `503` |
+| Exactly one row, a revision not in `KNOWN_SCHEMA_REVISIONS` (database ahead, or diverged) | reachable; WARNING `readiness.schema_revision_unrecognised` with the revision ID |
+| No table, permission denied, zero rows, or more than one row | unavailable, `503` |
+| Login fails (wrong password, role missing, no `CONNECT`) | unavailable, `503` (no query runs) |
+
+`KNOWN_SCHEMA_REVISIONS` (tuple, base → head) and `EXPECTED_SCHEMA_REVISION` (its last element)
+live in `packages/agentpay/infrastructure/db/schema_revision.py`, which imports nothing. The
+image does not contain `migrations/`; a unit test ties the constant to the scripts (see ADR-071).
+Every new revision appends its ID to the tuple in the same PR.
 
 ---
 
@@ -787,7 +832,7 @@ One short transaction, before and separate from the use case's own transaction:
 | Lock | Only on success with `hash_key_id` ≠ current ID (re-hash due): `SELECT id FROM agent_credentials WHERE id = :credential_id AND revoked_at IS NULL FOR UPDATE` (`lock_for_use`, §7.2), the credential row alone, never the agent row. Zero rows (revoked since the read) → no write; the request is still authenticated on the earlier read (`docs/SECURITY.md`) |
 | Write | Exactly one of: success → `last_used_at` update (§7.1), or, after the lock above, the single re-hash-and-stamp UPDATE (§7.2); both usually zero rows. R4, R5, `secret_unverifiable` → `INSERT security_events`; R6–R8 → `INSERT audit_events (auth.rejected)` in the credential's tenant, actor = the agent |
 | Commit | Then the request continues (success) or the error response is sent |
-| DB error | Any database error in this transaction → `503 authentication_unavailable`, ERROR log, counter (R11). R1–R3: the `401` is returned even if the event insert fails; the failure is logged and counted |
+| DB error | Any database error in this transaction → `503 authentication_unavailable`, ERROR log, `agentpay_authentication_unavailable_total{principal_type="agent", cause="error"}` (R11, ADR-070, §11.2); a pepper that is not loaded (F-31) counts `cause="key_unavailable"` instead. Counted once per `503`, in `AuthenticateAgentRequest`, after the failure. A security event already counted at decision time in this transaction (R4, R5, `secret_unverifiable`) stays counted; its lost row is not counted again. R1–R3: the `401` is returned even if the event insert fails; the event was counted in `agentpay_security_events_total` before the insert, and the failed insert is logged at ERROR and counted in `agentpay_rejection_record_failures_total{table="security_events"}` after it fails. M1-05 implementation: `AuthenticateAgent` treats any exception raised once the credential has parsed as "cannot complete" (the application layer cannot name driver exceptions), so an unexpected bug there is also a `503`, never a success |
 
 The resulting `AgentPrincipal` (tenant, agent, credential, scopes, agent name and status) is
 what `GET /v1/agents/me` returns; that endpoint needs no further read.
@@ -797,7 +842,11 @@ what `GET /v1/agents/me` returns; that endpoint needs no further read.
 JWT verified before `BEGIN` (§6). Then one read transaction:
 `SELECT p.id, p.platform_admin, m.tenant_id, m.tenant_admin, m.approver FROM human_principals p LEFT JOIN tenant_memberships m ON m.human_principal_id = p.id WHERE p.issuer = :iss AND p.subject = :sub`.
 No write on success. R9/R10 → `INSERT security_events` (no issuer/subject stored, since the
-token was not verified). DB error → `503`.
+token was not verified). DB error → `503`, counted as
+`agentpay_authentication_unavailable_total{principal_type="human", cause="error"}`; no key
+material (F-32) → `503`, `cause="verifier_unavailable"` (ADR-070). R9/R10 need no read, so
+they are written like R1–R3: the `401` stands if the insert fails, which is counted in
+`agentpay_rejection_record_failures_total{table="security_events"}`.
 
 ### 9.8 Post-authentication rejections (R12–R18)
 
@@ -806,7 +855,11 @@ The router-level checks (principal type, role, scope, forbidden fields) and tena
 after any business transaction has rolled back: `audit_events` of the principal's tenant, or
 `security_events` when a human has no tenant (R13–R15). If that write fails, the original
 `4xx` is still returned (a rejection is already the safe outcome); the failure is logged at
-ERROR and counted.
+ERROR and, in the same exception handler after the write has failed, counted in
+`agentpay_rejection_record_failures_total{table}` with `table` = the table the record was
+meant for (`audit_events`, or `security_events` for R13–R15 without a tenant) (ADR-070, §11.2).
+A security event written here was already counted in `agentpay_security_events_total` before
+the insert.
 
 R17 metadata stores the requested ID only if it is a canonical UUID (then also in
 `resource_id`); otherwise `{"requested_id_valid": false}`. R18 stores only field names drawn
@@ -903,11 +956,33 @@ and R2, where no value was routed to either verifier. The table is enforced in
 `SECURITY_EVENT_COLUMNS` (Python); no database `CHECK` backs it in M1.
 
 Common columns: `created_at`, `reason`, `correlation_id`, and for HTTP events `request_method`
-and `request_path` (raw path, no query), both required, plus `client_address` when known
-(ADR-068: null when the ASGI server reports no peer or a non-IP peer; its absence never stops
-the row or the counter). CLI events have no request columns. Every insert also increments
-`agentpay_security_events_total{reason}` (§13, ADR-064), incremented when the
-decision is made, so the count survives a failed insert.
+and `request_path` (the path without query, re-encoded as in §3.7), both required, plus
+`client_address` when known (ADR-068: null when the ASGI server reports no peer or a non-IP
+peer; its absence never stops the row or the counter). CLI events have no request columns.
+Every insert also increments `agentpay_security_events_total{reason}` (§13, ADR-064),
+incremented when the decision is made and before the record is built from request data, so the
+count survives a failed insert (for R1–R3, a database that cannot even be reached).
+
+**Failure counters (ADR-070).** Two more counters measure the authentication path's own
+failures, not caller behaviour, so they are not `reason` values above. Both live on the same
+`prometheus_client` registry as `agentpay_security_events_total` (one registry per process,
+created by the composition root; exposed by M6-07). Label sets are closed and fixed at
+construction, every series starts at zero, and an unlisted value raises. No request data,
+credential ID, tenant ID, or path is ever a label.
+
+| Metric (type) | Labels (closed set) | Incremented | Where |
+| --- | --- | --- | --- |
+| `agentpay_authentication_unavailable_total` (counter) | `principal_type` ∈ {`agent`, `human`} (bearer routing, as ADR-067); `cause` ∈ {`error`, `key_unavailable`, `verifier_unavailable`} | Once per `503 authentication_unavailable` (R11), after the failure, before the error leaves the application layer. `error`: any exception while verifying (§9.6, §9.7); `key_unavailable`: F-31; `verifier_unavailable`: F-32 and, until M1-16, every JWT | The outermost authentication use case: `AuthenticateAgentRequest` (agent endpoints), M1-16's human equivalent |
+| `agentpay_rejection_record_failures_total` (counter) | `table` ∈ {`security_events`, `audit_events`} | Once per rejection record whose own-transaction write failed while the `4xx` was still returned; **after** the write has failed and rolled back, beside the ERROR log | R1–R3 (`AuthenticationRejections.record_without_read`), R9/R10 (§9.7), R12–R18 (`RecordRejection`, §9.8) |
+
+Not counted by `agentpay_rejection_record_failures_total`: a record lost inside the
+authentication transaction (R4–R8, `secret_unverifiable`), because that request becomes a `503`
+and is counted by `agentpay_authentication_unavailable_total`; CLI writes, whose failure is a
+non-zero exit. One request can increment both families (an R4 whose transaction fails counts
+`security_events_total{reason="unknown_credential"}` and
+`authentication_unavailable_total{principal_type="agent", cause="error"}`), so
+`security_events_total − rejection_record_failures_total{table="security_events"}` is an upper
+bound on rows written, not an identity to reconcile against. Dashboards and alert rules: M6.
 
 ---
 
@@ -938,6 +1013,9 @@ decision is made, so the count survives a failed insert.
 | `HUMAN_JWT_LEEWAY_SECONDS` | `int` 0–60, 30 | §6 |
 | `MAX_REQUEST_BODY_BYTES` | `int` ≥ 1, 65536 | M1-11 |
 
+The readiness schema check (§4.1, ADR-071) adds no setting: its query timeout is the existing
+`READINESS_TIMEOUT_SECONDS`, and the expected revision is a code constant, not configuration.
+
 Credential lifetime is **not** a setting: 90 days is the API default and 1–365 the contract,
 both constants in `agentpay.identity` and mirrored by `agent_credentials_lifetime`.
 
@@ -954,9 +1032,9 @@ runs `scripts/dev_jwt.py generate-keys` and sets the four `HUMAN_JWT_*` values).
 | `agentpay.domain` | `principals.py`: `ActorType` (`agent`, `human`, `operator`), shared by `identity` and `audit`, which may not import each other. The `Secret` value type comes from M1-13. Nothing else is needed in `domain` for M1. |
 | `agentpay.identity` (pure, stdlib only) | `credentials.py`: format/parse `agp_` credentials (§5.1), `credential_mac`, `verify_credential_mac` (`hmac.compare_digest`), lifetime rules (1–365, default 90), credential status derivation (§8.2). `scopes.py`: `Scope` enum, scopes accepted at issue, validation (≤ 16, no duplicates, sorted). `agents.py`: `AgentStatus`, transition table, PATCH change computation. `names.py`: NFC + string rules for tenant and agent names. `principals.py`: `AgentPrincipal`, `HumanPrincipal`, `Role`. `access.py`: bearer-header classification (R1–R3), `check_access(principal, requirement)` returning a decision with the problem code (R12–R16). `rejections.py`: `AuthFailureReason` and its mapping to problem codes. No randomness: secrets and IDs come in as arguments. Raw secrets and pepper bytes cross every function boundary wrapped in the `domain` `Secret` type from M1-13 and are revealed only inside `credential_mac` and when the `201` response body is built. |
 | `agentpay.audit` (pure) | `actions.py`: `AuditAction` enum and per-action metadata allow-list (§11.1). `records.py`: `AuditRecord`, `SecurityEventRecord`, `SecurityEventReason` (§11.2). |
-| `agentpay.application` | `ports.py`: `Clock`, `IdGenerator`, `SecretGenerator`, `CredentialKeyring` (`current() -> (key_id, key)`, `get(key_id) -> bytes \| None`), `HumanTokenVerifier` (`verify(token) -> VerifiedHumanToken \| HumanTokenRejection`), `SecurityEventCounter` (`increment(reason)`). `unit_of_work.py`: `UnitOfWork` protocol (context manager; `commit`; repository attributes). `repositories.py`: one protocol per table; every tenant-owned method takes `tenant_id`, except the two auth lookups (§9.6, §9.7). Use cases, one module each: `authenticate_agent`, `authenticate_human`, `record_rejection`, `create_tenant`, `register_agent`, `list_agents`, `get_agent`, `update_agent`, `rotate_credential`, `revoke_agent`, `grant_role`, `set_platform_admin`. |
+| `agentpay.application` | `ports.py`: `Clock`, `IdGenerator`, `SecretGenerator`, `CredentialKeyring` (`current() -> (key_id, key)`, `get(key_id) -> bytes \| None`), `HumanTokenVerifier` (`verify(token) -> VerifiedHumanToken \| HumanTokenRejection`), `SecurityEventCounter` (`increment(reason)`), `AuthenticationUnavailableCounter` (`increment(principal_type, cause)`) and `RejectionRecordFailureCounter` (`increment(table)`) with their closed label enums (ADR-070, §11.2). `unit_of_work.py`: `UnitOfWork` protocol (context manager; `commit`; repository attributes). `repositories.py`: one protocol per table; every tenant-owned method takes `tenant_id`, except the two auth lookups (§9.6, §9.7). Use cases, one module each: `authenticate_agent`, `authenticate_human`, `record_rejection`, `create_tenant`, `register_agent`, `list_agents`, `get_agent`, `update_agent`, `rotate_credential`, `revoke_agent`, `grant_role`, `set_platform_admin`. |
 | `agentpay.infrastructure` | `db/tables.py` (SQLAlchemy Core tables mirroring §3), `db/engine.py`, `db/unit_of_work.py`, `db/repositories.py` (constraint-name → domain error mapping, §12), `credential_keyring.py` (from settings, §5.4), `jwt_verifier.py` (PyJWT, §6), `clock.py`, `ids.py` (UUIDv7), `random_secrets.py` (`secrets.token_bytes`), additions to `settings.py` (§13). |
-| `agentpay.observability` | `metrics.py`: `agentpay_security_events_total` counter (`prometheus_client`); satisfies `SecurityEventCounter` structurally. Exposed over HTTP in M6-07, not in M1. |
+| `agentpay.observability` | `metrics.py`: `agentpay_security_events_total`, `agentpay_authentication_unavailable_total` and `agentpay_rejection_record_failures_total` counters (`prometheus_client`) on one registry passed in by the composition root, with label values also passed in (this module imports `domain` only); each satisfies its port structurally. Exposed over HTTP in M6-07, not in M1. |
 | `apps/api` | Composition root builds keyring, verifier, UoW factory, use cases. `auth.py`: dependency that collects all `Authorization` header values, calls `authenticate_agent` / `authenticate_human`, maps rejections to problem+json with `WWW-Authenticate`. Routers `tenants.py`, `agents.py` and transport schemas. Bodies are read and validated by a dependency that runs **after** authentication (API_SPEC §1.6 note), not by a Pydantic body parameter. Body-size middleware (M1-11). |
 | `scripts/` | `agentpay_admin.py` (CLI, §9.10; a composition root like the API), `dev_jwt.py` (§6). |
 
@@ -987,3 +1065,4 @@ runs `scripts/dev_jwt.py generate-keys` and sets the four `HUMAN_JWT_*` values).
 | DM-3 | Authentication and the business transaction are separate, so a rotation committed between them lets one in-flight request finish with the old credential | API_SPEC already defers the re-check decision to M2-01; M1 endpoints are human-only mutations and the agent endpoint is read-only |
 | DM-4 | `set-platform-admin` cannot remove the flag in M1 | Resolved by ADR-065: `--revoke` |
 | DM-5 | `client_address` behind the hosted proxy | Decide trusted proxy headers in M9-02 |
+| DM-6 | §9.6 and §9.8 say R11 (`503`) and failed rejection writes are "counted", but no metric name or label set is defined for either (ADR-064 defines only `agentpay_security_events_total{reason}` over the §11.2 catalogue). M1-05 logs both at ERROR and counts nothing extra | Resolved by ADR-070 (*Proposed*): `agentpay_authentication_unavailable_total{principal_type, cause}` and `agentpay_rejection_record_failures_total{table}`, §11.2 |

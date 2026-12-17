@@ -18,6 +18,8 @@ from apps.api.errors import internal_error_problem, problem_response
 
 logger = logging.getLogger("agentpay.api.request")
 
+_BUSINESS_PREFIX = "/v1"
+
 
 class RequestContextMiddleware:
     """Outermost application middleware.
@@ -43,13 +45,20 @@ class RequestContextMiddleware:
         started = time.perf_counter()
         status_code = 500
         response_started = False
+        # API_SPEC §1.1: every /v1 response, success or error, carries tenant data or secrets.
+        business = scope["path"] == _BUSINESS_PREFIX or scope["path"].startswith(
+            _BUSINESS_PREFIX + "/"
+        )
 
         async def send_with_correlation_id(message: Message) -> None:
             nonlocal status_code, response_started
             if message["type"] == "http.response.start":
                 response_started = True
                 status_code = message["status"]
-                MutableHeaders(scope=message)[CORRELATION_ID_HEADER] = correlation_id
+                headers = MutableHeaders(scope=message)
+                headers[CORRELATION_ID_HEADER] = correlation_id
+                if business:
+                    headers["Cache-Control"] = "no-store"
             await send(message)
 
         try:

@@ -33,6 +33,7 @@ from agentpay.application.register_agent import RegisterAgent
 from agentpay.application.security_events import record_security_event
 from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.audit.records import Actor, SecurityEventReason, SecurityEventRecord
+from agentpay.domain.principals import ActorType
 from agentpay.domain.secret import Secret
 from agentpay.identity.credentials import format_agent_credential
 from agentpay.infrastructure.clock import SystemClock
@@ -78,7 +79,22 @@ def _count(registry: CollectorRegistry, reason: SecurityEventReason) -> float | 
     return registry.get_sample_value(f"{SECURITY_EVENTS_METRIC}_total", {"reason": reason.value})
 
 
+# ADR-067, written out here so a wrong production table cannot make the fixtures agree with it.
+_AGENT_VALUE_REASONS = frozenset(
+    {"malformed_credential", "unknown_credential", "secret_mismatch", "secret_unverifiable"}
+)
+_NO_PRINCIPAL_REASONS = frozenset({"missing_authorization", "malformed_authorization"})
+
+
+def _principal_for(reason: SecurityEventReason) -> ActorType | None:
+    if reason.value in _NO_PRINCIPAL_REASONS:
+        return None
+    return ActorType.AGENT if reason.value in _AGENT_VALUE_REASONS else ActorType.HUMAN
+
+
 def _event(reason: SecurityEventReason, **columns: Any) -> SecurityEventRecord:
+    """``principal_type`` follows the reason (ADR-067) unless a test sets it."""
+    columns.setdefault("principal_type", _principal_for(reason))
     return SecurityEventRecord(
         id=columns.pop("id", None) or UuidV7Generator().new_id(),
         created_at=datetime.now(UTC),
@@ -213,22 +229,40 @@ def test_the_database_does_refuse_those_values(
 # --- A secret in a mistyped column ----------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-M1-18-2: SecurityEventRecord does not type-check id and credential_id, so a "
-    "presented credential passed as credential_id is accepted and reaches the driver, whose "
-    "error text quotes it",
-)
 def test_a_presented_credential_in_credential_id_never_reaches_the_driver(
     uow: UnitOfWorkFactory,
     metrics: tuple[SecurityEventMetrics, CollectorRegistry],
 ) -> None:
+    """QA-M1-18-2, fixed in M1-05: the record refuses the mistyped column with a ``TypeError``
+    naming it, so nothing reaches the driver."""
     presented = format_agent_credential(uuid.uuid4(), Secret(MARKER_SECRET)).reveal()
     assert isinstance(presented, str)
-    with pytest.raises((TypeError, ValueError)) as refused:
+    _event(SecurityEventReason.UNKNOWN_CREDENTIAL, credential_id=uuid.uuid4(), **HTTP)  # control
+    with pytest.raises(TypeError, match=r"^credential_id must be") as refused:
         event = _event(SecurityEventReason.UNKNOWN_CREDENTIAL, credential_id=presented, **HTTP)
         _write(uow, metrics[0], event)
     assert MARKER_SECRET not in str(refused.value)
+
+
+def test_the_app_engine_hides_bound_parameters_from_database_errors(
+    uow: UnitOfWorkFactory,
+    metrics: tuple[SecurityEventMetrics, CollectorRegistry],
+) -> None:
+    """QA-M1-18-2 second half: ``hide_parameters=True`` on the app engine. A duplicate insert
+    whose correlation ID is a marker: the IntegrityError text must not carry bound values."""
+    marker = f"qa-hidden-{uuid.uuid4().hex}"
+    event = SecurityEventRecord(
+        id=UuidV7Generator().new_id(),
+        created_at=datetime.now(UTC),
+        reason=SecurityEventReason.MISSING_AUTHORIZATION,
+        correlation_id=marker,
+        **HTTP,
+    )
+    _write(uow, metrics[0], event)
+    with pytest.raises(sa.exc.IntegrityError) as refused:
+        _write(uow, metrics[0], event)
+    assert marker not in str(refused.value)
+    assert "hidden due to hide_parameters" in str(refused.value)
 
 
 def test_a_mistyped_credential_id_never_lands_in_a_row(

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
+from urllib.parse import quote
 
 from agentpay.audit.actions import (
     AUTH_REJECTED_REASONS,
@@ -24,16 +25,23 @@ from agentpay.audit.actions import (
 from agentpay.domain.principals import ActorType
 
 _CORRELATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", re.ASCII)
+_CREDENTIAL_MARKER = "agp_"
+"""ADR-069: a correlation ID never contains this, in any letter case."""
 
 
 def _require_aware(value: datetime, what: str) -> None:
+    if not isinstance(value, datetime):
+        raise TypeError(f"{what} must be a datetime")
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{what} must carry a timezone")
 
 
 def _require_correlation_id(value: str) -> None:
+    # The messages never echo the value: a refused one may be a credential.
     if not isinstance(value, str) or _CORRELATION_ID.fullmatch(value) is None:
         raise ValueError("correlation_id does not match the API pattern")
+    if _CREDENTIAL_MARKER in value.lower():
+        raise ValueError("correlation_id must not contain an agent credential prefix")
 
 
 def audit_timestamp(value: datetime) -> str:
@@ -159,18 +167,24 @@ class SecurityEventColumns:
     when the server knows the socket peer. CLI events have no request columns."""
 
 
+# principal_type is a function of the reason (ADR-067): agent for every reason about an agp_
+# value, human for every reason about a human, null only for R1 and R2, where no value reached
+# either verifier.
 _HTTP = SecurityEventColumns(None, credential_id=False, human=False, request=True)
-_AGENT_CREDENTIAL = SecurityEventColumns(None, credential_id=True, human=False, request=True)
+_AGENT_VALUE = SecurityEventColumns(ActorType.AGENT, credential_id=False, human=False, request=True)
+_AGENT_CREDENTIAL = SecurityEventColumns(
+    ActorType.AGENT, credential_id=True, human=False, request=True
+)
 _JWT = SecurityEventColumns(ActorType.HUMAN, credential_id=False, human=False, request=True)
-_TENANTLESS_HUMAN = SecurityEventColumns(None, credential_id=False, human=True, request=True)
-_CLI = SecurityEventColumns(None, credential_id=False, human=True, request=False)
+_TENANTLESS_HUMAN = SecurityEventColumns(
+    ActorType.HUMAN, credential_id=False, human=True, request=True
+)
+_CLI = SecurityEventColumns(ActorType.HUMAN, credential_id=False, human=True, request=False)
 
 SECURITY_EVENT_COLUMNS: dict[SecurityEventReason, SecurityEventColumns] = {
     SecurityEventReason.MISSING_AUTHORIZATION: _HTTP,
     SecurityEventReason.MALFORMED_AUTHORIZATION: _HTTP,
-    SecurityEventReason.MALFORMED_CREDENTIAL: SecurityEventColumns(
-        ActorType.AGENT, credential_id=False, human=False, request=True
-    ),
+    SecurityEventReason.MALFORMED_CREDENTIAL: _AGENT_VALUE,
     SecurityEventReason.UNKNOWN_CREDENTIAL: _AGENT_CREDENTIAL,
     SecurityEventReason.SECRET_MISMATCH: _AGENT_CREDENTIAL,
     SecurityEventReason.SECRET_UNVERIFIABLE: _AGENT_CREDENTIAL,
@@ -222,6 +236,53 @@ def _check_client_address(address: str) -> None:
         raise ValueError("client_address must not carry an IPv6 zone index")
 
 
+# RFC 3986 pchar characters that are not percent-escapes, plus the segment separator. Every
+# other character (including '%', '?', '#', controls, spaces and non-ASCII) is percent-encoded.
+_PATH_SAFE = "/:@!$&'()*+,;=-._~"
+
+
+def normalise_request_path(path: object) -> str:
+    """The ``request_path`` column value for a request path as the ASGI server decoded it.
+
+    QA-M1-18-5: servers percent-decode the path, so a client can put ``?``, ``#``, NUL or other
+    control characters into it, or make it longer than the column allows. Rejecting such a path
+    would let a client keep its failures out of ``security_events``. Instead the decoded path
+    is percent-encoded again (UTF-8; '%' itself becomes ``%25``, so the result maps back to one
+    decoded path), given a leading ``/`` if it lacks one, and cut to 2,048 characters without
+    splitting an escape. The result always passes ``_check_request_path``. A lone surrogate,
+    which UTF-8 cannot encode, becomes ``%3F``.
+    """
+    text = path if isinstance(path, str) else ""
+    encoded = quote(text, safe=_PATH_SAFE, encoding="utf-8", errors="replace")
+    if not encoded.startswith("/"):
+        encoded = "/" + encoded
+    if len(encoded) > MAX_REQUEST_PATH_LENGTH:
+        encoded = encoded[:MAX_REQUEST_PATH_LENGTH]
+        escape = encoded.rfind("%", MAX_REQUEST_PATH_LENGTH - 2)
+        if escape != -1:
+            encoded = encoded[:escape]
+    return encoded
+
+
+def client_address_from_peer(host: object) -> str | None:
+    """The ``client_address`` column value for the ASGI ``scope["client"]`` host (ADR-068).
+
+    An IPv4 or IPv6 address, after dropping an IPv6 zone index (``%eth0``), which PostgreSQL
+    ``inet`` cannot hold; ``None`` for anything else (no peer, a Unix socket path, Starlette's
+    ``testclient``). Never raises: a missing address must not stop the row or the count.
+    """
+    if not isinstance(host, str):
+        return None
+    address, zone_separator, _ = host.partition("%")
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return None
+    if zone_separator and not isinstance(parsed, ipaddress.IPv6Address):
+        return None
+    return str(parsed)
+
+
 @dataclass(frozen=True, slots=True)
 class SecurityEventRecord:
     """One ``security_events`` row (ADR-058, ADR-064).
@@ -244,6 +305,7 @@ class SecurityEventRecord:
     client_address: str | None = None
 
     def __post_init__(self) -> None:
+        self._check_types()
         _require_aware(self.created_at, "created_at")
         _require_correlation_id(self.correlation_id)
         if self.principal_type is ActorType.OPERATOR:
@@ -260,6 +322,18 @@ class SecurityEventRecord:
             _require_text(getattr(self, column), column)
         self._check_values()
         self._check_columns_for_reason()
+
+    def _check_types(self) -> None:
+        # QA-M1-18-2: a str here (even a presented credential) would reach the driver, whose
+        # error text quotes it. The messages name the column only, never the value.
+        if not isinstance(self.id, uuid.UUID):
+            raise TypeError("id must be a UUID")
+        if not isinstance(self.reason, SecurityEventReason):
+            raise TypeError("reason must be a SecurityEventReason")
+        if self.credential_id is not None and not isinstance(self.credential_id, uuid.UUID):
+            raise TypeError("credential_id must be a UUID")
+        if self.principal_type is not None and not isinstance(self.principal_type, ActorType):
+            raise TypeError("principal_type must be an ActorType")
 
     def _check_values(self) -> None:
         for column, value in (

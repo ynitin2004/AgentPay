@@ -1,7 +1,7 @@
 """Why an agent credential was rejected, and the problem code each reason maps to.
 
-API_SPEC §3.5 rows R3 to R8 and DATA_MODEL §5.3. The header-level reasons (R1, R2) and the
-human-token reasons join this module with agent authentication (M1-05) and human
+API_SPEC §3.5 rows R3 to R8 and DATA_MODEL §5.3. The header-level reasons (R1, R2) are
+``agentpay.identity.access.HeaderRejection``; the human-token reasons join with human
 authentication (M1-16).
 """
 
@@ -11,6 +11,7 @@ from enum import StrEnum
 
 from agentpay.identity.credentials import CredentialCheck
 
+UNAUTHENTICATED = "unauthenticated"
 INVALID_CREDENTIAL = "invalid_credential"
 CREDENTIAL_EXPIRED = "credential_expired"
 CREDENTIAL_REVOKED = "credential_revoked"

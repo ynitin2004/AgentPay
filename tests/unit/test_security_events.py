@@ -59,20 +59,43 @@ CLI_REASONS = (
 )
 
 
+HEADER_REASONS = (
+    SecurityEventReason.MISSING_AUTHORIZATION,
+    SecurityEventReason.MALFORMED_AUTHORIZATION,
+)
+AGENT_VALUE_REASONS = (SecurityEventReason.MALFORMED_CREDENTIAL, *CREDENTIAL_REASONS)
+HUMAN_REASONS = JWT_REASONS + TENANTLESS_HUMAN_REASONS + CLI_REASONS
+
+
 def _valid_columns(reason: SecurityEventReason) -> dict[str, Any]:
-    """The columns DATA_MODEL §11.2 fills for ``reason``, besides the common ones."""
+    """The columns DATA_MODEL §11.2 fills for ``reason``, besides the common ones.
+
+    ``principal_type`` follows ADR-067: agent for every ``agp_`` reason, human for every reason
+    about a human, absent only for R1 and R2."""
     columns: dict[str, Any] = {}
     if reason not in CLI_REASONS:
         columns.update(REQUEST)
-    if reason is SecurityEventReason.MALFORMED_CREDENTIAL:
+    if reason in AGENT_VALUE_REASONS:
         columns["principal_type"] = ActorType.AGENT
     if reason in CREDENTIAL_REASONS:
         columns["credential_id"] = CREDENTIAL_ID
-    if reason in JWT_REASONS:
+    if reason in HUMAN_REASONS:
         columns["principal_type"] = ActorType.HUMAN
     if reason in TENANTLESS_HUMAN_REASONS + CLI_REASONS:
         columns.update(HUMAN)
     return columns
+
+
+def test_principal_type_is_a_function_of_the_reason_alone() -> None:
+    """ADR-067: the table names a principal type for every reason except R1 and R2."""
+    for reason, columns in SECURITY_EVENT_COLUMNS.items():
+        if reason in HEADER_REASONS:
+            assert columns.principal_type is None, reason
+        elif reason in AGENT_VALUE_REASONS:
+            assert columns.principal_type is ActorType.AGENT, reason
+        else:
+            assert reason in HUMAN_REASONS
+            assert columns.principal_type is ActorType.HUMAN, reason
 
 
 def _event(reason: SecurityEventReason, **columns: Any) -> SecurityEventRecord:
@@ -268,7 +291,7 @@ def test_a_column_the_reason_fills_is_required(reason: SecurityEventReason, colu
         _event(reason, **columns)
 
 
-@pytest.mark.parametrize("reason", [SecurityEventReason.MALFORMED_CREDENTIAL, *JWT_REASONS])
+@pytest.mark.parametrize("reason", [*AGENT_VALUE_REASONS, *HUMAN_REASONS])
 def test_a_reason_that_names_a_principal_type_requires_it(reason: SecurityEventReason) -> None:
     columns = _valid_columns(reason)
     del columns["principal_type"]
@@ -358,6 +381,98 @@ def test_no_column_can_hold_a_secret_by_design() -> None:
     }
 
 
+_PRESENTED_TEXT = "agp_" + str(CREDENTIAL_ID) + "_" + "s" * 43
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("id", "0193e5a8-7b2c-7d4e-9f10-2a3b4c5d6e7f"),
+        ("id", Secret("x")),
+        ("credential_id", _PRESENTED_TEXT),
+        ("credential_id", Secret(_PRESENTED_TEXT)),
+        ("credential_id", str(CREDENTIAL_ID)),
+        ("reason", "unknown_credential"),
+        ("reason", AuthFailureReason.UNKNOWN_CREDENTIAL),
+        ("principal_type", "agent"),
+    ],
+)
+def test_identifier_reason_and_principal_columns_are_type_checked(
+    column: str, value: object
+) -> None:
+    """QA-M1-18-2. Every other column is valid, so the type check is what refuses it; the
+    message names the column and never echoes the value."""
+    reason = SecurityEventReason.UNKNOWN_CREDENTIAL
+    values: dict[str, Any] = {
+        "id": uuid.uuid4(),
+        "created_at": NOW,
+        "reason": reason,
+        "correlation_id": "req-1",
+        **_valid_columns(reason),
+    }
+    SecurityEventRecord(**values)  # control: valid as given
+    values[column] = value
+    with pytest.raises(TypeError, match=column) as refused:
+        SecurityEventRecord(**values)
+    assert "s" * 43 not in str(refused.value)
+
+
+def test_created_at_must_be_a_datetime() -> None:
+    with pytest.raises(TypeError, match="created_at"):
+        SecurityEventRecord(
+            id=uuid.uuid4(),
+            created_at="2026-12-17T09:30:00Z",  # type: ignore[arg-type]
+            reason=SecurityEventReason.MISSING_AUTHORIZATION,
+            correlation_id="req-1",
+            **REQUEST,
+        )
+
+
+@pytest.mark.parametrize(
+    "correlation_id",
+    [
+        _PRESENTED_TEXT,
+        "AGP_" + "x" * 10,
+        "req-Agp_1",
+        "x" * 100 + "aGp_",
+        "agp_",
+    ],
+)
+def test_a_correlation_id_containing_agp_in_any_case_is_refused(correlation_id: str) -> None:
+    """ADR-069 (2): both record types refuse it; the message never echoes the value."""
+    with pytest.raises(ValueError, match="correlation_id") as security:
+        _with_correlation_id(correlation_id)
+    assert correlation_id not in str(security.value)
+    with pytest.raises(ValueError, match="correlation_id") as audit:
+        AuditRecord(
+            id=uuid.uuid4(),
+            tenant_id=uuid.uuid4(),
+            created_at=NOW,
+            actor=Actor.agent(uuid.uuid4()),
+            action=AuditAction.AUTH_REJECTED,
+            resource_type=ResourceType.AGENT_CREDENTIAL,
+            resource_id=CREDENTIAL_ID,
+            correlation_id=correlation_id,
+            metadata={"reason": "agent_revoked"},
+        )
+    assert correlation_id not in str(audit.value)
+
+
+@pytest.mark.parametrize("correlation_id", ["agp-1", "ag_p", "req_agp", "a.gp_1", "agentpay_1"])
+def test_correlation_ids_near_the_prefix_are_kept(correlation_id: str) -> None:
+    assert _with_correlation_id(correlation_id).correlation_id == correlation_id
+
+
+def _with_correlation_id(correlation_id: str) -> SecurityEventRecord:
+    return SecurityEventRecord(
+        id=uuid.uuid4(),
+        created_at=NOW,
+        reason=SecurityEventReason.MISSING_AUTHORIZATION,
+        correlation_id=correlation_id,
+        **REQUEST,
+    )
+
+
 def test_principal_type_cannot_be_the_operator() -> None:
     columns = REQUEST | {"principal_type": ActorType.OPERATOR}
     with pytest.raises(ValueError, match="principal"):
@@ -427,7 +542,8 @@ def test_the_count_survives_a_failed_insert() -> None:
 
     store = IdentityStore()
     counter = RecordingCounter()
-    event = _event(SecurityEventReason.SECRET_MISMATCH, credential_id=CREDENTIAL_ID, **REQUEST)
+    reason = SecurityEventReason.SECRET_MISMATCH
+    event = _event(reason, **_valid_columns(reason))
     with store.factory() as uow:
         uow.security_events = FailingSecurityEvents()  # type: ignore[assignment]
         with pytest.raises(RuntimeError):
@@ -481,6 +597,7 @@ def test_unknown_credential_is_recorded_with_its_prefix_only_and_counted() -> No
 
     event = _event(
         SecurityEventReason(rejection.reason.value),
+        principal_type=ActorType.AGENT,
         credential_id=rejection.credential_id,
         **REQUEST,
     )

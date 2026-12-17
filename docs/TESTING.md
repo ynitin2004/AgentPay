@@ -286,8 +286,9 @@ build the record the way M1-05 will, from an `AuthenticateAgent` rejection.
 | Tenant-less failures cannot be `auth.rejected` audit rows (every tenant-less `AuthFailureReason`, upper-case and padded spellings, non-text reasons); the `AuthFailureReason` enum itself is accepted | `U::test_a_tenantless_failure_cannot_become_an_audit_row`, `SQ::test_auth_rejected_*` |
 | Tenant-less failures cannot be audited under **any** action | **Not met**: `SQ::test_no_audit_action_accepts_a_tenantless_failure_reason` (strict xfail QA-M1-18-3) |
 | A `Secret` is refused by every text column and the human pair; a presented credential is refused as method and client address; human IDs over 255 characters are refused | `U::test_a_secret_cannot_be_put_in_a_text_column`, `SQ::test_a_secret_object_is_refused_*`, `SQ::test_a_presented_credential_is_refused_by_the_constrained_text_columns` |
-| No row carries a full credential through `correlation_id` | **Not met**: `SQ::test_a_presented_credential_is_refused_as_a_correlation_id` (strict xfail QA-M1-18-4); control `SQ::test_the_correlation_pattern_admits_a_presented_credential` |
-| `id`, `credential_id`, `reason` are type-checked, so a presented credential in `credential_id` never reaches the driver (whose error text quotes it) | **Not met**: `SQ::test_identifier_and_reason_columns_are_type_checked` (6), `IQ::test_a_presented_credential_in_credential_id_never_reaches_the_driver` (strict xfails QA-M1-18-2). Holding today: the uuid column keeps it out of every row (`IQ::test_a_mistyped_credential_id_never_lands_in_a_row`) and `scrub_text` redacts it from the driver message and SQLAlchemy's `[parameters: …]` (checked by hand, see QA-M1-18-2) |
+| No row carries a full credential through `correlation_id` (ADR-069 (2); fixed in M1-05, QA-M1-18-4) | `SQ::test_a_presented_credential_is_refused_as_a_correlation_id` (6 spellings, refused for the prefix, value not echoed), `SQ::test_an_audit_record_refuses_*`; control `SQ::test_the_correlation_pattern_admits_the_credential_shape_without_its_prefix` |
+| `id`, `credential_id`, `reason`, `principal_type` are type-checked, so a presented credential in `credential_id` never reaches the driver (fixed in M1-05, QA-M1-18-2); the app engine hides bound parameters from database errors | `SQ::test_identifier_and_reason_columns_are_type_checked` (8, `TypeError` naming the column), `IQ::test_a_presented_credential_in_credential_id_never_reaches_the_driver`, `IQ::test_the_app_engine_hides_bound_parameters_from_database_errors`; also `IQ::test_a_mistyped_credential_id_never_lands_in_a_row` |
+| ADR-067: `principal_type` is a function of the reason, declared and enforced | `SQ::test_every_reason_has_a_column_rule_matching_its_principal` (independent table), `SQ::test_a_record_with_the_wrong_principal_type_is_refused` (18); every `SQ`/`IQ`/`CQ` fixture sets `principal_type` per ADR-067 and `SQ::test_the_fixture_records_are_accepted` proves the fixtures build, so a `pytest.raises` cannot pass because the fixture itself is invalid |
 | Any record the Python side accepts inserts: IPv4/IPv6 forms (unspecified, upper case, full form, IPv4-mapped, IPv4-compatible, all-ones), a 2048-code-point astral path, 255-code-point astral human IDs, a 16-letter method, C1 / U+2028 / U+202E in a path | `IQ::test_edge_values_the_record_accepts_also_insert` (11) |
 | NUL and lone surrogates refused by the record before the database | **Not met**: `IQ::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4, strict xfail QA-M1-18-1); control `IQ::test_the_database_does_refuse_those_values` |
 | The count survives an insert that fails: a fake that raises, a rolled-back unit of work, a primary-key violation, and a revoked INSERT privilege | `U::test_the_count_survives_a_failed_insert`, `U::test_a_rolled_back_event_*`, `I::test_a_rolled_back_event_is_counted_but_not_stored`, `IQ::test_the_count_survives_an_insert_the_database_refuses`, `IQ::test_the_count_survives_a_revoked_insert_privilege` |
@@ -308,6 +309,59 @@ first, mutated with the editor, restored with the editor, and compared with the 
 | D: `auth.rejected` reason check disabled in `AuditRecord` | `U` (7) | `SQ` (10) |
 | E (schema, inside the test): `NOT VALID` foreign key `security_events.credential_id` → `agent_credentials(id)` | — | `IQ::...[fk_mutant]` observes the real writer waiting (asserted) |
 
+### M1 agent authentication over HTTP (M1-05)
+
+`UA` = `tests/unit/test_agent_authentication.py` (in-memory fakes, the real app);
+`IA` = `tests/integration/test_agent_auth_http.py` (PostgreSQL as `agentpay_app`, wired as
+`build_app` wires it); `US` = `tests/unit/test_api_startup.py`; `UR` =
+`tests/unit/test_request_origin.py`. Two routes exist only in the test applications
+(ADR-059 (6)): a scoped `/v1/test-only/purchase-reader` and a `:path` route that lets a
+decoded `?` or NUL reach the dependency.
+
+| Guarantee | Test |
+| --- | --- |
+| R1-R8, `secret_unverifiable`, R11, R16: status, code, `WWW-Authenticate` on 401 only, `Cache-Control: no-store`, and the one security-event or audit row (none for R11) | `UA::test_r*`, `UA::test_a_revoked_credential_under_an_unloaded_pepper_*`, `IA::test_r*` |
+| R1-R3 stay `401` and are counted when their row cannot be written; R16 stays `403` when its audit row cannot be written | `UA::test_r1_is_still_401_*`, `UA::test_r3_is_still_401_*`, `UA::test_r16_is_still_403_*`, `IA::test_r11_database_unreachable_is_503_and_r1_is_still_401` |
+| QA-M1-18-5: a decoded `?`, NUL, controls, `#`, `%`, invalid UTF-8 or a path over 2,048 characters is stored re-encoded and counted, never a 500/503 | `UA::test_a_decoded_query_*`, `UA::test_a_path_over_2048_*`, `IA::test_a_hostile_path_*`, `UR` (including two Hypothesis properties) |
+| ADR-068: `client_address` is the socket peer only (zone index dropped, non-IP null, forwarding headers ignored); uvicorn runs with `proxy_headers=False` | `UA::test_the_client_address_is_the_socket_peer_only`, `UR::test_an_ip_peer_*`, `UR::test_anything_else_is_no_address`, `US::test_uvicorn_runs_without_proxy_header_trust` |
+| ADR-069: an `agp_` correlation ID (any case) is replaced, never echoed, logged or stored, and both record types refuse it | `tests/unit/test_correlation.py::test_an_id_containing_agp_*`, `UA::test_a_credential_sent_as_the_correlation_id_*`, `IA::test_a_credential_in_the_correlation_header_*`, `tests/unit/test_security_events.py::test_a_correlation_id_containing_agp_*` |
+| QA-M1-04-1 / F-30: the API process refuses to start without a safe pepper (checked before the database password) | `US`, `tests/unit/test_credentials_qa.py::test_the_api_process_refuses_to_start_without_a_pepper` (xfail removed; with a control build that has the pepper), `SA::test_the_api_process_refuses_to_start_without_a_safe_pepper` (7) |
+
+QA files for M1-05 (2026-12-17, uncommitted tree on `4fd0797`): `SA` =
+`tests/security/test_agent_auth_attacks.py` (no database; includes the real process
+`python -m apps.api.main`); `IAQ` = `tests/integration/test_agent_auth_http_qa.py` (the app
+`apps.api.main.main()` builds, served by a real uvicorn with the keyword arguments `main()` passes
+to `uvicorn.run`; requests over a socket with `http.client`, so uvicorn's own decoding applies);
+`CA` = `tests/concurrency/test_agent_auth_http_races.py` (real uvicorn, many connections).
+
+| Guarantee | Test |
+| --- | --- |
+| R2 header shapes: scheme only, empty value, two spaces, tab separator, trailing space or tab, space inside the value, other schemes, no scheme, non-ASCII, one byte over 8,192 (and exactly 8,192 accepted); more than one header whatever the values; `Bearer` case-insensitive with the value kept exactly; only lowercase `agp_` reaches the agent verifier | `SA::test_a_malformed_header_*` (14), `SA::test_the_8192_byte_boundary_is_exact`, `SA::test_more_than_one_header_*`, `SA::test_the_scheme_is_case_insensitive_*`, `SA::test_only_the_exact_lowercase_prefix_*` |
+| Fail closed (R11): R4 is `503`, never `200`/`401`/`500`, when the store breaks at enter, read, insert or commit, or the clock, keyring or counter raises; the exception text never reaches the response; R1-R3 stay `401` and counted when their write breaks at any step or the clock raises; a non-`agp_` bearer is `503`, unrecorded and uncounted, until M1-16; an app without identity wiring refuses everything | `SA::test_r4_fails_closed_*` (7), `SA::test_r1_to_r3_stay_401_*` (10), `SA::test_a_value_for_the_human_verifier_*` (3), `SA::test_an_app_without_identity_wiring_*` |
+| Fail closed against PostgreSQL: SELECT on `agent_credentials` revoked → valid credential `503`, R1 still `401` and stored; INSERT on `security_events` revoked → R4/R5 `503` and counted, R1-R3 `401` and counted; INSERT on `audit_events` revoked → R6 `503`, R16 still `403`; UPDATE on `agent_credentials` revoked → first use `503`; the application role loses LOGIN and its sessions are terminated → `503`, R1 `401`, and the API recovers when LOGIN returns | `IAQ::test_without_*` (4), `IAQ::test_a_role_that_cannot_connect_fails_closed` |
+| The real process: local configuration with no reachable database serves `/healthz`, R1 `401`, agent credential `503`, JWT-shaped value `503`; startup WARNING logged; no log line carries the presented secret, an `agp_` correlation ID, a credential in the query string or path, or the pepper | `SA::test_the_local_process_serves_and_fails_closed_without_a_database` |
+| QA-M1-18-5 through uvicorn: 16 hostile segments (`%3F`, `%23`, `%00`, `%0A`, `%0D%0A`, `%7F`, C1, `%FF`, `%C3%28`, an encoded surrogate, a bidi override, `%25`, `%2F`, `%20`, 5,000 characters, 2,000 `%00`) × R1/R3/R4, with a real query string carrying a marker: `401`, one row, counted once, stored path ≤ 2,048, no `?`/`#`/control character, decodes back to what uvicorn decoded (or a prefix of it when cut), marker absent | `IAQ::test_a_hostile_path_is_stored_counted_and_answered_401` (48). CR/LF are tested on a `{thing}` route (Starlette's `[^/]+` admits them; `{thing:path}` does not, so such a path is a `404` before authentication) |
+| ADR-068 through uvicorn with `main()`'s arguments: `X-Forwarded-For` (single, chain, with proto, garbage), `Forwarded`, `X-Real-IP` never change `client_address` (`127.0.0.1`) | `IAQ::test_forwarding_headers_*` (6), `IAQ::test_the_server_runs_with_mains_arguments_and_no_proxy_trust` |
+| ADR-069 through the app and uvicorn: lower, upper, mixed, embedded `agp_` correlation IDs are replaced by a UUID that is echoed, stored and used in the problem body; the refused value is in no response, row or log record | `SA::test_a_correlation_id_with_the_prefix_*` (5), `IAQ::test_a_correlation_id_with_the_prefix_is_replaced_everywhere` (3) |
+| R16 stores the route template even when the raw path holds a credential; holding the scope passes | `IAQ::test_r16_*` (2) |
+| A header (`X-Tenant-ID`, `X-Agent-ID`) or query parameter cannot choose the tenant or agent of `/v1/agents/me`; a SUSPENDED agent authenticates (ADR-059 (4)) | `IAQ::test_a_request_cannot_choose_its_tenant`, `IAQ::test_a_suspended_agent_still_authenticates` |
+| After the module: no `security_events` or `audit_events` row and no captured log line holds a presented marker secret (any case), an issued secret, a stored hash (hex) or the pepper; no stored correlation ID contains `agp_` | `IAQ::test_zz_no_row_or_log_line_holds_a_secret_or_a_hash` |
+| A credential in the URL path is not stored | **Not met**: `IAQ::test_a_credential_in_the_path_is_not_stored` (3, strict xfail QA-M1-05-1); control `IAQ::test_a_credential_in_the_path_is_redacted_from_the_request_log` |
+| 120 concurrent requests on separate connections (30 valid, 12 each of R1-R5, 10 each of R6-R8): every answer has the expected status and code; every rejection has exactly one row in the table DATA_MODEL names and every success none; the counter delta equals the stored rows per reason; method, path and address stored correctly; every valid credential has `last_used_at`; reconciliation clean | `CA::test_one_hundred_and_twenty_mixed_requests_store_exactly_one_record_each` |
+| 40 requests racing a rotation or a revocation of the same credential: each is `200` or `401 credential_revoked`; the `auth.rejected` rows (reason `credential_rotated` / `agent_revoked`) equal the `401` answers one for one; afterwards the credential is refused; reconciliation clean | `CA::test_requests_racing_a_rotation_or_revocation_*` (2) |
+
+Mutation proof (M1-05 QA, 2026-12-17, uncommitted tree on `4fd0797`). Each file was copied
+first, mutated with the editor, restored with the editor, and compared with the SHA-256 taken
+before the mutation (all six matched):
+
+| Mutation | Failed (QA tests) |
+| --- | --- |
+| A: `normalise_request_path` returns the decoded path unchanged | `IAQ` (30 failed) |
+| B: count after the write (`record_without_read` counts after commit; `count_then_record` counts after `add`) | `SA` (12), `IAQ::test_without_insert_on_security_events_*` |
+| C: fail-closed wrapper in `AuthenticateAgent` narrowed to `ZeroDivisionError` | `SA` (8), `IAQ` (5: every privilege and NOLOGIN test) |
+| D: `proxy_headers=False` removed from `apps/api/main.py` | `IAQ::test_the_server_runs_*`, `IAQ::test_forwarding_headers_*` (4 of 6: the `X-Forwarded-For` cases) |
+| E: `accept_or_generate` checks `agp_` case-sensitively | `SA` (4), `IAQ` (3) |
+
 ### Known defects held as strict xfails
 
 A strict xfail documents a defect that is not fixed yet. It fails the run (XPASS) as soon as
@@ -320,12 +374,10 @@ the defect is fixed, so the marker must then be removed. Current list:
 | `tests/security/test_secret_and_text_scrubbing.py::test_header_style_pairs_inside_quoted_strings_are_scrubbed` | M1-21 QA: a `Name: value` pair inside a quoted string (`{"note": "password: S"}`) keeps the secret; rule 5i refuses a name preceded by a quote |
 | `tests/security/test_secret_and_text_scrubbing.py::test_percent_encoded_nested_query_secrets_are_scrubbed` | M1-21 QA: a percent-encoded query inside a query value (`?next=%2Fcb%3Ftoken%3DS`) is not decoded, so the token is logged |
 | `tests/integration/test_identity_schema_qa.py::test_lifetime_check_rejects_infinite_timestamps` (`infinity`, `-infinity`) | QA-M1-03-1: `agent_credentials_lifetime` accepts `created_at = expires_at = 'infinity'` (a credential that never expires) and `'-infinity'`, because `±infinity + interval` is `±infinity` and both bounds hold |
-| `tests/unit/test_credentials_qa.py::test_the_api_process_refuses_to_start_without_a_pepper` | QA-M1-04-1: nothing calls `credential_keyring_from_settings` at process startup; `apps.api.main.build_app` builds with no pepper set (planned for M1-05) |
 | `tests/unit/test_credentials_qa.py::test_a_name_that_renders_blank_is_rejected` (13 code points) | QA-M1-04-4 (Low): a name made only of blank-rendering code points is accepted, e.g. U+034F, U+FE0F, U+180B, U+17B4, U+E0100, reserved U+2065 / U+FFF0, and U+2800 braille blank. These are Unicode `Default_Ignorable_Code_Point` characters outside `Cf` (plus U+2800), so neither the edge rule (`Zs`/`Zl`/`Zp`/`Cf`) nor the bidi/Hangul list sees them; the same characters are accepted at a name's edges |
 | `tests/integration/test_security_events_qa.py::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4) | QA-M1-18-1 (Low): `SecurityEventRecord` accepts NUL in `human_issuer` / `human_subject` and lone surrogates in `human_subject` / `request_path`; psycopg refuses NUL (`DataError`) and cannot encode a surrogate (`UnicodeEncodeError`), so the insert fails instead of the record |
-| `tests/security/test_security_events_qa.py::test_identifier_and_reason_columns_are_type_checked` (6), `tests/integration/test_security_events_qa.py::test_a_presented_credential_in_credential_id_never_reaches_the_driver` | QA-M1-18-2 (Low): `id`, `credential_id` and `reason` are not type-checked; a `str` (including a whole presented credential), a `Secret`, or a plain-`str` reason is accepted. A presented credential as `credential_id` reaches PostgreSQL, whose error (`invalid input syntax for type uuid: "agp_…_<secret>"`) and SQLAlchemy's `[parameters: …]` quote it |
 | `tests/security/test_security_events_qa.py::test_no_audit_action_accepts_a_tenantless_failure_reason` (4) | QA-M1-18-3 (Low): only `auth.rejected` checks its `reason`; `access.denied` accepts `unknown_credential`, `secret_mismatch`, `secret_unverifiable`, `malformed_credential` |
-| `tests/security/test_security_events_qa.py::test_a_presented_credential_is_refused_as_a_correlation_id` | QA-M1-18-4 (Low, spec conflict): the API correlation-ID pattern contains `_` and `-`, so a whole `agp_<id>_<secret>` sent as `X-Correlation-ID` is accepted and would be stored on every security-event and audit row of the request, against API_SPEC §9 |
+| `tests/integration/test_agent_auth_http_qa.py::test_a_credential_in_the_path_is_not_stored` (3) | QA-M1-05-1 (Medium): `normalise_request_path` keeps the path's content, so a whole `agp_<id>_<secret>` the client puts in the URL path (as a segment, or after a percent-encoded `?`, any case) is stored in `security_events.request_path`, against API_SPEC §3.5 ("No row ever contains a secret … or the presented credential"); the JSON log formatter redacts the same value from the request log line |
 
 Fixed and now asserted normally:
 
@@ -346,6 +398,15 @@ Fixed and now asserted normally:
   `CREDENTIAL_PEPPERS_PREVIOUS` now means none; a comma can no longer be part of a pepper;
   edge whitespace is refused for current and previous peppers alike; a failed `BEGIN` returns
   the connection to the pool (`U::test_a_failed_begin_returns_the_connection_to_the_pool`).
+- M1-05 QA verification (2026-12-17): QA-M1-04-1 for the API process (the CLI does not exist
+  yet; M1-17 must make the same startup call); QA-M1-18-2 (type checks; `hide_parameters`);
+  QA-M1-18-4 (ADR-069 (1), (2); the database backstop is M1-22); QA-M1-18-5 (path
+  re-encoded, counted before the record is built). Before the markers were removed, the QA
+  fixtures were corrected for ADR-067: `_record()` and `_event()` built an R4 record without
+  `principal_type`, which the record now refuses, so several `pytest.raises` tests (and the
+  QA-M1-18-2 XPASSes) were passing because the fixture itself was invalid. The fixtures now set
+  `principal_type` from an independent ADR-067 table, a control proves they build, and the
+  type-check test matches `TypeError` naming the column.
 - M1-21 QA verification (QA R1, R2, S1, T1-T3 from M1-13): `scrub_text` no longer recurses
   (`a=a=a=…` and `GET /a=a=a=…` are logged normally), runs in linear time on pathological
   input (21 shapes at 100,000 characters, each well under 1 s), and caps one string at

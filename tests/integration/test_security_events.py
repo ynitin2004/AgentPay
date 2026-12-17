@@ -126,6 +126,7 @@ def _record_rejection(
     assert not rejection.reason.possession_proven
     event = _event(
         SecurityEventReason(rejection.reason.value),
+        principal_type=ActorType.AGENT,
         credential_id=rejection.credential_id,
         **REQUEST,
     )
@@ -155,7 +156,7 @@ def test_unknown_credential_writes_a_row_with_no_secret_and_counts_it(
     assert row is not None
     assert row["reason"] == "unknown_credential"
     assert row["credential_id"] == credential_id
-    assert row["principal_type"] is None
+    assert row["principal_type"] == "agent"  # ADR-067
     assert row["human_issuer"] is None
     assert row["human_subject"] is None
     assert row["request_method"] == "GET"
@@ -243,12 +244,17 @@ def _columns_for(reason: SecurityEventReason) -> dict[str, Any]:
         SecurityEventReason.PLATFORM_ADMIN_GRANTED,
         SecurityEventReason.PLATFORM_ADMIN_REVOKED,
     ):
-        return {"human_issuer": "https://issuer.example", "human_subject": "operator-seeded"}
+        return {
+            "principal_type": ActorType.HUMAN,
+            "human_issuer": "https://issuer.example",
+            "human_subject": "operator-seeded",
+        }
     columns: dict[str, Any] = {
         "request_method": "POST",
         "request_path": "/v1/tenants",
         "client_address": "2001:db8::7",
     }
+    # principal_type per reason (ADR-067); null only for R1 and R2.
     if reason is SecurityEventReason.MALFORMED_CREDENTIAL:
         columns["principal_type"] = ActorType.AGENT
     elif reason.value.startswith("jwt_"):
@@ -258,11 +264,13 @@ def _columns_for(reason: SecurityEventReason) -> dict[str, Any]:
         SecurityEventReason.SECRET_MISMATCH,
         SecurityEventReason.SECRET_UNVERIFIABLE,
     ):
+        columns["principal_type"] = ActorType.AGENT
         columns["credential_id"] = uuid.uuid4()
     elif reason in (
         SecurityEventReason.PRINCIPAL_TYPE_NOT_ALLOWED,
         SecurityEventReason.INSUFFICIENT_ROLE,
     ):
+        columns["principal_type"] = ActorType.HUMAN
         columns.update(human_issuer="https://issuer.example", human_subject="no-tenant-user")
     return columns
 
@@ -350,7 +358,12 @@ def test_the_insert_takes_no_lock_on_identity_rows(
     ``security_events`` has no foreign key that would take ``FOR KEY SHARE`` on either row."""
     counter, _ = metrics
     credential_id = _register(uow, _create_tenant(app))
-    event = _event(SecurityEventReason.SECRET_MISMATCH, credential_id=credential_id, **REQUEST)
+    event = _event(
+        SecurityEventReason.SECRET_MISMATCH,
+        principal_type=ActorType.AGENT,
+        credential_id=credential_id,
+        **REQUEST,
+    )
 
     def insert() -> None:
         with uow() as unit:

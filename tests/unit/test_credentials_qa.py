@@ -1049,17 +1049,20 @@ def _no_pepper_in_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
     yield
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT QA-M1-04-1: no process calls credential_keyring_from_settings at startup; the "
-        "API builds with no AGENTPAY_CREDENTIAL_PEPPER, so 'a missing pepper stops startup' "
-        "(M1-04, ADR-060, FAILURE_MATRIX F-30) is not met by any process yet"
-    ),
-)
 @pytest.mark.usefixtures("_no_pepper_in_environment")
 def test_the_api_process_refuses_to_start_without_a_pepper() -> None:
+    """QA-M1-04-1, fixed in M1-05. The control builds the same app with the pepper, so the
+    refusal is caused by the missing pepper and nothing else."""
     from apps.api.main import build_app
 
-    with pytest.raises(CredentialPepperConfigurationError):
-        build_app(_settings(environment="test"))
+    database = {"postgres_app_password": "agentpay-local-only"}
+    with pytest.raises(CredentialPepperConfigurationError, match="AGENTPAY_CREDENTIAL_PEPPER"):
+        build_app(_settings(environment="test", **database))
+    build_app(
+        _settings(
+            environment="test",
+            credential_pepper="qa-startup-pepper",
+            credential_pepper_id="qa",
+            **database,
+        )
+    )

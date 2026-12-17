@@ -29,6 +29,7 @@ from agentpay.application.security_events import record_security_event
 from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.application.views import IssuedCredential
 from agentpay.audit.records import SecurityEventReason, SecurityEventRecord
+from agentpay.domain.principals import ActorType
 from agentpay.infrastructure.db.unit_of_work import sql_unit_of_work_factory
 from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.observability.metrics import SECURITY_EVENTS_METRIC, SecurityEventMetrics
@@ -83,6 +84,8 @@ def _rejection_in_one_transaction(
                     created_at=datetime.now(UTC),
                     reason=reason,
                     correlation_id=correlation_id,
+                    # ADR-067: R4/R5 are about an agp_ value.
+                    principal_type=ActorType.AGENT,
                     credential_id=credential_id,
                     **HTTP,
                 ),

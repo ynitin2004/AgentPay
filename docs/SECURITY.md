@@ -80,7 +80,7 @@ ADR numbers refer to `DECISIONS.md`.
 | Append-only audit: application role may insert and select, not update or delete; migrations use a separate privileged role | INV-8 | M0 (roles, M0-10), M1 (audit table grants) | `tests/integration/test_db_roles.py` (role split, M0-12). Fixed (M0 QA re-verification): neither role can connect to `postgres` or `template1` or has TEMPORARY on any database; a database created later is closed by re-running bootstrap (tested). M1-03 QA (2026-12-17, uncommitted tree on `a949bd7`): `audit_events` and `security_events` grant `agentpay_app` SELECT and INSERT only; UPDATE, DELETE, `ON CONFLICT DO UPDATE`, `MERGE`, writable CTEs, `FOR UPDATE`/`SHARE` locks, `LOCK ... ACCESS EXCLUSIVE`, TRUNCATE, rules, RLS changes, and `COPY` to a server file are refused (`tests/integration/test_identity_schema.py`, `tests/integration/test_identity_schema_qa.py`; proven to fail when DELETE is granted). Append-only holds against the application only; the migration role (owner) can still change rows |
 | Identity invariants in the database (DATA_MODEL §2, ID-1 to ID-11) as a backstop to the application | T-01, T-02, T-03, T-06 | M1 | M1-03 QA (2026-12-17): composite FKs stop a credential or rotation chain naming another tenant's agent or credential; the application cannot change `tenant_id`, `agent_id`, `scopes`, `expires_at`, `issuer`, `subject` (column grants, also through upserts); no DELETE on any identity table; at most one current credential per agent and one tenant per human, also under 16 concurrent transactions with no application lock (`tests/concurrency/test_identity_schema_races.py`); `REVOKED` agents and credentials cannot be reopened by any UPDATE form, and the application cannot disable the trigger; credential hash column holds exactly 32 bytes. Open: QA-M1-03-1 (strict xfail) — `agent_credentials_lifetime` accepts `infinity`/`infinity`, a never-expiring credential. Not enforced by the database (application only, M1-04): NFC normalisation of names (`'Café'` and `'Café'` are distinct rows), Unicode whitespace other than what `\s` matches in the database locale (for example a trailing U+00A0 is accepted) |
 | Functions created by the migration role are not executable by PUBLIC or the application role unless granted (M1-14) | T-06 (privilege escalation through a definer function) | M1 | M1-03/M1-14 QA (2026-12-17): global default privilege in `da22c6d2308c`; functions and procedures in `agentpay` and in `public` are refused to `agentpay_app` until granted; the trigger still fires; no `SECURITY DEFINER` function exists (`tests/integration/test_identity_schema.py`, `tests/integration/test_identity_schema_qa.py`; proven to fail when the default is restored to PUBLIC) |
-| Fail closed if identity, policy, grant, or approval verification cannot complete | T-01, T-13, T-16 | M1, M4, M5 | M1-04 QA (2026-12-17): an active credential whose pepper is not loaded raises `AuthenticationUnavailableError` and writes nothing; a revoked one is rejected (`secret_unverifiable`) (`tests/integration/test_credentials_qa.py`). **Open: QA-M1-04-1** (strict xfail) — the pepper check exists (`credential_keyring_from_settings`) but no process calls it at startup, so the API starts without a pepper (F-30 not met; scheduled for M1-05). Dependency-down tests per verifier planned |
+| Fail closed if identity, policy, grant, or approval verification cannot complete | T-01, T-13, T-16 | M1, M4, M5 | M1-04 QA (2026-12-17): an active credential whose pepper is not loaded raises `AuthenticationUnavailableError` and writes nothing; a revoked one is rejected (`secret_unverifiable`) (`tests/integration/test_credentials_qa.py`). M1-05 QA (2026-12-17, uncommitted tree on `4fd0797`): `apps.api.main.build_app` calls `credential_keyring_from_settings` before building anything; the real process `python -m apps.api.main` exits non-zero without a pepper, with an empty or padded one, or (hosted) with a short or the local-only one, and never prints the value (`tests/security/test_agent_auth_attacks.py`; QA-M1-04-1 fixed for the API). Any failure of agent verification after the credential parses is `503 authentication_unavailable`, never `200` or `500`: a store that breaks at enter/read/insert/commit, a raising clock, keyring or counter; against PostgreSQL, a revoked SELECT, INSERT or UPDATE privilege and a role that cannot log in (`tests/integration/test_agent_auth_http_qa.py`; mutation-proven). R1-R3 stay `401` and counted when their row cannot be written. Human-token (non-`agp_`) requests get `503`, unrecorded and uncounted, until M1-16 adds the verifier. The admin CLI does not exist yet; M1-17 must make the same startup call |
 | Synthetic identifiers only; no real PAN, CVV, bank credentials, or payment tokens | — | All | Review; gitleaks |
 
 ## Open items
@@ -89,7 +89,9 @@ ADR numbers refer to `DECISIONS.md`.
   creation and policy administration), G12 (audit for unauthenticated failures), and G13
   (no task for request-size limits) have security consequences and are not yet decided.
 - M1-04 QA open defects, each a strict xfail listed in `docs/TESTING.md` §4:
-  - QA-M1-04-1 (High, scheduled for M1-05): no process enforces the pepper at startup.
+  - QA-M1-04-1 (High): fixed for the API process by M1-05 and verified by QA (2026-12-17,
+    strict xfail removed; process-level test added). The CLI part follows with M1-17, which
+    creates the CLI.
   - QA-M1-04-4 (Low, re-verification 2026-12-17): a name made only of blank-rendering code
     points is accepted — `Default_Ignorable_Code_Point` characters outside `Cf` (U+034F,
     variation selectors, Mongolian free variation selectors, U+17B4/5, reserved U+2065 and
@@ -121,7 +123,22 @@ ADR numbers refer to `DECISIONS.md`.
   `security_events` holds a secret, token, hash or presented credential in the tested paths;
   tenant-less failures cannot be `auth.rejected`; the counter is incremented before the insert
   and its labels are only the 18 catalogue reasons; the insert takes no identity row lock
-  (ADR-063). Open, each a strict xfail in `docs/TESTING.md` §4:
+  (ADR-063). M1-05 fixes, verified by QA on 2026-12-17 (strict xfails removed, mutation-proven):
+  QA-M1-18-5 (the request path is re-encoded by `normalise_request_path` and R1–R3 are counted
+  before the record is built; 16 hostile segments × R1/R3/R4 through a real uvicorn),
+  QA-M1-18-4 (ADR-069 (1) and (2), any letter case; the database backstop is M1-22) and
+  QA-M1-18-2 (type checks on `id`, `credential_id`, `reason`, `principal_type`;
+  `hide_parameters=True` on the app engine, asserted on a real `IntegrityError`). ADR-068
+  verified through uvicorn with `main()`'s arguments: `X-Forwarded-For`, `Forwarded` and
+  `X-Real-IP` never change `client_address`. QA-M1-18-1 and -3 remain open. New from M1-05 QA:
+  - QA-M1-05-1 (Medium, strict xfail): `request_path` keeps the path's content, so a whole
+    `agp_<id>_<secret>` a client puts in the URL path (a segment, or after `%3F`, any case)
+    is stored in `security_events`, against API_SPEC §3.5 ("No row ever contains a secret …").
+    The log pipeline already redacts the same value. Suggested fix, by analogy with ADR-069:
+    redact an `agp_` run (case-insensitive) in `normalise_request_path`; needs an
+    `architect` decision because DATA_MODEL §3.7 now describes storing the path's content.
+
+  Listed as found:
   - QA-M1-18-5 (Medium, for M1-05, no xfail possible until the HTTP dependency exists):
     ASGI servers percent-decode the path (`uvicorn`: `unquote(raw_path)`), so a client can put
     `?` (`%3F`) or a control character (`%00`, `%0A`, `%7F`) into `scope["path"]`, and
@@ -152,7 +169,8 @@ ADR numbers refer to `DECISIONS.md`.
     UTF-8 instead of producing surrogates); reachable through a verified JWT `sub` or `iss`
     containing `\u0000` or an unpaired `\ud800` escape.
   - Observations: the per-reason column table (DATA_MODEL §11.2) is enforced in Python only;
-    no database `CHECK` backs it. `request_path` is the raw path by design, so a credential a
-    client puts in a URL path, and C1 / bidi-override characters, are stored as sent.
+    no database `CHECK` backs it. `request_path` keeps the path's content by design (re-encoded
+    since M1-05, so C1 / bidi-override characters are stored as `%XX` escapes), so a credential
+    a client puts in a URL path is still stored (now tracked as QA-M1-05-1).
 - T-21 residual risk: the MVP broker has no client authentication. Acceptable only while it is
   reachable on the internal Compose network alone; revisit before hosting (M9).
