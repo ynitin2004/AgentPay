@@ -8,7 +8,8 @@ Sources: plan §6 (tables, state machines) and §9 (security controls); ADR-014,
 `docs/ARCHITECTURE.md` §3, §4, §10, §15. Decisions this document needs that no accepted ADR
 covers are drafted as **ADR-060 to ADR-064** in `DECISIONS.md`. Text that depends on
 a Proposed ADR is marked with its number; if the user rejects one, this document changes before
-M1-03 starts.
+M1-03 starts. ADR-060 to ADR-071 are accepted. ADR-072 (no credential in `request_path`) and
+ADR-073 (tenant-less R18) are accepted (2026-12-17) and change §3.7, §9.8 and §11.2.
 
 Contents: 1 Conventions · 2 Identity invariants · 3 Tables · 4 Privileges · 5 Agent credential
 hashing · 6 Human token verification · 7 Authentication-path writes · 8 State machines ·
@@ -342,9 +343,9 @@ proven (ADR-059 (5)). ADR-064 also records platform-level privilege changes here
 | `reason` | `text` | Catalogue in §11.2, `CHECK` list (closed set, unlike audit actions) |
 | `principal_type` | `text` null | `agent` \| `human`. Fixed by `reason` (§11.2, ADR-067): `agent` for every `agp_` reason, `human` for every reason about a human; null only for `missing_authorization` and `malformed_authorization` |
 | `credential_id` | `uuid` null | The parsed `agp_<credential_id>` prefix (R4, R5). No FK: it may not exist |
-| `human_issuer`, `human_subject` | `text` null | Only from a **verified** token (R13–R15) or the CLI; never from an unverified JWT |
+| `human_issuer`, `human_subject` | `text` null | Only from a **verified** token (R13–R15, R18 per ADR-073) or the CLI; never from an unverified JWT |
 | `request_method` | `text` null | Null for CLI events |
-| `request_path` | `text` null | Path only, no query string; ≤ 2048 characters. HTTP events store the server-decoded path percent-encoded again (`normalise_request_path`, QA-M1-18-5), so a decoded `?`, `#`, `%`, control or non-ASCII character is stored as its `%XX` escape and an over-long path is cut at 2048 characters; the row is never refused for its path |
+| `request_path` | `text` null | Path only, no query string; ≤ 2048 characters; never contains `agp_` in any letter case (ADR-072, accepted 2026-12-17). HTTP events store the server-decoded path percent-encoded again (`normalise_request_path`, QA-M1-18-5), so a decoded `?`, `#`, `%`, control or non-ASCII character is stored as its `%XX` escape; then every credential run is replaced by `[REDACTED]`; then an over-long path is cut at 2048 characters. The row is never refused for its path. See "Request path redaction" below |
 | `client_address` | `inet` null | Socket peer address in M1, best effort (ADR-068): null when the server reports no peer or a peer that is not an IP address. Never taken from a forwarding header in M1; proxy-header trust is decided with hosting (M9-02). Null for CLI events |
 | `correlation_id` | `text` | As audit (including the `agp_` exclusion, ADR-069) |
 
@@ -368,17 +369,49 @@ CREATE TABLE agentpay.security_events (
       'jwt_malformed', 'jwt_algorithm', 'jwt_signature', 'jwt_issuer', 'jwt_audience',
       'jwt_not_yet_valid', 'jwt_claims', 'jwt_expired',
       'principal_type_not_allowed', 'insufficient_role',
-      'platform_admin_granted', 'platform_admin_revoked')),
+      'platform_admin_granted', 'platform_admin_revoked',
+      'forbidden_field')),                                          -- ADR-073
   CONSTRAINT security_events_principal_type_valid CHECK (principal_type IN ('agent', 'human')),
   CONSTRAINT security_events_human_pair CHECK ((human_issuer IS NULL) = (human_subject IS NULL)),
   CONSTRAINT security_events_human_lengths CHECK (
       char_length(human_issuer) <= 255 AND char_length(human_subject) <= 255),
   CONSTRAINT security_events_method_format CHECK (request_method ~ '^[A-Z]{1,16}$'),
   CONSTRAINT security_events_path_length CHECK (char_length(request_path) <= 2048),
+  CONSTRAINT security_events_path_no_credential CHECK (request_path !~* 'agp_'),  -- ADR-072
   CONSTRAINT security_events_correlation_id_format CHECK (correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
       AND correlation_id !~* 'agp_')  -- ADR-069
 );
 ```
+
+`forbidden_field` and `security_events_path_no_credential` arrive in one revision chained after
+the ADR-071 readiness revision (file `migrations/versions/<date>_<rev>_security_events_path_and_reason.py`;
+its ID is appended to `KNOWN_SCHEMA_REVISIONS`). Upgrade: drop and re-add
+`security_events_reason_valid` with the 19-reason list; `ADD CONSTRAINT
+security_events_path_no_credential` (validating: an existing row with `agp_` in its path stops
+the upgrade; the migration never rewrites rows of this append-only table). Downgrade: drop
+`security_events_path_no_credential`; restore the 18-reason list (stops if a `forbidden_field`
+row exists).
+
+**Request path redaction (ADR-072, accepted 2026-12-17, QA-M1-05-1).** `normalise_request_path` in
+`agentpay.audit.records`, in this order:
+
+1. `quote(path, safe="/:@!$&'()*+,;=-._~", encoding="utf-8", errors="replace")`; prefix `/` if absent (unchanged).
+2. Replace every match of `(?:%[0-9A-F])?agp_[A-Za-z0-9_-]*+` (`re.IGNORECASE | re.ASCII`)
+   with `[REDACTED]`. The run is `agp_` and the longest base64url run after it, so a whole
+   `agp_<credential_id>_<secret>` in any case goes, with no prefix kept. The optional `%X`
+   swallows an escape whose second hex digit is the run's `a` (decoded LF + `gp_` →
+   `%0Agp_` → `[REDACTED]`), so no `%` is left without its two digits.
+3. If longer than 2048: cut to 2048; then, if the result has a `[` with no `]` after it, cut at
+   that `[`; otherwise, if a `%` is among the last two characters, cut at it.
+
+Redacting after encoding is deliberate: `a`, `g`, `p`, `_` are never escaped, so a decoded
+`agp_` is still literal, and runs that only appear once encoded are caught too, so the
+backstop can never refuse a normalised path. The encoder always escapes `[` and `]`, so a literal
+`[` in a stored path is always this marker. Redaction can lengthen a path (4 → 10 characters),
+which is why the limit is applied last. A redacted path no longer maps back to exactly one
+decoded path; an unredacted one still does. `SecurityEventRecord` refuses a `request_path`
+containing `agp_` (any case) with `ValueError`; normalised output always passes. Residual risk
+(as ADR-069): a secret without its prefix, or a double-encoded prefix (`agp%255F`), is stored.
 
 No secondary index in M1: the only M1 readers are tests and operators on a small table. The
 retention purge adds a `created_at` index when it is built.
@@ -489,7 +522,7 @@ baseline and `da22c6d2308c` set them (downgrading `da22c6d2308c` restores Postgr
 built-in function-EXECUTE default). The migration role keeps full rights as owner; append-only protects
 against the running application, not against a migration.
 
-### 4.1 `public.alembic_version` and the readiness schema check (ADR-071 *Proposed*, M1-12)
+### 4.1 `public.alembic_version` and the readiness schema check (ADR-071, M1-12)
 
 `alembic_version` stays in schema `public`, owned by `agentpay_migrator` (ADR-054). The
 baseline default privileges cover schema `agentpay` only, so until M1-12 the application role
@@ -862,17 +895,20 @@ they are written like R1–R3: the `401` stands if the insert fails, which is co
 The router-level checks (principal type, role, scope, forbidden fields) and tenant-scoped
 `404`s are recorded by the application use case `record_rejection` in its own transaction,
 after any business transaction has rolled back: `audit_events` of the principal's tenant, or
-`security_events` when a human has no tenant (R13–R15). If that write fails, the original
+`security_events` when a human has no tenant (R13–R15, and R18 with reason `forbidden_field`,
+ADR-073, accepted 2026-12-17; in M1 only a platform admin with no membership on `POST /v1/tenants`
+reaches a tenant-less R18, because every other tenant-less human fails R13–R15 first). If that write fails, the original
 `4xx` is still returned (a rejection is already the safe outcome); the failure is logged at
 ERROR and, in the same exception handler after the write has failed, counted in
 `agentpay_rejection_record_failures_total{table}` with `table` = the table the record was
-meant for (`audit_events`, or `security_events` for R13–R15 without a tenant) (ADR-070, §11.2).
+meant for (`audit_events`, or `security_events` for R13–R15 and R18 without a tenant) (ADR-070, §11.2).
 A security event written here was already counted in `agentpay_security_events_total` before
 the insert.
 
 R17 metadata stores the requested ID only if it is a canonical UUID (then also in
 `resource_id`); otherwise `{"requested_id_valid": false}`. R18 stores only field names drawn
-from the fixed server-owned list (API_SPEC §1.4), never values or unknown names.
+from the fixed server-owned list (API_SPEC §1.4), never values or unknown names; a tenant-less
+R18 row in `security_events` stores no field names (no metadata column), only the §11.2 columns.
 
 ### 9.9 Read endpoints
 
@@ -957,6 +993,7 @@ secret, token, hash, or presented credential.
 | `insufficient_role` | R14, R15, human without tenant | `human` | `human_issuer`, `human_subject` |
 | `platform_admin_granted` | CLI `set-platform-admin` | `human` | `human_issuer`, `human_subject`; no request columns |
 | `platform_admin_revoked` | CLI `set-platform-admin --revoke` | `human` | `human_issuer`, `human_subject`; no request columns |
+| `forbidden_field` | R18, human without tenant (ADR-073, accepted 2026-12-17; in M1 a platform admin with no membership on `POST /v1/tenants`) | `human` | `human_issuer`, `human_subject`; no field names |
 
 `principal_type` depends on the reason only: `agent` when the bearer value was routed to the
 agent verifier (it starts with `agp_`), `human` when the row is about a human (a JWT was
@@ -965,7 +1002,8 @@ and R2, where no value was routed to either verifier. The table is enforced in
 `SECURITY_EVENT_COLUMNS` (Python); no database `CHECK` backs it in M1.
 
 Common columns: `created_at`, `reason`, `correlation_id`, and for HTTP events `request_method`
-and `request_path` (the path without query, re-encoded as in §3.7), both required, plus
+and `request_path` (the path without query, re-encoded and with every `agp_` run replaced by
+`[REDACTED]`, as in §3.7, ADR-072, accepted 2026-12-17), both required, plus
 `client_address` when known (ADR-068: null when the ASGI server reports no peer or a non-IP
 peer; its absence never stops the row or the counter). CLI events have no request columns.
 Every insert also increments `agentpay_security_events_total{reason}` (§13, ADR-064),
@@ -1074,4 +1112,4 @@ runs `scripts/dev_jwt.py generate-keys` and sets the four `HUMAN_JWT_*` values).
 | DM-3 | Authentication and the business transaction are separate, so a rotation committed between them lets one in-flight request finish with the old credential | API_SPEC already defers the re-check decision to M2-01; M1 endpoints are human-only mutations and the agent endpoint is read-only |
 | DM-4 | `set-platform-admin` cannot remove the flag in M1 | Resolved by ADR-065: `--revoke` |
 | DM-5 | `client_address` behind the hosted proxy | Decide trusted proxy headers in M9-02 |
-| DM-6 | §9.6 and §9.8 say R11 (`503`) and failed rejection writes are "counted", but no metric name or label set is defined for either (ADR-064 defines only `agentpay_security_events_total{reason}` over the §11.2 catalogue). M1-05 logs both at ERROR and counts nothing extra | Resolved by ADR-070 (*Proposed*): `agentpay_authentication_unavailable_total{principal_type, cause}` and `agentpay_rejection_record_failures_total{table}`, §11.2 |
+| DM-6 | §9.6 and §9.8 say R11 (`503`) and failed rejection writes are "counted", but no metric name or label set is defined for either (ADR-064 defines only `agentpay_security_events_total{reason}` over the §11.2 catalogue). M1-05 logs both at ERROR and counts nothing extra | Resolved by ADR-070 (accepted 2026-12-17): `agentpay_authentication_unavailable_total{principal_type, cause}` and `agentpay_rejection_record_failures_total{table}`, §11.2 |

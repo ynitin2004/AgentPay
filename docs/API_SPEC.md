@@ -281,7 +281,8 @@ authorized for nothing in M1: every M1 human endpoint returns `403 insufficient_
 "Recorded in" follows ADR-058: a failure that cannot be tied to a tenant goes to
 `security_events`; once a credential's possession is proven or a human's tenant is known, the
 rejection goes to that tenant's `audit_events`. No row ever contains a secret, a full token, or
-the presented credential; at most the `agp_<credential_id>` prefix.
+the presented credential; at most the `agp_<credential_id>` prefix. A credential a client puts
+in the URL path is replaced by `[REDACTED]` in the stored request path (ADR-072, *Proposed*).
 
 | # | Situation | Status | Code | Recorded in (reason) |
 | --- | --- | --- | --- | --- |
@@ -302,7 +303,7 @@ the presented credential; at most the `agp_<credential_id>` prefix.
 | R15 | Human without `platform_admin` on `POST /v1/tenants` | 403 | `insufficient_role` | As R14 |
 | R16 | Agent without a required scope | 403 | `insufficient_scope` | `audit_events` (`access.denied`) |
 | R17 | Resource ID that does not exist in the caller's tenant (other tenant's or nonexistent) | 404 | `not_found` | `audit_events` of the caller's tenant (`resource.not_found`, requested ID) |
-| R18 | Server-owned field in body or query (§1.4) | 422 | `forbidden_field` | `audit_events` of the caller's tenant (`request.rejected`, field names only) |
+| R18 | Server-owned field in body or query (§1.4) | 422 | `forbidden_field` | `audit_events` of the caller's tenant (`request.rejected`, field names only), or `security_events` (`forbidden_field`, no field names) if the human has none (ADR-073, *Proposed*) |
 
 Every `security_events` write also increments a counter metric labelled by reason (M1-18).
 
@@ -651,7 +652,7 @@ cannot carry one either: §1.2, ADR-069).
 | `access.denied` | `audit_events` | R12–R16 when the principal has a tenant |
 | `resource.not_found` | `audit_events` | R17 |
 | `request.rejected` | `audit_events` | R18 |
-| reason per §3.5 | `security_events` (+ counter metric) | R1–R5, R9, R10; R13–R15 when the human has no tenant |
+| reason per §3.5 | `security_events` (+ counter metric) | R1–R5, R9, R10; R13–R15 and R18 when the human has no tenant |
 
 The audit row and the state change it describes are written in the same transaction. A
 rejected request's audit or security-event row is written in its own short transaction.
