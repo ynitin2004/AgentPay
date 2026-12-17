@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
 from agentpay.application.errors import (
@@ -28,6 +29,8 @@ from agentpay.application.repositories import (
     AgentWithCredential,
     CredentialRow,
     HumanAuthorityRow,
+    HumanPrincipalRow,
+    TenantMembershipRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
@@ -36,6 +39,7 @@ from agentpay.identity.credentials import (
     RevocationReason,
     StoredCredential,
 )
+from agentpay.identity.principals import Role
 from agentpay.identity.scopes import Scope
 from agentpay.infrastructure.db.tables import (
     CURRENT_CREDENTIAL_PREDICATE,
@@ -45,6 +49,7 @@ from agentpay.infrastructure.db.tables import (
     human_principals,
     security_events,
     tenant_memberships,
+    tenants,
 )
 
 logger = logging.getLogger(__name__)
@@ -475,6 +480,124 @@ class SqlHumanPrincipalRepository:
             tenant_admin=has_membership and bool(row["tenant_admin"]),
             approver=has_membership and bool(row["approver"]),
         )
+
+    def add_if_absent(self, principal: HumanPrincipalRow) -> None:
+        self._connection.execute(
+            pg_insert(human_principals)
+            .values(
+                id=principal.id,
+                issuer=principal.issuer,
+                subject=principal.subject,
+                platform_admin=principal.platform_admin,
+                created_at=principal.created_at,
+                updated_at=principal.updated_at,
+            )
+            .on_conflict_do_nothing(index_elements=[_p.issuer, _p.subject])
+        )
+
+    def lock(self, issuer: str, subject: str) -> HumanPrincipalRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(human_principals)
+                .where(_p.issuer == issuer, _p.subject == subject)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        return HumanPrincipalRow(
+            id=row["id"],
+            issuer=row["issuer"],
+            subject=row["subject"],
+            platform_admin=row["platform_admin"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def set_platform_admin(
+        self, human_principal_id: uuid.UUID, platform_admin: bool, now: datetime
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(human_principals)
+            .where(_p.id == human_principal_id, _p.platform_admin.is_not(platform_admin))
+            .values(platform_admin=platform_admin, updated_at=now)
+        )
+        return result.rowcount == 1
+
+
+class SqlTenantRepository:
+    """Implements ``agentpay.application.repositories.TenantRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def exists(self, tenant_id: uuid.UUID) -> bool:
+        row = self._connection.execute(
+            sa.select(tenants.c.id).where(tenants.c.id == tenant_id)
+        ).one_or_none()
+        return row is not None
+
+
+_ROLE_COLUMNS = {Role.TENANT_ADMIN: _m.tenant_admin, Role.APPROVER: _m.approver}
+
+
+class SqlTenantMembershipRepository:
+    """Implements ``agentpay.application.repositories.TenantMembershipRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add_if_absent(self, membership: TenantMembershipRow) -> bool:
+        result = self._connection.execute(
+            pg_insert(tenant_memberships)
+            .values(
+                id=membership.id,
+                tenant_id=membership.tenant_id,
+                human_principal_id=membership.human_principal_id,
+                tenant_admin=membership.tenant_admin,
+                approver=membership.approver,
+                created_at=membership.created_at,
+                updated_at=membership.updated_at,
+            )
+            .on_conflict_do_nothing(index_elements=[_m.human_principal_id])
+            .returning(_m.id)
+        )
+        return result.one_or_none() is not None
+
+    def lock_for_principal(self, human_principal_id: uuid.UUID) -> TenantMembershipRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(tenant_memberships)
+                .where(_m.human_principal_id == human_principal_id)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        return TenantMembershipRow(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            human_principal_id=row["human_principal_id"],
+            tenant_admin=row["tenant_admin"],
+            approver=row["approver"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def grant(
+        self, tenant_id: uuid.UUID, membership_id: uuid.UUID, role: Role, now: datetime
+    ) -> bool:
+        flag = _ROLE_COLUMNS[role]
+        result = self._connection.execute(
+            sa.update(tenant_memberships)
+            .where(_m.id == membership_id, _m.tenant_id == tenant_id, flag.is_(False))
+            .values({flag: True, _m.updated_at: now})
+        )
+        return result.rowcount == 1
 
 
 class SqlAuditEventRepository:

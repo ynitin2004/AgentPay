@@ -17,10 +17,15 @@ from agentpay.application.repositories import (
     CredentialRepository,
     HumanPrincipalRepository,
     SecurityEventRepository,
+    TenantMembershipRepository,
+    TenantRepository,
 )
 
 
 class UnitOfWork(Protocol):
+    @property
+    def tenants(self) -> TenantRepository: ...
+
     @property
     def agents(self) -> AgentRepository: ...
 
@@ -29,6 +34,9 @@ class UnitOfWork(Protocol):
 
     @property
     def human_principals(self) -> HumanPrincipalRepository: ...
+
+    @property
+    def tenant_memberships(self) -> TenantMembershipRepository: ...
 
     @property
     def audit_events(self) -> AuditEventRepository: ...

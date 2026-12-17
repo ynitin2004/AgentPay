@@ -93,6 +93,8 @@ Treat as a release blocker. Find the query that lacks tenant scope; add the nega
 | `make demo` | Deterministic agent end-to-end purchase (from M5/M8) |
 | `uv run python scripts/dev_jwt.py generate-keys` | Local P-256 keypair under `.local/dev-jwt/` (git-ignored); prints the `AGENTPAY_HUMAN_JWT_*` lines for `.env`. Refuses when hosted |
 | `uv run python scripts/dev_jwt.py mint --subject <sub> [--ttl 900]` | Prints a local human JWT. It carries no roles; roles come from the admin CLI (M1-17) |
+| `uv run python scripts/agentpay_admin.py set-platform-admin --issuer <iss> --subject <sub> [--revoke]` | Sets (or clears) the human's `platform_admin` flag, creating the principal row if needed; records `platform_admin_granted`/`_revoked` in `security_events`. Runs as `agentpay_app` and needs the `AGENTPAY_CREDENTIAL_PEPPER*` settings (refuses to start without them). Re-running changes nothing |
+| `uv run python scripts/agentpay_admin.py grant-role --tenant <tenant_id> --issuer <iss> --subject <sub> --role tenant_admin\|approver` | Grants a role in an existing tenant (create it first with `POST /v1/tenants` as a platform admin); audited as `membership.role_granted`, actor `operator`. A human in another tenant is refused (exit 1, nothing changed). Exit 0 success or no-op, 1 failure, 2 usage |
 
 PowerShell 5.1 has no `&&`; chain with `;` or use Git Bash. Plain `python` is 3.14 on this
 machine — always go through `uv run`.

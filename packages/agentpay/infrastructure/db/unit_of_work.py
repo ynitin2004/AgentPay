@@ -15,6 +15,8 @@ from agentpay.infrastructure.db.repositories import (
     SqlCredentialRepository,
     SqlHumanPrincipalRepository,
     SqlSecurityEventRepository,
+    SqlTenantMembershipRepository,
+    SqlTenantRepository,
 )
 
 
@@ -31,6 +33,8 @@ class SqlUnitOfWork:
         self._agents: SqlAgentRepository | None = None
         self._credentials: SqlCredentialRepository | None = None
         self._human_principals: SqlHumanPrincipalRepository | None = None
+        self._tenants: SqlTenantRepository | None = None
+        self._tenant_memberships: SqlTenantMembershipRepository | None = None
         self._audit_events: SqlAuditEventRepository | None = None
         self._security_events: SqlSecurityEventRepository | None = None
         self._committed = False
@@ -49,6 +53,8 @@ class SqlUnitOfWork:
         self._agents = SqlAgentRepository(connection)
         self._credentials = SqlCredentialRepository(connection)
         self._human_principals = SqlHumanPrincipalRepository(connection)
+        self._tenants = SqlTenantRepository(connection)
+        self._tenant_memberships = SqlTenantMembershipRepository(connection)
         self._audit_events = SqlAuditEventRepository(connection)
         self._security_events = SqlSecurityEventRepository(connection)
         return self
@@ -94,6 +100,18 @@ class SqlUnitOfWork:
         if self._human_principals is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._human_principals
+
+    @property
+    def tenants(self) -> SqlTenantRepository:
+        if self._tenants is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._tenants
+
+    @property
+    def tenant_memberships(self) -> SqlTenantMembershipRepository:
+        if self._tenant_memberships is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._tenant_memberships
 
     @property
     def audit_events(self) -> SqlAuditEventRepository:

@@ -50,6 +50,27 @@ class CredentialHashCollisionError(InvariantViolationError):
     """Two credentials hashed to the same value: the random source is broken (DATA_MODEL §12)."""
 
 
+class AdminCommandRefusedError(Exception):
+    """An admin CLI command was refused and its transaction rolled back (DATA_MODEL §9.10).
+
+    Not an ``ApplicationError``: no HTTP endpoint runs these use cases in M1, so they have no
+    problem code. The CLI prints the message and exits non-zero. Messages never echo input.
+    """
+
+
+class TenantNotFoundError(AdminCommandRefusedError):
+    def __init__(self) -> None:
+        super().__init__("no tenant has that ID")
+
+
+class MembershipInOtherTenantError(AdminCommandRefusedError):
+    """The human already belongs to another tenant; a human has at most one in M1 (ID-8,
+    ADR-059 (1), DATA_MODEL §12 ``tenant_memberships_one_tenant_per_human``)."""
+
+    def __init__(self) -> None:
+        super().__init__("the human is already a member of another tenant")
+
+
 class RevokedRowUpdateError(AgentRevokedError):
     """The terminal-state trigger refused an update. Unreachable behind the agent-row lock, so
     the repository logs it at ERROR; mapped to ``409 agent_revoked`` (DATA_MODEL §12)."""
