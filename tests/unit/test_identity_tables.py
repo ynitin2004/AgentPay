@@ -27,6 +27,7 @@ MIGRATION = (
     / "20261217_18bb3aa4fb5a_m1_identity.py"
 )
 HARDENING = MIGRATION.with_name("20261217_4f0ffc4a5b5a_schema_hardening.py")
+PATH_AND_REASON = MIGRATION.with_name("20261217_446d3cbf2d46_security_events_path_and_reason.py")
 TABLE_DDL = (
     "TENANTS",
     "AGENTS",
@@ -46,13 +47,22 @@ _CONSTRAINT = re.compile(r"CONSTRAINT (\w+)\s")
 _INDEX = re.compile(r"CREATE (?:UNIQUE )?INDEX (\w+) ON agentpay\.(\w+) ")
 
 
-@pytest.fixture(scope="module")
-def migration() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("m1_identity_migration", MIGRATION)
+def _load(name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture(scope="module")
+def migration() -> ModuleType:
+    return _load("m1_identity_migration", MIGRATION)
+
+
+@pytest.fixture(scope="module")
+def path_and_reason() -> ModuleType:
+    return _load("m1_path_and_reason_migration", PATH_AND_REASON)
 
 
 def _migration_tables(migration: ModuleType) -> dict[str, str]:
@@ -87,11 +97,12 @@ def test_columns_types_and_nullability_match(migration: ModuleType) -> None:
         assert actual == expected, name
 
 
-def test_constraint_names_match(migration: ModuleType) -> None:
+def test_constraint_names_match(migration: ModuleType, path_and_reason: ModuleType) -> None:
     for name, ddl in _migration_tables(migration).items():
         table = tables.metadata.tables[f"agentpay.{name}"]
         actual = {str(c.name) for c in table.constraints}
-        assert actual == set(_CONSTRAINT.findall(ddl)), name
+        added = {constraint for t, constraint, _ in path_and_reason.ADDED if t == name}
+        assert actual == set(_CONSTRAINT.findall(ddl)) | added, name
 
 
 def test_index_names_match(migration: ModuleType) -> None:
@@ -129,11 +140,7 @@ def test_every_constraint_and_index_is_named_within_postgres_identifier_limit() 
 
 @pytest.fixture(scope="module")
 def hardening() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("m1_schema_hardening_migration", HARDENING)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return _load("m1_schema_hardening_migration", HARDENING)
 
 
 def _check_texts() -> dict[str, str]:
@@ -159,12 +166,45 @@ def test_the_hardening_revision_replaces_checks_of_the_identity_revision(
         assert after != before, constraint
 
 
-def test_the_metadata_checks_are_the_hardened_definitions(hardening: ModuleType) -> None:
+def test_the_metadata_checks_are_the_latest_definitions(
+    hardening: ModuleType, path_and_reason: ModuleType
+) -> None:
     checks = _check_texts()
-    for _table, constraint, _before, after in hardening.CHANGES:
-        assert checks[constraint] == after, constraint
+    latest = {constraint: after for _t, constraint, _b, after in hardening.CHANGES}
+    latest |= {constraint: after for _t, constraint, _b, after in path_and_reason.CHANGES}
+    latest |= {constraint: definition for _t, constraint, definition in path_and_reason.ADDED}
+    for constraint, definition in latest.items():
+        assert checks[constraint] == definition, constraint
 
 
-def test_security_event_reasons_match_the_migration_check(migration: ModuleType) -> None:
+def test_the_path_and_reason_revision_replaces_the_previous_definitions(
+    hardening: ModuleType, path_and_reason: ModuleType
+) -> None:
+    assert path_and_reason.down_revision == "343bce3dc788"
+    hardened = {constraint: after for _t, constraint, _b, after in hardening.CHANGES}
+    changes = {
+        constraint: (before, after) for _t, constraint, before, after in path_and_reason.CHANGES
+    }
+    assert set(changes) == {"security_events_reason_valid", "agent_credentials_scopes_valid"}
+    # The downgrade restores exactly what the revision before it defined (the reason list is
+    # compared with the identity revision's in the test below).
+    scopes_before, scopes_after = changes["agent_credentials_scopes_valid"]
+    assert scopes_before == hardened["agent_credentials_scopes_valid"]
+    assert scopes_after == (
+        f"CASE WHEN array_ndims(scopes) > 1 THEN false ELSE ({scopes_before}) END"
+    )
+    reasons_before, reasons_after = changes["security_events_reason_valid"]
+    assert reasons_before == path_and_reason.reason_check(path_and_reason.REASONS_BEFORE)
+    assert reasons_after == path_and_reason.reason_check(path_and_reason.REASONS_AFTER)
+    assert (*path_and_reason.REASONS_BEFORE, "forbidden_field") == path_and_reason.REASONS_AFTER
+    assert path_and_reason.ADDED == (
+        ("security_events", "security_events_path_no_credential", "request_path !~* 'agp_'"),
+    )
+
+
+def test_security_event_reasons_match_the_migration_checks(
+    migration: ModuleType, path_and_reason: ModuleType
+) -> None:
     check = migration.SECURITY_EVENTS.split("reason IN (", 1)[1].split(")),", 1)[0]
-    assert tuple(re.findall(r"'(\w+)'", check)) == tables.SECURITY_EVENT_REASONS
+    assert tuple(re.findall(r"'(\w+)'", check)) == path_and_reason.REASONS_BEFORE
+    assert path_and_reason.REASONS_AFTER == tables.SECURITY_EVENT_REASONS

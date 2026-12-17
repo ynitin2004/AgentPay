@@ -13,6 +13,7 @@ KNOWN_SCHEMA_REVISIONS: tuple[str, ...] = (
     "18bb3aa4fb5a",  # M1 identity tables
     "4f0ffc4a5b5a",  # M1-22 schema hardening
     "343bce3dc788",  # agentpay_app may SELECT public.alembic_version (ADR-071)
+    "446d3cbf2d46",  # request_path without agp_, forbidden_field, 1-D scopes (M1-23)
 )
 """Every revision of the linear chain, base first."""
 

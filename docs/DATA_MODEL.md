@@ -64,7 +64,10 @@ The DDL sketches are the specification for M1-03; the migration may differ only 
 They show the schema at head: revision `18bb3aa4fb5a` (M1-03) creates the tables, and revision
 `4f0ffc4a5b5a` (M1-22) replaces six of their `CHECK`s with stricter ones under the same names
 (`tenants_name_chars`, `agents_name_chars`, `agent_credentials_scopes_valid`,
-`agent_credentials_lifetime`, and both `*_correlation_id_format`).
+`agent_credentials_lifetime`, and both `*_correlation_id_format`); revision `446d3cbf2d46`
+(M1-23) replaces `security_events_reason_valid` (19 reasons, ADR-073) and
+`agent_credentials_scopes_valid` (refuses multi-dimensional arrays) under the same names and
+adds `security_events_path_no_credential` (ADR-072).
 
 ### 3.1 `tenants`
 
@@ -171,11 +174,14 @@ CREATE TABLE agentpay.agent_credentials (
   CONSTRAINT agent_credentials_credential_hash_key UNIQUE (credential_hash),
   CONSTRAINT agent_credentials_hash_length CHECK (octet_length(credential_hash) = 32),
   CONSTRAINT agent_credentials_hash_key_id_format CHECK (hash_key_id ~ '^[a-z0-9][a-z0-9-]{0,15}$'),
+  -- CASE (446d3cbf2d46, M1-22-O1): a multi-dimensional array is refused by this CHECK by name,
+  -- before array_position could raise 0A000 on it; an empty array (array_ndims null) reaches ELSE.
   CONSTRAINT agent_credentials_scopes_valid CHECK (
+      CASE WHEN array_ndims(scopes) > 1 THEN false ELSE (
       cardinality(scopes) <= 16
       AND array_position(scopes, NULL) IS NULL
       AND scopes <@ ARRAY['purchase:create', 'purchase:read']::text[]   -- widened by the M5 migration
-      AND array_lower(scopes, 1) = 1),   -- '[0:0]={...}' refused; null (passes) for an empty array
+      AND array_lower(scopes, 1) = 1) END),   -- '[0:0]={...}' refused; null (passes) for an empty array
   CONSTRAINT agent_credentials_not_self_replacing CHECK (replaces_credential_id <> id),
   -- Fixed hours, not '1 day'/'365 days': timestamptz + a day interval follows the session
   -- TimeZone and is 23 h or 25 h across a DST change; an interval of hours never varies.
@@ -384,7 +390,7 @@ CREATE TABLE agentpay.security_events (
 ```
 
 `forbidden_field` and `security_events_path_no_credential` arrive in one revision chained after
-the ADR-071 readiness revision (file `migrations/versions/<date>_<rev>_security_events_path_and_reason.py`;
+the ADR-071 readiness revision (file `migrations/versions/20261217_446d3cbf2d46_security_events_path_and_reason.py`, which also replaces the scopes CHECK above;
 its ID is appended to `KNOWN_SCHEMA_REVISIONS`). Upgrade: drop and re-add
 `security_events_reason_valid` with the 19-reason list; `ADD CONSTRAINT
 security_events_path_no_credential` (validating: an existing row with `agp_` in its path stops
