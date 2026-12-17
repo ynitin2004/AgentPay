@@ -619,10 +619,23 @@ the defect is fixed, so the marker must then be removed. Current list:
 | `tests/security/test_secret_and_text_scrubbing.py::test_header_style_pairs_inside_quoted_strings_are_scrubbed` | M1-21 QA: a `Name: value` pair inside a quoted string (`{"note": "password: S"}`) keeps the secret; rule 5i refuses a name preceded by a quote |
 | `tests/security/test_secret_and_text_scrubbing.py::test_percent_encoded_nested_query_secrets_are_scrubbed` | M1-21 QA: a percent-encoded query inside a query value (`?next=%2Fcb%3Ftoken%3DS`) is not decoded, so the token is logged |
 | `tests/integration/test_security_events_qa.py::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4) | QA-M1-18-1 (Low): `SecurityEventRecord` accepts NUL in `human_issuer` / `human_subject` and lone surrogates in `human_subject` / `request_path`; psycopg refuses NUL (`DataError`) and cannot encode a surrogate (`UnicodeEncodeError`), so the insert fails instead of the record |
-| `tests/security/test_admin_cli_attacks.py::test_a_database_error_never_logs_the_issuer_or_subject` (3) | QA-M1-17-1b (Low, residual of QA-M1-17-1): the admin CLI still logs the whole exception with `logger.exception`. The real engine now has `hide_parameters=True`, so SQLAlchemy's `[parameters: …]` is gone (the integration case passes), but an error built without it, or a driver message that quotes values (a CHECK violation's `DETAIL: Failing row contains (…)`), would still reach the JSON log on stderr. Fix: log only the exception type, as `AuthenticateAgentRequest` does |
-| `tests/integration/test_admin_endpoints_qa.py::test_a_tenantless_platform_admin_sending_tenant_id_writes_a_forbidden_field_event` | QA-M1-23-1 (Medium): a platform admin with no tenant who sends a server-owned field to `POST /v1/tenants` gets `422 forbidden_field` and nothing is created, but nothing is recorded either: `apps/api/request_input.py::_record_forbidden` only logs `request.rejected.no_tenant`. ADR-073, API_SPEC §3.5 R18 and DATA_MODEL §9.8 require a `security_events` row (`forbidden_field`, the human's issuer and subject) and the counter |
+
+Remaining owners: the four M1-21 scrubbing rows (7 parametrised cases) are carried by task
+M6-13 (log scrubbing polish); QA-M1-18-1 (4 cases) belongs to the `security_events` writer
+(M1-18) and has no task in `docs/TASKS.md` yet. Checked at M1 close-out
+(2026-12-17, `8cfdd55`): `uv run pytest tests/unit tests/security -q -p no:cacheprovider -rx`
+→ 3022 passed, 7 xfailed (exactly the four M1-21 tests above), 50.5 s; QA-M1-18-1's four
+are in `tests/integration` and were reported xfailed by the per-file Docker run.
 
 Fixed and now asserted normally:
+
+- M1 close-out (`cf13c6b`, strict xfail markers removed, cases pass): QA-M1-17-1b (the admin
+  CLI logged the whole exception, so a driver message quoting the issuer or subject could
+  reach stderr; it now logs only `error_type` and the correlation ID;
+  `tests/security/test_admin_cli_attacks.py::test_a_database_error_never_logs_the_issuer_or_subject`,
+  3 cases) and QA-M1-23-1 (a tenant-less platform admin's R18 on `POST /v1/tenants` was not
+  recorded; it now writes a `forbidden_field` security event per ADR-073;
+  `tests/integration/test_admin_endpoints_qa.py::test_a_tenantless_platform_admin_sending_tenant_id_writes_a_forbidden_field_event`).
 
 - M0 QA re-verification: `agentpay_app` creating TEMP tables in the `postgres` database (D1);
   redaction of `agent_credential`, `access_token`, `refresh_token`, `raw_grant`,
@@ -665,7 +678,7 @@ Fixed and now asserted normally:
   refused by `security_events_path_no_credential`; mutation-checked: redaction removed → 3
   `IAQ` and 23 unit cases fail; CHECK made case-sensitive → 5 `I` cases fail); QA-M1-18-3
   (`access.denied` refuses tenant-less reasons); QA-M1-17-1 for the real engine
-  (`hide_parameters=True`; the stricter synthetic case stays open as QA-M1-17-1b);
+  (`hide_parameters=True`; the stricter synthetic case stayed open as QA-M1-17-1b, closed since by `cf13c6b`);
   QA-M1-22-1 (U+1D159 and U+16FE4 refused as a whole name); M1-22-O1 (a 2-D scopes array is
   now a `CheckViolation` naming `agent_credentials_scopes_valid`); M1-22-O2 (closed by the
   user's decision: U+FE0E, U+FE0F, U+E0100–U+E01EF and U+E0020–U+E007F may end a name

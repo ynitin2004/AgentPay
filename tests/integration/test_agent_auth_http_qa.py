@@ -505,8 +505,30 @@ def revoke(migrator: psycopg.Connection) -> Iterator[Callable[[str, str], None]]
     undo: list[str] = []
 
     def run(privilege: str, table: str) -> None:
+        # A table-level REVOKE also removes column-level grants of the same privilege, so the
+        # undo must restore whichever form the role had. Restoring a column grant as a
+        # table-wide GRANT would widen the role for every later test in the session.
+        table_level = migrator.execute(
+            "SELECT 1 FROM information_schema.table_privileges WHERE grantee = 'agentpay_app'"
+            " AND table_schema = 'agentpay' AND table_name = %s AND privilege_type = %s",
+            (table, privilege),
+        ).fetchone()
+        if table_level:
+            grant = f"GRANT {privilege} ON agentpay.{table} TO agentpay_app"
+        else:
+            columns = [
+                row[0]
+                for row in migrator.execute(
+                    "SELECT column_name FROM information_schema.column_privileges"
+                    " WHERE grantee = 'agentpay_app' AND table_schema = 'agentpay'"
+                    " AND table_name = %s AND privilege_type = %s ORDER BY column_name",
+                    (table, privilege),
+                )
+            ]
+            assert columns, f"agentpay_app holds no {privilege} on {table} to revoke"
+            grant = f"GRANT {privilege} ({', '.join(columns)}) ON agentpay.{table} TO agentpay_app"
         migrator.execute(f"REVOKE {privilege} ON agentpay.{table} FROM agentpay_app")
-        undo.append(f"GRANT {privilege} ON agentpay.{table} TO agentpay_app")
+        undo.append(grant)
 
     try:
         yield run
