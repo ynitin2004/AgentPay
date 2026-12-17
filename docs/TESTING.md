@@ -308,6 +308,24 @@ first, mutated with the editor, restored with the editor, and compared with the 
 | D: `auth.rejected` reason check disabled in `AuditRecord` | `U` (7) | `SQ` (10) |
 | E (schema, inside the test): `NOT VALID` foreign key `security_events.credential_id` → `agent_credentials(id)` | — | `IQ::...[fk_mutant]` observes the real writer waiting (asserted) |
 
+### M1 agent authentication over HTTP (M1-05)
+
+`UA` = `tests/unit/test_agent_authentication.py` (in-memory fakes, the real app);
+`IA` = `tests/integration/test_agent_auth_http.py` (PostgreSQL as `agentpay_app`, wired as
+`build_app` wires it); `US` = `tests/unit/test_api_startup.py`; `UR` =
+`tests/unit/test_request_origin.py`. Two routes exist only in the test applications
+(ADR-059 (6)): a scoped `/v1/test-only/purchase-reader` and a `:path` route that lets a
+decoded `?` or NUL reach the dependency.
+
+| Guarantee | Test |
+| --- | --- |
+| R1-R8, `secret_unverifiable`, R11, R16: status, code, `WWW-Authenticate` on 401 only, `Cache-Control: no-store`, and the one security-event or audit row (none for R11) | `UA::test_r*`, `UA::test_a_revoked_credential_under_an_unloaded_pepper_*`, `IA::test_r*` |
+| R1-R3 stay `401` and are counted when their row cannot be written; R16 stays `403` when its audit row cannot be written | `UA::test_r1_is_still_401_*`, `UA::test_r3_is_still_401_*`, `UA::test_r16_is_still_403_*`, `IA::test_r11_database_unreachable_is_503_and_r1_is_still_401` |
+| QA-M1-18-5: a decoded `?`, NUL, controls, `#`, `%`, invalid UTF-8 or a path over 2,048 characters is stored re-encoded and counted, never a 500/503 | `UA::test_a_decoded_query_*`, `UA::test_a_path_over_2048_*`, `IA::test_a_hostile_path_*`, `UR` (including two Hypothesis properties) |
+| ADR-068: `client_address` is the socket peer only (zone index dropped, non-IP null, forwarding headers ignored); uvicorn runs with `proxy_headers=False` | `UA::test_the_client_address_is_the_socket_peer_only`, `UR::test_an_ip_peer_*`, `UR::test_anything_else_is_no_address`, `US::test_uvicorn_runs_without_proxy_header_trust` |
+| ADR-069: an `agp_` correlation ID (any case) is replaced, never echoed, logged or stored, and both record types refuse it | `tests/unit/test_correlation.py::test_an_id_containing_agp_*`, `UA::test_a_credential_sent_as_the_correlation_id_*`, `IA::test_a_credential_in_the_correlation_header_*`, `tests/unit/test_security_events.py::test_a_correlation_id_containing_agp_*` |
+| QA-M1-04-1 / F-30: the API process refuses to start without a safe pepper (checked before the database password) | `US`, and the QA strict xfail `test_the_api_process_refuses_to_start_without_a_pepper` (now XPASS) |
+
 ### Known defects held as strict xfails
 
 A strict xfail documents a defect that is not fixed yet. It fails the run (XPASS) as soon as

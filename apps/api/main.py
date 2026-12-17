@@ -2,30 +2,58 @@
 
 from __future__ import annotations
 
+import logging
+
 import uvicorn
 from fastapi import FastAPI
 
+from agentpay.audit.records import SecurityEventReason
+from agentpay.infrastructure.credential_keyring import credential_keyring_from_settings
+from agentpay.infrastructure.db.engine import create_app_engine
+from agentpay.infrastructure.db.unit_of_work import sql_unit_of_work_factory
 from agentpay.infrastructure.settings import Settings
 from agentpay.observability.logging import configure_logging
-from apps.api.app import create_app
+from agentpay.observability.metrics import SecurityEventMetrics
+from apps.api.app import agent_auth_services, create_app
+
+logger = logging.getLogger("agentpay.api.startup")
 
 
 def build_app(settings: Settings | None = None) -> FastAPI:
+    """Build the API process's application, or refuse to start.
+
+    Fails closed before serving anything: a missing or unsafe credential pepper raises
+    ``CredentialPepperConfigurationError`` (ADR-060, FAILURE_MATRIX F-30), and a missing
+    application-role password raises ``MissingDatabaseCredentialError``.
+    """
     settings = settings or Settings()
     configure_logging(settings.log_level)
-    return create_app(settings)
+    keyring = credential_keyring_from_settings(settings)
+    engine = create_app_engine(settings)
+    counter = SecurityEventMetrics.with_private_registry(r.value for r in SecurityEventReason)
+    # Human tokens have no verifier until M1-16, so every JWT request is answered 503
+    # (DATA_MODEL §6, "Key missing"); agent authentication and /healthz are unaffected.
+    logger.warning("startup.human_authentication_unavailable")
+    return create_app(
+        settings,
+        agent_auth=agent_auth_services(sql_unit_of_work_factory(engine), keyring, counter),
+    )
 
 
 def main() -> None:
     settings = Settings()
     # log_config=None keeps uvicorn from replacing the JSON handler; its access log is off
     # because RequestContextMiddleware writes one line per request with the correlation ID.
+    # proxy_headers=False: the socket peer is the only client address source until M9-02
+    # decides proxy trust; uvicorn's default would let a local caller set it with
+    # X-Forwarded-For (ADR-068).
     uvicorn.run(
         build_app(settings),
         host=settings.api_host,
         port=settings.api_port,
         log_config=None,
         access_log=False,
+        proxy_headers=False,
     )
 
 

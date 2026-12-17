@@ -335,7 +335,7 @@ proven (ADR-059 (5)). ADR-064 also records platform-level privilege changes here
 | `credential_id` | `uuid` null | The parsed `agp_<credential_id>` prefix (R4, R5). No FK: it may not exist |
 | `human_issuer`, `human_subject` | `text` null | Only from a **verified** token (R13–R15) or the CLI; never from an unverified JWT |
 | `request_method` | `text` null | Null for CLI events |
-| `request_path` | `text` null | Path only, no query string; ≤ 2048 characters |
+| `request_path` | `text` null | Path only, no query string; ≤ 2048 characters. HTTP events store the server-decoded path percent-encoded again (`normalise_request_path`, QA-M1-18-5), so a decoded `?`, `#`, `%`, control or non-ASCII character is stored as its `%XX` escape and an over-long path is cut at 2048 characters; the row is never refused for its path |
 | `client_address` | `inet` null | Socket peer address in M1, best effort (ADR-068): null when the server reports no peer or a peer that is not an IP address. Never taken from a forwarding header in M1; proxy-header trust is decided with hosting (M9-02). Null for CLI events |
 | `correlation_id` | `text` | As audit (including the `agp_` exclusion, ADR-069) |
 
@@ -787,7 +787,7 @@ One short transaction, before and separate from the use case's own transaction:
 | Lock | Only on success with `hash_key_id` ≠ current ID (re-hash due): `SELECT id FROM agent_credentials WHERE id = :credential_id AND revoked_at IS NULL FOR UPDATE` (`lock_for_use`, §7.2), the credential row alone, never the agent row. Zero rows (revoked since the read) → no write; the request is still authenticated on the earlier read (`docs/SECURITY.md`) |
 | Write | Exactly one of: success → `last_used_at` update (§7.1), or, after the lock above, the single re-hash-and-stamp UPDATE (§7.2); both usually zero rows. R4, R5, `secret_unverifiable` → `INSERT security_events`; R6–R8 → `INSERT audit_events (auth.rejected)` in the credential's tenant, actor = the agent |
 | Commit | Then the request continues (success) or the error response is sent |
-| DB error | Any database error in this transaction → `503 authentication_unavailable`, ERROR log, counter (R11). R1–R3: the `401` is returned even if the event insert fails; the failure is logged and counted |
+| DB error | Any database error in this transaction → `503 authentication_unavailable`, ERROR log, counter (R11; no metric for R11 is defined yet, see §15 DM-6). R1–R3: the `401` is returned even if the event insert fails; the failure is logged and the event was counted before the insert. M1-05 implementation: `AuthenticateAgent` treats any exception raised once the credential has parsed as "cannot complete" (the application layer cannot name driver exceptions), so an unexpected bug there is also a `503`, never a success |
 
 The resulting `AgentPrincipal` (tenant, agent, credential, scopes, agent name and status) is
 what `GET /v1/agents/me` returns; that endpoint needs no further read.
@@ -903,11 +903,12 @@ and R2, where no value was routed to either verifier. The table is enforced in
 `SECURITY_EVENT_COLUMNS` (Python); no database `CHECK` backs it in M1.
 
 Common columns: `created_at`, `reason`, `correlation_id`, and for HTTP events `request_method`
-and `request_path` (raw path, no query), both required, plus `client_address` when known
-(ADR-068: null when the ASGI server reports no peer or a non-IP peer; its absence never stops
-the row or the counter). CLI events have no request columns. Every insert also increments
-`agentpay_security_events_total{reason}` (§13, ADR-064), incremented when the
-decision is made, so the count survives a failed insert.
+and `request_path` (the path without query, re-encoded as in §3.7), both required, plus
+`client_address` when known (ADR-068: null when the ASGI server reports no peer or a non-IP
+peer; its absence never stops the row or the counter). CLI events have no request columns.
+Every insert also increments `agentpay_security_events_total{reason}` (§13, ADR-064),
+incremented when the decision is made and before the record is built from request data, so the
+count survives a failed insert (for R1–R3, a database that cannot even be reached).
 
 ---
 
@@ -987,3 +988,4 @@ runs `scripts/dev_jwt.py generate-keys` and sets the four `HUMAN_JWT_*` values).
 | DM-3 | Authentication and the business transaction are separate, so a rotation committed between them lets one in-flight request finish with the old credential | API_SPEC already defers the re-check decision to M2-01; M1 endpoints are human-only mutations and the agent endpoint is read-only |
 | DM-4 | `set-platform-admin` cannot remove the flag in M1 | Resolved by ADR-065: `--revoke` |
 | DM-5 | `client_address` behind the hosted proxy | Decide trusted proxy headers in M9-02 |
+| DM-6 | §9.6 and §9.8 say R11 (`503`) and failed rejection writes are "counted", but no metric name or label set is defined for either (ADR-064 defines only `agentpay_security_events_total{reason}` over the §11.2 catalogue). M1-05 logs both at ERROR and counts nothing extra | `architect` to name the metric (or drop "counted") before M6-07 exposes `/metrics` |

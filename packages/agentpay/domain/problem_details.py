@@ -21,6 +21,13 @@ class ProblemCode(StrEnum):
     HTTP_ERROR = "http_error"
     INTERNAL_ERROR = "internal_error"
     SERVICE_NOT_READY = "service_not_ready"
+    # M1 authentication and authorization (API_SPEC §2.2, §3.5).
+    UNAUTHENTICATED = "unauthenticated"
+    INVALID_CREDENTIAL = "invalid_credential"
+    CREDENTIAL_EXPIRED = "credential_expired"
+    CREDENTIAL_REVOKED = "credential_revoked"
+    AUTHENTICATION_UNAVAILABLE = "authentication_unavailable"
+    INSUFFICIENT_SCOPE = "insufficient_scope"
 
 
 _TITLES: dict[ProblemCode, str] = {
@@ -30,6 +37,12 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.HTTP_ERROR: "HTTP error",
     ProblemCode.INTERNAL_ERROR: "Internal server error",
     ProblemCode.SERVICE_NOT_READY: "Service not ready",
+    ProblemCode.UNAUTHENTICATED: "Authentication required",
+    ProblemCode.INVALID_CREDENTIAL: "Invalid credential",
+    ProblemCode.CREDENTIAL_EXPIRED: "Credential expired",
+    ProblemCode.CREDENTIAL_REVOKED: "Credential revoked",
+    ProblemCode.AUTHENTICATION_UNAVAILABLE: "Authentication unavailable",
+    ProblemCode.INSUFFICIENT_SCOPE: "Insufficient scope",
 }
 
 

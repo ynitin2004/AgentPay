@@ -26,7 +26,10 @@ Date every environment fact. Delete entries that stop being true; do not append 
   redaction, correlation IDs); Compose stack and Makefile; Alembic baseline (revision `cc84b7d51d61`,
   schema `agentpay`, roles `agentpay_migrator` / `agentpay_app`, ADR-054); CI workflow (ADR-055);
   Testcontainers integration harness. Suite: 188 passed, 8 strict xfails (D2a/D2b, task M1-15).
-- **No business tables exist yet.** M1 starts with identity.
+- **M1 progress (2026-12-17):** identity schema, credential lifecycle, security events done;
+  M1-05 (agent authentication, `GET /v1/agents/me`) implemented, awaiting QA. The API process
+  now needs `AGENTPAY_CREDENTIAL_PEPPER`, `AGENTPAY_CREDENTIAL_PEPPER_ID` and the app-role
+  password to start (local literals in `compose.yaml`, `Makefile`, `.env.example`).
 - **Before M1 starts:** answer the M1 rows in `DECISIONS.md` → "Open questions" (Q1/G9, Q2, G12).
 - The repository on GitHub is public: never commit local paths, account details, or secrets.
 

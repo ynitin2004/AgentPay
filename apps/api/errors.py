@@ -20,6 +20,15 @@ _CODES_BY_STATUS = {
 }
 
 
+class ProblemError(Exception):
+    """Raised by a dependency or route to answer with ``problem`` (and ``headers``)."""
+
+    def __init__(self, problem: ProblemDetails, headers: dict[str, str] | None = None) -> None:
+        super().__init__(problem.code.value)
+        self.problem = problem
+        self.headers = headers
+
+
 def problem_response(
     problem: ProblemDetails, headers: dict[str, str] | None = None
 ) -> JSONResponse:
@@ -82,7 +91,12 @@ async def _validation_exception_handler(
     return problem_response(problem)
 
 
+async def _problem_error_handler(request: Request, exc: ProblemError) -> JSONResponse:
+    return problem_response(exc.problem, headers=exc.headers)
+
+
 def install_error_handlers(app: FastAPI) -> None:
     """Handled errors. Unhandled exceptions are converted by ``RequestContextMiddleware``."""
     app.exception_handler(StarletteHTTPException)(_http_exception_handler)
     app.exception_handler(RequestValidationError)(_validation_exception_handler)
+    app.exception_handler(ProblemError)(_problem_error_handler)

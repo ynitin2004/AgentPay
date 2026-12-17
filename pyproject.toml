@@ -129,5 +129,9 @@ forbidden_modules = ["agentpay.infrastructure", "sqlalchemy", "alembic", "psycop
 ignore_imports = [
   "apps.api.app -> agentpay.infrastructure.*",
   "apps.api.main -> agentpay.infrastructure.*",
+  "apps.api.main -> agentpay.infrastructure.db.*",
   "apps.api.main -> uvicorn",
+  # The composition root builds the security-event counter (ADR-064); prometheus_client stays
+  # behind agentpay.observability.metrics, and no API module may import it directly.
+  "agentpay.observability.metrics -> prometheus_client",
 ]

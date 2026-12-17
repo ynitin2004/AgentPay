@@ -7,15 +7,19 @@ When a re-hash is due, both writes are one conditional UPDATE, after a ``FOR UPD
 the credential row: as two UPDATEs, the second re-runs the foreign-key check against the agent
 row and deadlocks with a rotation or revocation queued on the credential (QA-M1-04-3).
 
-Seam for task M1-05: a rejection is returned, not recorded. DATA_MODEL §7.3 and §9.6 require
-the rejection record in this same transaction -- a ``security_events`` row for
-``malformed_credential``, ``unknown_credential``, ``secret_mismatch`` and
-``secret_unverifiable`` (writer from M1-18: ``application.security_events``, which counts and
-then inserts; the insert locks no identity row, ADR-063), and an ``auth.rejected`` audit row in
-the credential's tenant when possession was proven (expired, rotated, agent revoked). Each rejection
-carries what those rows need: the reason, the parsed credential ID, and the tenant and agent
-only when ``reason.possession_proven``. Mapping database errors to
-``503 authentication_unavailable`` is also M1-05's (the HTTP dependency).
+Rejections (DATA_MODEL §7.3). When the call names the request (``origin``), the rejection is
+recorded through ``AuthenticationRejections``: a malformed value (R3) read nothing, so its
+event gets its own transaction and cannot turn the ``401`` into an error; every other
+rejection is written in this same transaction before it commits. Without ``origin`` (callers
+that test the decision alone) the rejection is returned and not recorded; the API always
+passes it.
+
+Fail closed (API_SPEC R11, FAILURE_MATRIX F-31, F-33): anything that stops verification from
+completing once the credential parsed -- a database error, an active credential whose pepper is
+not loaded, a record that cannot be written -- raises ``AuthenticationUnavailableError``
+(``503``), logged at ERROR, never a success and never a ``401``. The database driver's
+exceptions cannot be named here (ARCHITECTURE §4 rule 3), so every exception is treated so;
+an unexpected bug is therefore a ``503``, not a ``500``, which is still a refusal.
 """
 
 from __future__ import annotations
@@ -24,13 +28,17 @@ import logging
 import uuid
 from dataclasses import dataclass
 
+from agentpay.application.authentication_rejections import AuthenticationRejections
+from agentpay.application.context import RequestOrigin
 from agentpay.application.errors import AuthenticationUnavailableError
 from agentpay.application.ports import Clock, CredentialKeyring
-from agentpay.application.unit_of_work import UnitOfWorkFactory
+from agentpay.application.unit_of_work import UnitOfWork, UnitOfWorkFactory
+from agentpay.audit.records import SecurityEventReason
 from agentpay.domain.secret import Secret
 from agentpay.identity.credentials import (
     CredentialCheck,
     MalformedCredentialError,
+    PresentedCredential,
     check_stored_credential,
     credential_mac,
     last_used_write_due,
@@ -55,34 +63,85 @@ class AgentAuthenticationRejected:
 
 class AuthenticateAgent:
     def __init__(
-        self, uow_factory: UnitOfWorkFactory, clock: Clock, keyring: CredentialKeyring
+        self,
+        uow_factory: UnitOfWorkFactory,
+        clock: Clock,
+        keyring: CredentialKeyring,
+        rejections: AuthenticationRejections | None = None,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._keyring = keyring
+        self._rejections = rejections
 
-    def __call__(self, presented: Secret) -> AgentPrincipal | AgentAuthenticationRejected:
+    def __call__(
+        self, presented: Secret, origin: RequestOrigin | None = None
+    ) -> AgentPrincipal | AgentAuthenticationRejected:
         """Check the credential value that followed ``Bearer ``.
 
-        Raises ``AuthenticationUnavailableError`` when an active credential's pepper is not
-        loaded in this process: an operator error that must be visible, never a 401.
+        Raises ``AuthenticationUnavailableError`` when verification cannot complete.
         """
+        recorder = self._recorder(origin)
         try:
             credential = parse_agent_credential(presented)
         except MalformedCredentialError:
+            if recorder is not None and origin is not None:
+                recorder.record_without_read(SecurityEventReason.MALFORMED_CREDENTIAL, origin)
             return AgentAuthenticationRejected(
                 AuthFailureReason.MALFORMED_CREDENTIAL, None, None, None
             )
+        try:
+            return self._verify(credential, origin, recorder)
+        except AuthenticationUnavailableError:
+            raise
+        except Exception as error:
+            logger.error(
+                "authentication.unavailable",
+                exc_info=True,
+                extra={"credential_id": str(credential.credential_id)},
+            )
+            raise AuthenticationUnavailableError() from error
+
+    def _recorder(self, origin: RequestOrigin | None) -> AuthenticationRejections | None:
+        if origin is not None and self._rejections is None:
+            raise ValueError("recording a rejection needs AuthenticationRejections")
+        return self._rejections if origin is not None else None
+
+    def _verify(
+        self,
+        credential: PresentedCredential,
+        origin: RequestOrigin | None,
+        recorder: AuthenticationRejections | None,
+    ) -> AgentPrincipal | AgentAuthenticationRejected:
         credential_id = credential.credential_id
         now = self._clock.now()
         current_key_id, current_key = self._keyring.current()
+
+        def reject(
+            uow: UnitOfWork, rejection: AgentAuthenticationRejected
+        ) -> AgentAuthenticationRejected:
+            if recorder is not None and origin is not None:
+                recorder.add_to(
+                    uow,
+                    rejection.reason,
+                    origin,
+                    now,
+                    credential_id=credential_id,
+                    tenant_id=rejection.tenant_id,
+                    agent_id=rejection.agent_id,
+                )
+            uow.commit()
+            return rejection
+
         with self._uow_factory() as uow:
             stored = uow.credentials.find_for_authentication(credential_id)
             if stored is None:
                 verify_unknown_credential(current_key, credential_id, credential.secret)
-                uow.commit()
-                return AgentAuthenticationRejected(
-                    AuthFailureReason.UNKNOWN_CREDENTIAL, credential_id, None, None
+                return reject(
+                    uow,
+                    AgentAuthenticationRejected(
+                        AuthFailureReason.UNKNOWN_CREDENTIAL, credential_id, None, None
+                    ),
                 )
             check = check_stored_credential(
                 stored, self._keyring.get(stored.hash_key_id), credential.secret, now
@@ -95,12 +154,13 @@ class AuthenticateAgent:
                 raise AuthenticationUnavailableError()
             if check is not CredentialCheck.ACCEPTED:
                 reason = REJECTION_FOR_CHECK[check]
-                uow.commit()
                 if reason.possession_proven:
-                    return AgentAuthenticationRejected(
+                    rejection = AgentAuthenticationRejected(
                         reason, credential_id, stored.tenant_id, stored.agent_id
                     )
-                return AgentAuthenticationRejected(reason, credential_id, None, None)
+                else:
+                    rejection = AgentAuthenticationRejected(reason, credential_id, None, None)
+                return reject(uow, rejection)
             if stored.hash_key_id != current_key_id:
                 # Revoked since the read above: the conditional update would skip it anyway.
                 if uow.credentials.lock_for_use(credential_id):

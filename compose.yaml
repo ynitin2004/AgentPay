@@ -112,6 +112,10 @@ services:
       AGENTPAY_POSTGRES_DB: ${POSTGRES_DB:-agentpay}
       # The API connects as the application role only (DML, no DDL).
       AGENTPAY_POSTGRES_APP_PASSWORD: ${AGENTPAY_POSTGRES_APP_PASSWORD:-agentpay-local-only}
+      # Agent-credential hash pepper (ADR-060). Local-only literal, not a secret; the API
+      # refuses to start without one, and refuses this literal when environment is hosted.
+      AGENTPAY_CREDENTIAL_PEPPER: ${AGENTPAY_CREDENTIAL_PEPPER:-agentpay-local-only}
+      AGENTPAY_CREDENTIAL_PEPPER_ID: ${AGENTPAY_CREDENTIAL_PEPPER_ID:-local}
       AGENTPAY_REDIS_HOST: redis
       AGENTPAY_REDIS_PORT: "6379"
       AGENTPAY_REDPANDA_BOOTSTRAP_SERVERS: redpanda:9092

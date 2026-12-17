@@ -7,6 +7,10 @@
 # Without make, Settings reads them from .env (copied from .env.example) or the environment.
 export AGENTPAY_POSTGRES_MIGRATION_PASSWORD ?= agentpay-local-only
 export AGENTPAY_POSTGRES_APP_PASSWORD ?= agentpay-local-only
+# Agent-credential hash pepper for a host-run API (ADR-060): the same local-only literal,
+# refused by the API when AGENTPAY_ENVIRONMENT=hosted.
+export AGENTPAY_CREDENTIAL_PEPPER ?= agentpay-local-only
+export AGENTPAY_CREDENTIAL_PEPPER_ID ?= local
 
 .PHONY: up down ps logs migrate migrate-check verify-db-roles test check ci-local
 
