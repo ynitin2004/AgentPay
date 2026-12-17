@@ -101,6 +101,8 @@ machine — always go through `uv run`.
 
 **CI (every PR, from M0):** lint → types → import boundaries → unit/property → integration →
 concurrency/security → secret scan and dependency audit → build images. Any red step blocks merge.
+Concurrency has run in CI since M1-24, as a second pytest step of the `integration` job
+(`make test-concurrency`); image builds are not in CI yet.
 
 **Release (from M6):** all milestone gates green → tag (`v0.1.0` at M6) → images built from the tag.
 

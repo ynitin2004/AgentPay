@@ -128,9 +128,15 @@ jobs:
         run: uv run python scripts/verify_db_roles.py
 
   integration:
+    # The name predates the concurrency step; kept so any required status check still matches.
     name: Integration tests (Testcontainers)
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    # Testcontainers uses the runner's Docker daemon. REQUIRE_DOCKER turns a missing daemon
+    # into errors, so this job can never pass with every test skipped. The harness generates
+    # its own role passwords and ignores AGENTPAY_* from the environment (tests/integration/conftest.py).
+    env:
+      AGENTPAY_TEST_REQUIRE_DOCKER: "1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -139,12 +145,13 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv sync --frozen
-      # Testcontainers uses the runner's Docker daemon. REQUIRE_DOCKER turns a
-      # missing daemon into errors, so this job can never pass with every test skipped.
       - name: Integration and security tests
-        env:
-          AGENTPAY_TEST_REQUIRE_DOCKER: "1"
         run: uv run pytest tests/integration tests/security
+      # A separate pytest process, so only one PostgreSQL container runs at a time
+      # (docs/TESTING.md §3). Runs even if the step above failed, so both results are reported.
+      - name: Concurrency tests
+        if: ${{ !cancelled() }}
+        run: uv run pytest tests/concurrency
 
   secrets:
     name: Secret scan (gitleaks, full history)
