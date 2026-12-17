@@ -17,7 +17,11 @@ from datetime import UTC, datetime
 import pytest
 from identity_fakes import FakeUnitOfWork, IdentityStore, MembershipRow
 
-from agentpay.application.errors import MembershipInOtherTenantError, TenantNotFoundError
+from agentpay.application.errors import (
+    AdminCommandRefusedError,
+    MembershipInOtherTenantError,
+    TenantNotFoundError,
+)
 from agentpay.application.grant_role import GrantRole, RoleGrant
 from agentpay.application.repositories import HumanPrincipalRow
 from agentpay.application.set_platform_admin import PlatformAdminChange, SetPlatformAdmin
@@ -379,12 +383,29 @@ def test_revoke_clears_the_flag_once_and_records_platform_admin_revoked(
     assert counter.reasons == reasons
 
 
-def test_revoking_a_human_who_never_held_the_flag_records_nothing(store: IdentityStore) -> None:
+def test_revoking_a_human_with_no_principal_is_refused_and_creates_nothing(
+    store: IdentityStore,
+) -> None:
+    counter = CountingCounter()
+
+    # ADR-074: a revoke locks an existing principal and never inserts one.
+    with pytest.raises(AdminCommandRefusedError, match=r"^no human principal has that issuer"):
+        _set_admin(store, False, counter)
+
+    assert store.state.human_principals == {}
+    assert store.state.security_events == []
+    assert store.commits == 0
+    assert counter.reasons == []
+
+
+def test_revoking_a_known_human_who_never_held_the_flag_records_nothing(
+    store: IdentityStore,
+) -> None:
+    _grant(store, Role.APPROVER)
     counter = CountingCounter()
 
     outcome = _set_admin(store, False, counter)
 
-    # DATA_MODEL §9.10: the principal is upserted as for a grant; the flag is already clear.
     assert _only_principal(store).platform_admin is False
     assert outcome.changed is False
     assert store.state.security_events == []
