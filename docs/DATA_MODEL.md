@@ -566,8 +566,9 @@ SELECT version_num FROM public.alembic_version;
 | --- | --- |
 | Exactly one row, equal to `EXPECTED_SCHEMA_REVISION` | reachable |
 | Exactly one row, a revision in `KNOWN_SCHEMA_REVISIONS` other than the last (database behind) | unavailable, `503` |
-| Exactly one row, a revision not in `KNOWN_SCHEMA_REVISIONS` (database ahead, or diverged) | reachable; WARNING `readiness.schema_revision_unrecognised` with the revision ID |
-| No table, permission denied, zero rows, or more than one row | unavailable, `503` |
+| Exactly one row, a revision ID shape (12 characters, each in `0123456789abcdef`) not in `KNOWN_SCHEMA_REVISIONS` (database ahead, or diverged) | reachable; WARNING `readiness.schema_revision_unrecognised` with the revision ID |
+| Exactly one row whose value is not a string of that shape (empty, upper case, padded, wrong length, other characters; ADR-075) | unavailable, `503`; the stored value is not logged |
+| No table, permission denied, zero rows, more than one row, or NULL | unavailable, `503` |
 | Login fails (wrong password, role missing, no `CONNECT`) | unavailable, `503` (no query runs) |
 
 `KNOWN_SCHEMA_REVISIONS` (tuple, base → head) and `EXPECTED_SCHEMA_REVISION` (its last element)
@@ -942,10 +943,16 @@ requires one), so that insert is the grant and is audited the same way; the "rol
 no-op applies only to a membership that existed before the run.
 Idempotent: re-running changes nothing.
 
-`set-platform-admin --issuer <iss> --subject <sub> [--revoke]` (ADR-065): upsert and lock the principal as above; `--revoke` clears the flag and records `platform_admin_revoked`;
-already set → no-op; else `UPDATE platform_admin = true` and
-`INSERT security_events (platform_admin_granted, issuer/subject)` (ADR-064);
-commit together.
+`set-platform-admin --issuer <iss> --subject <sub> [--revoke]` (ADR-065, ADR-074):
+
+- Grant (no `--revoke`): upsert and lock the principal as above; flag already set → commit,
+  no record; else `UPDATE platform_admin = true` and
+  `INSERT security_events (platform_admin_granted, issuer/subject)` (ADR-064); commit together.
+- `--revoke`: `SELECT ... FOR UPDATE` the principal by `(issuer, subject)` with **no insert**
+  (`HumanPrincipalRepository.lock`). No row → refuse (`AdminCommandRefusedError`, fixed text),
+  roll back, exit 1: no principal row, no security event, no counter increment (ADR-074).
+  Flag already clear → commit, no record, exit 0. Else `UPDATE platform_admin = false` and
+  `INSERT security_events (platform_admin_revoked, issuer/subject)`; commit together.
 
 ---
 
