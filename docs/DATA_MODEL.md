@@ -284,7 +284,7 @@ selector. Role removal has no M1 use case (CLI grants only).
 | `action` | `text` | Catalogue in §11; format checked |
 | `resource_type` | `text` null | `tenant` \| `agent` \| `agent_credential` \| `tenant_membership` |
 | `resource_id` | `uuid` null | Null when the request named no valid UUID (R17 with a malformed ID) |
-| `correlation_id` | `text` | API_SPEC §1.2 pattern; the CLI generates a UUID |
+| `correlation_id` | `text` | API_SPEC §1.2 pattern, and never contains `agp_` in any letter case (ADR-069); the CLI generates a UUID |
 | `metadata` | `jsonb` | `DEFAULT '{}'`; JSON object; keys from the per-action allow-list in `agentpay.audit` (§11) |
 
 ```sql
@@ -307,7 +307,8 @@ CREATE TABLE agentpay.audit_events (
   CONSTRAINT audit_events_action_format CHECK (action ~ '^[a-z][a-z_]*(\.[a-z][a-z_]*)+$'),
   CONSTRAINT audit_events_resource_type_valid CHECK (
       resource_type IN ('tenant', 'agent', 'agent_credential', 'tenant_membership')),
-  CONSTRAINT audit_events_correlation_id_format CHECK (correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'),
+  CONSTRAINT audit_events_correlation_id_format CHECK (correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+      AND correlation_id !~* 'agp_'),  -- ADR-069; added by the M1-22 migration
   CONSTRAINT audit_events_metadata_object CHECK (jsonb_typeof(metadata) = 'object'),
   CONSTRAINT audit_events_metadata_size CHECK (octet_length(metadata::text) <= 8192)
 );
@@ -330,13 +331,13 @@ proven (ADR-059 (5)). ADR-064 also records platform-level privilege changes here
 | `id` | `uuid` PK | UUIDv7 |
 | `created_at` | `timestamptz` | |
 | `reason` | `text` | Catalogue in §11.2, `CHECK` list (closed set, unlike audit actions) |
-| `principal_type` | `text` null | `agent` \| `human` when known |
+| `principal_type` | `text` null | `agent` \| `human`. Fixed by `reason` (§11.2, ADR-067): `agent` for every `agp_` reason, `human` for every reason about a human; null only for `missing_authorization` and `malformed_authorization` |
 | `credential_id` | `uuid` null | The parsed `agp_<credential_id>` prefix (R4, R5). No FK: it may not exist |
 | `human_issuer`, `human_subject` | `text` null | Only from a **verified** token (R13–R15) or the CLI; never from an unverified JWT |
 | `request_method` | `text` null | Null for CLI events |
 | `request_path` | `text` null | Path only, no query string; ≤ 2048 characters |
-| `client_address` | `inet` null | Socket peer address in M1; proxy-header trust is decided with hosting (M9-02) |
-| `correlation_id` | `text` | As audit |
+| `client_address` | `inet` null | Socket peer address in M1, best effort (ADR-068): null when the server reports no peer or a peer that is not an IP address. Never taken from a forwarding header in M1; proxy-header trust is decided with hosting (M9-02). Null for CLI events |
+| `correlation_id` | `text` | As audit (including the `agp_` exclusion, ADR-069) |
 
 ```sql
 CREATE TABLE agentpay.security_events (
@@ -365,7 +366,8 @@ CREATE TABLE agentpay.security_events (
       char_length(human_issuer) <= 255 AND char_length(human_subject) <= 255),
   CONSTRAINT security_events_method_format CHECK (request_method ~ '^[A-Z]{1,16}$'),
   CONSTRAINT security_events_path_length CHECK (char_length(request_path) <= 2048),
-  CONSTRAINT security_events_correlation_id_format CHECK (correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
+  CONSTRAINT security_events_correlation_id_format CHECK (correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+      AND correlation_id !~* 'agp_')  -- ADR-069; added by the M1-22 migration
 );
 ```
 
@@ -651,9 +653,17 @@ revoked) is fine.
   a rotation or revocation that holds the agent row `FOR UPDATE` and is itself queued on this
   credential row: a deadlock. The locking read does not create a row version, so it does not
   trigger the check.
-- **Why `FOR UPDATE`.** `credential_hash` is a unique key, so the UPDATE needs the
-  `FOR UPDATE` row lock anyway; taking it first means the UPDATE never waits for a stronger
-  lock, and a queued authentication waits on the lock instead of re-hashing twice.
+- **Why `FOR UPDATE` (defensive, not required for correctness).** Under READ COMMITTED the
+  conditional UPDATE alone is already safe: when it meets a row that a concurrent transaction
+  changed and committed, PostgreSQL re-evaluates its `WHERE` against the newest row version, so
+  it skips a row revoked meanwhile and a row another request already re-hashed and stamped. The
+  locking read is kept because (1) it takes, in a step that creates no row version, the lock
+  the UPDATE needs anyway (changing `credential_hash`, a unique key, takes `FOR UPDATE` rather
+  than `FOR NO KEY UPDATE`), so the UPDATE never waits to upgrade a lock; (2) its zero-row answer
+  lets the code skip computing the new hash and issuing the UPDATE for a row revoked since the
+  unlocked read; (3) it gives the concurrency tests a named point to hold the window open
+  (`lock_for_use`, `docs/TESTING.md`). Removing it would not break an invariant; do not
+  remove it without updating those tests.
 
 ### 7.3 Rejection records
 
@@ -772,9 +782,10 @@ One short transaction, before and separate from the use case's own transaction:
 | Step | Detail |
 | --- | --- |
 | Before | Parse the `Authorization` header and the credential (§5.1). R1–R3 need no read: open a transaction only to insert the security event |
-| Read | `SELECT c.id, c.tenant_id, c.agent_id, c.credential_hash, c.hash_key_id, c.scopes, c.expires_at, c.revoked_at, c.revocation_reason, c.last_used_at, a.name, a.status FROM agent_credentials c JOIN agents a ON a.tenant_id = c.tenant_id AND a.id = c.agent_id WHERE c.id = :credential_id`. No lock. **This and §9.7 are the only reads of tenant-owned tables not filtered by a principal's tenant**, because they are how the tenant is learned; review rejects any other |
+| Read | `SELECT c.id, c.tenant_id, c.agent_id, c.credential_hash, c.hash_key_id, c.scopes, c.expires_at, c.revoked_at, c.revocation_reason, c.last_used_at, a.name, a.status FROM agent_credentials c JOIN agents a ON a.tenant_id = c.tenant_id AND a.id = c.agent_id WHERE c.id = :credential_id`. No lock on this read (the only lock is the re-hash one below). **This and §9.7 are the only reads of tenant-owned tables not filtered by a principal's tenant**, because they are how the tenant is learned; review rejects any other |
 | Decide | In memory (§5.3, §8.2) |
-| Write | Exactly one of: success → `last_used_at` / re-hash updates (§7, usually zero rows); R4, R5, `secret_unverifiable` → `INSERT security_events`; R6–R8 → `INSERT audit_events (auth.rejected)` in the credential's tenant, actor = the agent |
+| Lock | Only on success with `hash_key_id` ≠ current ID (re-hash due): `SELECT id FROM agent_credentials WHERE id = :credential_id AND revoked_at IS NULL FOR UPDATE` (`lock_for_use`, §7.2), the credential row alone, never the agent row. Zero rows (revoked since the read) → no write; the request is still authenticated on the earlier read (`docs/SECURITY.md`) |
+| Write | Exactly one of: success → `last_used_at` update (§7.1), or, after the lock above, the single re-hash-and-stamp UPDATE (§7.2); both usually zero rows. R4, R5, `secret_unverifiable` → `INSERT security_events`; R6–R8 → `INSERT audit_events (auth.rejected)` in the credential's tenant, actor = the agent |
 | Commit | Then the request continues (success) or the error response is sent |
 | DB error | Any database error in this transaction → `503 authentication_unavailable`, ERROR log, counter (R11). R1–R3: the `401` is returned even if the event insert fails; the failure is logged and counted |
 
@@ -871,22 +882,30 @@ secret, token, hash, or presented credential.
 
 ### 11.2 `security_events.reason`
 
-| Reason | Situation (API_SPEC §3.5) | Columns filled besides the common ones |
-| --- | --- | --- |
-| `missing_authorization` | R1 | — |
-| `malformed_authorization` | R2 | — |
-| `malformed_credential` | R3 | `principal_type = agent` |
-| `unknown_credential` | R4 | `credential_id` |
-| `secret_mismatch` | R5 | `credential_id` |
-| `secret_unverifiable` | §5.3 step 4, row revoked or expired | `credential_id` |
-| `jwt_malformed` … `jwt_claims`, `jwt_expired` | R9, R10 | `principal_type = human` |
-| `principal_type_not_allowed` | R13, human without tenant | `human_issuer`, `human_subject` |
-| `insufficient_role` | R14, R15, human without tenant | `human_issuer`, `human_subject` |
-| `platform_admin_granted` | CLI `set-platform-admin` | `human_issuer`, `human_subject`; no request columns |
-| `platform_admin_revoked` | CLI `set-platform-admin --revoke` | `human_issuer`, `human_subject`; no request columns |
+| Reason | Situation (API_SPEC §3.5) | `principal_type` (ADR-067) | Other columns filled besides the common ones |
+| --- | --- | --- | --- |
+| `missing_authorization` | R1 | — | — |
+| `malformed_authorization` | R2 | — | — |
+| `malformed_credential` | R3 | `agent` | — |
+| `unknown_credential` | R4 | `agent` | `credential_id` |
+| `secret_mismatch` | R5 | `agent` | `credential_id` |
+| `secret_unverifiable` | §5.3 step 4, row revoked or expired | `agent` | `credential_id` |
+| `jwt_malformed` … `jwt_claims`, `jwt_expired` | R9, R10 | `human` | — |
+| `principal_type_not_allowed` | R13, human without tenant | `human` | `human_issuer`, `human_subject` |
+| `insufficient_role` | R14, R15, human without tenant | `human` | `human_issuer`, `human_subject` |
+| `platform_admin_granted` | CLI `set-platform-admin` | `human` | `human_issuer`, `human_subject`; no request columns |
+| `platform_admin_revoked` | CLI `set-platform-admin --revoke` | `human` | `human_issuer`, `human_subject`; no request columns |
 
-Common columns: `created_at`, `reason`, `correlation_id`, and for HTTP events `request_method`,
-`request_path` (raw path, no query), `client_address`. Every insert also increments
+`principal_type` depends on the reason only: `agent` when the bearer value was routed to the
+agent verifier (it starts with `agp_`), `human` when the row is about a human (a JWT was
+presented, or a verified human or the CLI's target human is named). It is null exactly for R1
+and R2, where no value was routed to either verifier. The table is enforced in
+`SECURITY_EVENT_COLUMNS` (Python); no database `CHECK` backs it in M1.
+
+Common columns: `created_at`, `reason`, `correlation_id`, and for HTTP events `request_method`
+and `request_path` (raw path, no query), both required, plus `client_address` when known
+(ADR-068: null when the ASGI server reports no peer or a non-IP peer; its absence never stops
+the row or the counter). CLI events have no request columns. Every insert also increments
 `agentpay_security_events_total{reason}` (§13, ADR-064), incremented when the
 decision is made, so the count survives a failed insert.
 

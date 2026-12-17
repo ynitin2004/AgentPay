@@ -31,7 +31,10 @@ points to §12 (open questions) instead of deciding.
 ### 1.2 Correlation ID (M0, `X-Correlation-ID`)
 
 - A caller may send `X-Correlation-ID`. It is accepted only if it matches
-  `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}`; anything else is replaced (not sanitised) by a new UUID.
+  `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` **and does not contain `agp_` in any letter case**
+  (ADR-069); anything else is replaced (not sanitised) by a new UUID. The exclusion keeps an
+  agent credential sent in the wrong header out of responses, logs, and stored rows (§9); the
+  refused value is not logged.
 - Every response, success or error, carries `X-Correlation-ID` with the value in effect.
 - The same value appears as `correlation_id` in problem bodies and is stored on audit and
   security-event rows written by the request.
@@ -627,7 +630,8 @@ Created `ACTIVE`. No transitions in M1.
 ## 9. Audit and security-event effects (M1)
 
 Action names are proposed for M1-02 to adopt in `docs/DATA_MODEL.md`. Every row carries
-`correlation_id`; none carries a secret, a JWT, or a full credential.
+`correlation_id`; none carries a secret, a JWT, or a full credential (the correlation ID
+cannot carry one either: §1.2, ADR-069).
 
 | Action | Table | Written by |
 | --- | --- | --- |
