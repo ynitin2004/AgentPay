@@ -26,7 +26,7 @@ hashing · 6 Human token verification · 7 Authentication-path writes · 8 State
 | Timestamps | `timestamptz`, written by the application from its `Clock` (one clock source per comparison; tests use a fake clock). Never `now()` defaults, so tests can control time. | AGENTS.md, ARCHITECTURE §11 |
 | Statuses | `text` with a `CHECK (status IN (...))`, not PostgreSQL enum types: adding a value is a reviewable one-line migration and needs no `ALTER TYPE` outside a transaction. | ADR-062 |
 | Derived state | A credential's `EXPIRED` state is derived from `expires_at`; nothing writes it. | API_SPEC §7.2 |
-| Names | Display names are normalised to Unicode NFC in `agentpay.identity` before validation and storage. Case-insensitive uniqueness is a unique **expression index on `lower(name)`**. The application does not pre-check uniqueness; it maps the unique violation to the `409` code (§12), which is also race-safe. | ADR-059 (8), ADR-062 |
+| Names | Display names are normalised to Unicode NFC in `agentpay.identity` before validation and storage; `*_name_chars` also requires `name IS NFC NORMALIZED` (M1-22), so a raw-SQL path cannot store a second, non-NFC spelling of an existing name. Case-insensitive uniqueness is a unique **expression index on `lower(name)`**. The application does not pre-check uniqueness; it maps the unique violation to the `409` code (§12), which is also race-safe. | ADR-059 (8), ADR-062 |
 | String checks | Every human-supplied `text` column repeats the API's rules as a `CHECK`: `char_length` bounds, no control characters (`!~ '[[:cntrl:]]'`), no leading or trailing whitespace (`!~ '^\s\|\s$'`, the regex alternation escaped here only for the table). The domain validates first; the database is the backstop. | API_SPEC §1.4 |
 | Isolation | `READ COMMITTED` everywhere in M1. Races are closed by row locks (`SELECT ... FOR UPDATE`) and conditional updates, never by isolation level. | ADR-022 style, ADR-050 |
 | Constraint names | Every constraint and index is named explicitly (names in §3). The infrastructure layer maps a constraint name to a domain error; it never parses error text. | §12 |
@@ -60,6 +60,10 @@ fail if it breaks is named in `docs/TASKS.md` (M1-03 constraint test, M1-07/09/1
 
 Seven tables. Column types are PostgreSQL types; `NOT NULL` unless the column says "null".
 The DDL sketches are the specification for M1-03; the migration may differ only in formatting.
+They show the schema at head: revision `18bb3aa4fb5a` (M1-03) creates the tables, and revision
+`4f0ffc4a5b5a` (M1-22) replaces six of their `CHECK`s with stricter ones under the same names
+(`tenants_name_chars`, `agents_name_chars`, `agent_credentials_scopes_valid`,
+`agent_credentials_lifetime`, and both `*_correlation_id_format`).
 
 ### 3.1 `tenants`
 
@@ -78,7 +82,8 @@ CREATE TABLE agentpay.tenants (
   created_at  timestamptz NOT NULL,
   CONSTRAINT tenants_pkey PRIMARY KEY (id),
   CONSTRAINT tenants_name_length CHECK (char_length(name) BETWEEN 1 AND 100),
-  CONSTRAINT tenants_name_chars  CHECK (name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$'),
+  CONSTRAINT tenants_name_chars  CHECK (name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$'
+      AND name IS NFC NORMALIZED),
   CONSTRAINT tenants_status_valid CHECK (status IN ('ACTIVE'))
 );
 CREATE UNIQUE INDEX tenants_name_ci_key ON agentpay.tenants (lower(name));
@@ -111,7 +116,8 @@ CREATE TABLE agentpay.agents (
   CONSTRAINT agents_tenant_fkey FOREIGN KEY (tenant_id)
       REFERENCES agentpay.tenants (id) ON DELETE RESTRICT,
   CONSTRAINT agents_name_length CHECK (char_length(name) BETWEEN 1 AND 100),
-  CONSTRAINT agents_name_chars  CHECK (name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$'),
+  CONSTRAINT agents_name_chars  CHECK (name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$'
+      AND name IS NFC NORMALIZED),
   CONSTRAINT agents_status_valid CHECK (status IN ('ACTIVE', 'SUSPENDED', 'REVOKED')),
   CONSTRAINT agents_revoked_at_matches_status CHECK ((status = 'REVOKED') = (revoked_at IS NOT NULL))
 );
@@ -167,12 +173,15 @@ CREATE TABLE agentpay.agent_credentials (
   CONSTRAINT agent_credentials_scopes_valid CHECK (
       cardinality(scopes) <= 16
       AND array_position(scopes, NULL) IS NULL
-      AND scopes <@ ARRAY['purchase:create', 'purchase:read']::text[]),   -- widened by the M5 migration
+      AND scopes <@ ARRAY['purchase:create', 'purchase:read']::text[]   -- widened by the M5 migration
+      AND array_lower(scopes, 1) = 1),   -- '[0:0]={...}' refused; null (passes) for an empty array
   CONSTRAINT agent_credentials_not_self_replacing CHECK (replaces_credential_id <> id),
   -- Fixed hours, not '1 day'/'365 days': timestamptz + a day interval follows the session
   -- TimeZone and is 23 h or 25 h across a DST change; an interval of hours never varies.
+  -- isfinite: 'infinity' + interval is 'infinity', which would satisfy both bounds.
   CONSTRAINT agent_credentials_lifetime CHECK (
-      expires_at >= created_at + interval '24 hours'
+      isfinite(created_at) AND isfinite(expires_at)
+      AND expires_at >= created_at + interval '24 hours'
       AND expires_at <= created_at + interval '8760 hours'),
   CONSTRAINT agent_credentials_revocation_reason_valid CHECK (
       revocation_reason IN ('ROTATED', 'AGENT_REVOKED')),
@@ -308,7 +317,7 @@ CREATE TABLE agentpay.audit_events (
   CONSTRAINT audit_events_resource_type_valid CHECK (
       resource_type IN ('tenant', 'agent', 'agent_credential', 'tenant_membership')),
   CONSTRAINT audit_events_correlation_id_format CHECK (correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
-      AND correlation_id !~* 'agp_'),  -- ADR-069; added by the M1-22 migration
+      AND correlation_id !~* 'agp_'),  -- ADR-069
   CONSTRAINT audit_events_metadata_object CHECK (jsonb_typeof(metadata) = 'object'),
   CONSTRAINT audit_events_metadata_size CHECK (octet_length(metadata::text) <= 8192)
 );
@@ -367,7 +376,7 @@ CREATE TABLE agentpay.security_events (
   CONSTRAINT security_events_method_format CHECK (request_method ~ '^[A-Z]{1,16}$'),
   CONSTRAINT security_events_path_length CHECK (char_length(request_path) <= 2048),
   CONSTRAINT security_events_correlation_id_format CHECK (correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
-      AND correlation_id !~* 'agp_')  -- ADR-069; added by the M1-22 migration
+      AND correlation_id !~* 'agp_')  -- ADR-069
 );
 ```
 
@@ -479,6 +488,51 @@ locked in M1). The migration's downgrade drops the tables; the default privilege
 baseline and `da22c6d2308c` set them (downgrading `da22c6d2308c` restores PostgreSQL's
 built-in function-EXECUTE default). The migration role keeps full rights as owner; append-only protects
 against the running application, not against a migration.
+
+### 4.1 `public.alembic_version` and the readiness schema check (ADR-071 *Proposed*, M1-12)
+
+`alembic_version` stays in schema `public`, owned by `agentpay_migrator` (ADR-054). The
+baseline default privileges cover schema `agentpay` only, so until M1-12 the application role
+has no privilege on it. `/readyz` needs to read it, and only to read it.
+
+Revision (new, M1-12; `down_revision = "4f0ffc4a5b5a"`, the M1-22 schema hardening; file
+`migrations/versions/20261217_<rev>_readiness_reads_schema_revision.py`):
+
+```sql
+-- upgrade
+GRANT SELECT ON public.alembic_version TO agentpay_app;
+-- downgrade
+REVOKE SELECT ON public.alembic_version FROM agentpay_app;
+```
+
+Alembic creates `alembic_version` before it runs the first revision (online and `--sql`), so
+the table always exists when this statement runs. If the table is ever dropped and recreated
+outside Alembic, the grant is lost and readiness reports `503`: the failure is visible, not silent.
+
+| Object | SELECT | INSERT | UPDATE | DELETE | TRUNCATE |
+| --- | --- | --- | --- | --- | --- |
+| `public.alembic_version` (from this revision) | yes | no | no | no | no |
+| `public.alembic_version` (before it, and after its downgrade) | no | no | no | no | no |
+
+Readiness query, run as `agentpay_app` on the fresh connection the login check opens (no pool,
+autocommit, `statement_timeout` = readiness timeout), never inside a business transaction:
+
+```sql
+SELECT version_num FROM public.alembic_version;
+```
+
+| Result | `/readyz` `postgres` |
+| --- | --- |
+| Exactly one row, equal to `EXPECTED_SCHEMA_REVISION` | reachable |
+| Exactly one row, a revision in `KNOWN_SCHEMA_REVISIONS` other than the last (database behind) | unavailable, `503` |
+| Exactly one row, a revision not in `KNOWN_SCHEMA_REVISIONS` (database ahead, or diverged) | reachable; WARNING `readiness.schema_revision_unrecognised` with the revision ID |
+| No table, permission denied, zero rows, or more than one row | unavailable, `503` |
+| Login fails (wrong password, role missing, no `CONNECT`) | unavailable, `503` (no query runs) |
+
+`KNOWN_SCHEMA_REVISIONS` (tuple, base → head) and `EXPECTED_SCHEMA_REVISION` (its last element)
+live in `packages/agentpay/infrastructure/db/schema_revision.py`, which imports nothing. The
+image does not contain `migrations/`; a unit test ties the constant to the scripts (see ADR-071).
+Every new revision appends its ID to the tuple in the same PR.
 
 ---
 
@@ -927,7 +981,7 @@ credential ID, tenant ID, or path is ever a label.
 
 | Metric (type) | Labels (closed set) | Incremented | Where |
 | --- | --- | --- | --- |
-| `agentpay_authentication_unavailable_total` (counter) | `principal_type` ∈ {`agent`, `human`} (bearer routing, as ADR-067); `cause` ∈ {`error`, `key_unavailable`, `verifier_unavailable`} | Once per `503 authentication_unavailable` (R11), after the failure, before the error leaves the application layer. `error`: any exception while verifying (§9.6, §9.7); `key_unavailable`: F-31; `verifier_unavailable`: F-32 and, until M1-16, every JWT | The outermost authentication use case: `AuthenticateAgentRequest` (agent endpoints), M1-16's human equivalent |
+| `agentpay_authentication_unavailable_total` (counter) | `principal_type` ∈ {`agent`, `human`} (bearer routing, as ADR-067); `cause` ∈ {`error`, `key_unavailable`, `verifier_unavailable`} | Once per `503 authentication_unavailable` (R11), after the failure, before the error leaves the application layer. `error`: any exception while verifying (§9.6, §9.7); `key_unavailable`: F-31; `verifier_unavailable`: F-32 (no human key material) | The outermost authentication use case: `AuthenticateAgentRequest`, which authenticates both bearer kinds on every endpoint (agent path and, since M1-16, the human path) |
 | `agentpay_rejection_record_failures_total` (counter) | `table` ∈ {`security_events`, `audit_events`} | Once per rejection record whose own-transaction write failed while the `4xx` was still returned; **after** the write has failed and rolled back, beside the ERROR log | R1–R3 (`AuthenticationRejections.record_without_read`), R9/R10 (§9.7), R12–R18 (`RecordRejection`, §9.8) |
 
 Not counted by `agentpay_rejection_record_failures_total`: a record lost inside the
@@ -967,6 +1021,9 @@ bound on rows written, not an identity to reconcile against. Dashboards and aler
 | `HUMAN_JWT_ALGORITHM` | `Literal["ES256"]`, `ES256` | §6 |
 | `HUMAN_JWT_LEEWAY_SECONDS` | `int` 0–60, 30 | §6 |
 | `MAX_REQUEST_BODY_BYTES` | `int` ≥ 1, 65536 | M1-11 |
+
+The readiness schema check (§4.1, ADR-071) adds no setting: its query timeout is the existing
+`READINESS_TIMEOUT_SECONDS`, and the expected revision is a code constant, not configuration.
 
 Credential lifetime is **not** a setting: 90 days is the API default and 1–365 the contract,
 both constants in `agentpay.identity` and mirrored by `agent_credentials_lifetime`.

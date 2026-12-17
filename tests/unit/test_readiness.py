@@ -8,9 +8,10 @@ import pytest
 from agentpay.infrastructure.readiness import (
     ReadinessCheck,
     check_readiness,
+    dependency_readiness_checks,
+    postgres_login_check,
     tcp_connect,
     tcp_connect_any,
-    tcp_readiness_checks,
 )
 from agentpay.infrastructure.settings import Settings
 
@@ -94,13 +95,51 @@ async def test_default_checks_cover_the_three_m0_dependencies() -> None:
     settings = Settings(
         postgres_host="127.0.0.1",
         postgres_port=port,
+        postgres_app_password="not-used-nothing-listens",  # noqa: S106 -- no server on the port
         redis_host="127.0.0.1",
         redis_port=port,
         redpanda_bootstrap_servers=f"127.0.0.1:{port}",
     )
 
-    checks = tcp_readiness_checks(settings)
+    checks = dependency_readiness_checks(settings)
     report = await check_readiness(checks, timeout_seconds=3)
 
     assert [c.name for c in checks] == ["postgres", "redis", "redpanda"]
     assert report.unreachable == ("postgres", "redis", "redpanda")
+
+
+async def test_postgres_is_not_ready_when_the_port_answers_but_no_login_completes() -> None:
+    # M0 QA D8: a TCP accept proved nothing about the application role. A listener that is not
+    # PostgreSQL accepts the connection, so only a real login can tell it apart.
+    async def accept_then_close(_: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.close()
+
+    server = await asyncio.start_server(accept_then_close, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    settings = Settings(
+        postgres_host="127.0.0.1",
+        postgres_port=port,
+        postgres_app_password="not-a-real-server",  # noqa: S106 -- the listener is not PostgreSQL
+    )
+    try:
+        await tcp_connect("127.0.0.1", port)  # the M0 check would have passed
+        report = await check_readiness([postgres_login_check(settings)], timeout_seconds=3)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert report.unreachable == ("postgres",)
+
+
+async def test_postgres_is_not_ready_without_an_application_password() -> None:
+    server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    settings = Settings(postgres_host="127.0.0.1", postgres_port=port, postgres_app_password=None)
+    try:
+        report = await check_readiness([postgres_login_check(settings)], timeout_seconds=3)
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert settings.postgres_app_password is None
+    assert report.unreachable == ("postgres",)

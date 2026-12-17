@@ -28,6 +28,7 @@ from agentpay.application.repositories import (
     AgentRow,
     AgentWithCredential,
     CredentialRow,
+    HumanAuthorityRow,
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
@@ -43,7 +44,9 @@ from agentpay.infrastructure.db.tables import (
     agent_credentials,
     agents,
     audit_events,
+    human_principals,
     security_events,
+    tenant_memberships,
     tenants,
 )
 
@@ -461,6 +464,44 @@ class SqlCredentialRepository:
             )
         )
         return result.rowcount == 1
+
+
+_p = human_principals.c
+_m = tenant_memberships.c
+
+
+class SqlHumanPrincipalRepository:
+    """Implements ``agentpay.application.repositories.HumanPrincipalRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def find_for_authentication(self, issuer: str, subject: str) -> HumanAuthorityRow | None:
+        # Unscoped by design: this read is how a human's tenant is learned (DATA_MODEL §9.7).
+        # Served by human_principals_issuer_subject_key and the unique index on
+        # tenant_memberships.human_principal_id; at most one row, since a human has at most
+        # one membership in M1 (ID-8).
+        row = (
+            self._connection.execute(
+                sa.select(_p.id, _p.platform_admin, _m.tenant_id, _m.tenant_admin, _m.approver)
+                .select_from(
+                    human_principals.outerjoin(tenant_memberships, _m.human_principal_id == _p.id)
+                )
+                .where(_p.issuer == issuer, _p.subject == subject)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        has_membership = row["tenant_id"] is not None
+        return HumanAuthorityRow(
+            human_principal_id=row["id"],
+            platform_admin=row["platform_admin"],
+            tenant_id=row["tenant_id"],
+            tenant_admin=has_membership and bool(row["tenant_admin"]),
+            approver=has_membership and bool(row["approver"]),
+        )
 
 
 class SqlAuditEventRepository:

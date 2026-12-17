@@ -13,6 +13,7 @@ savepoint and is identified by constraint name or SQLSTATE class, never by messa
 
 from __future__ import annotations
 
+import unicodedata
 import uuid
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ import psycopg
 import pytest
 from psycopg import errors, sql
 
+from agentpay.identity.names import normalize_name
 from agentpay.infrastructure.settings import APP_ROLE, MIGRATION_ROLE
 
 from .conftest import SCHEMA, PostgresInstance
@@ -266,22 +268,290 @@ def test_every_required_column_rejects_an_explicit_null(
 # ---- timestamps: the credential lifetime backstop -------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT QA-M1-03-1: agent_credentials_lifetime accepts created_at = expires_at ="
-        " 'infinity' (and '-infinity'): infinity + interval is infinity, so both bounds hold"
-        " and the database stores a credential that never expires"
-    ),
+# QA-M1-03-1 (fixed in M1-22, 4f0ffc4a5b5a): infinity + interval is infinity, so without
+# isfinite both bounds held and the database stored a credential that never expires. Every
+# spelling PostgreSQL accepts for the special values is tried, and a mixed pair.
+@pytest.mark.parametrize(
+    ("created_at", "expires_at"),
+    [
+        ("infinity", "infinity"),
+        ("-infinity", "-infinity"),
+        ("+infinity", "+infinity"),
+        ("Infinity", "INFINITY"),
+        (" infinity ", "infinity"),
+        ("-infinity", "infinity"),
+        (NOW, "infinity"),
+        ("-infinity", NOW + timedelta(days=90)),
+    ],
 )
-@pytest.mark.parametrize("value", ["infinity", "-infinity"])
-def test_lifetime_check_rejects_infinite_timestamps(tenant: Tenant, value: str) -> None:
+def test_lifetime_check_rejects_infinite_timestamps(
+    tenant: Tenant, created_at: Any, expires_at: Any
+) -> None:
     # Python datetimes cannot hold infinity, but a raw SQL path, a bad cast, or a future
     # driver adapter can; the CHECK is the backstop that DATA_MODEL §3.3 relies on.
-    row = tenant.credential_row(tenant.agent(), created_at=value, expires_at=value)
+    row = tenant.credential_row(tenant.agent(), created_at=created_at, expires_at=expires_at)
     with pytest.raises(errors.CheckViolation) as caught, tenant.conn.transaction():
         _insert(tenant.conn, "agent_credentials", row)
     assert caught.value.diag.constraint_name == "agent_credentials_lifetime"
+
+
+# ---- M1-22: names stored in NFC; Python and PostgreSQL must agree on what NFC is ------------
+#
+# normalize_name NFC-normalises with Python's unicodedata; the CHECK asks PostgreSQL whether the
+# result IS NFC NORMALIZED. If the two Unicode versions disagree, a name the API accepts trips
+# the CHECK and becomes a 500. These tests fail on a Python or PostgreSQL upgrade that changes
+# normalisation, which is when the pin needs a decision.
+
+_PY_NOT_NFC_SQL = """
+SELECT c, normalize(chr(c), NFC) FROM generate_series(1, 1114111) AS c
+WHERE (c < 55296 OR c > 57343) AND NOT (chr(c) IS NFC NORMALIZED)
+"""
+
+
+def test_postgres_and_python_agree_on_nfc_for_every_code_point(
+    migrator: psycopg.Connection,
+) -> None:
+    in_postgres = {int(c): str(n) for c, n in migrator.execute(_PY_NOT_NFC_SQL).fetchall()}
+    in_python = {
+        c: unicodedata.normalize("NFC", chr(c))
+        for c in range(1, 0x110000)
+        if not 0xD800 <= c <= 0xDFFF and not unicodedata.is_normalized("NFC", chr(c))
+    }
+    assert in_postgres == in_python
+    assert len(in_python) > 1000  # the singletons and composition exclusions exist
+
+
+def _decomposed_samples() -> list[str]:
+    # Every character with a canonical decomposition, plus every Hangul syllable (whose
+    # decomposition is algorithmic, so unicodedata.decomposition() reports none), in NFD.
+    samples = []
+    for c in range(0x110000):
+        if 0xD800 <= c <= 0xDFFF:
+            continue
+        character = chr(c)
+        nfd = unicodedata.normalize("NFD", character)
+        if nfd != character:
+            samples.append(nfd)
+    return samples
+
+
+def test_postgres_composes_every_decomposed_sequence_as_python_does(
+    migrator: psycopg.Connection,
+) -> None:
+    samples = _decomposed_samples()
+    expected = [unicodedata.normalize("NFC", s) for s in samples]
+    rows = migrator.execute(
+        "SELECT normalize(s, NFC), normalize(s, NFC) IS NFC NORMALIZED"
+        " FROM unnest(%s::text[]) WITH ORDINALITY AS t(s, i) ORDER BY i",
+        (samples,),
+    ).fetchall()
+    assert len(samples) > 13000  # 11172 Hangul syllables and the canonical decompositions
+    assert [str(r[0]) for r in rows] == expected
+    assert all(r[1] for r in rows)
+
+
+# Names normalize_name accepts that exercise NFC: composition, singletons (Kelvin, Angstrom,
+# Ohm), Hangul jamo, emoji ZWJ sequences, CJK compatibility ideographs that NFC maps elsewhere.
+_TRICKY_NAMES = [
+    "Cafe" + chr(0x0301),
+    chr(0x212A) + "elvin " + chr(0x212B) + " " + chr(0x2126),
+    chr(0x1100) + chr(0x1161) + chr(0x11A8) + "-bot",
+    "team " + chr(0x1F469) + chr(0x200D) + chr(0x1F4BB) + " ops",
+    chr(0xF900) + chr(0x2F800) + " agent",
+    "a" + chr(0x0323) + chr(0x0302) + "-ordered marks",
+    "q" + chr(0x0307) + chr(0x0323),
+]
+
+
+@pytest.mark.parametrize("raw", _TRICKY_NAMES, ids=range(len(_TRICKY_NAMES)))
+def test_every_name_normalize_name_accepts_satisfies_both_name_checks(
+    app: psycopg.Connection, raw: str
+) -> None:
+    name = normalize_name(raw)
+    with app.transaction(force_rollback=True):
+        tenant = _new_tenant(app, name=name)
+        tenant.agent(name)
+
+
+# ---- M1-22: scopes arrays -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        "{{purchase:read}}",
+        "[1:1][1:1]={{purchase:read}}",
+        "{{purchase:read,purchase:create}}",
+        "[1:1][0:0]={{purchase:read}}",
+        "[0:0][1:1]={{purchase:read}}",
+    ],
+)
+def test_a_multi_dimensional_scopes_array_is_refused(tenant: Tenant, literal: str) -> None:
+    # array_ndims is not in the CHECK. Whatever stops a 2-D array, nothing may be stored.
+    agent = tenant.agent()
+    row = tenant.credential_row(agent, scopes=literal)
+    with pytest.raises(psycopg.Error) as caught, tenant.conn.transaction():
+        _insert(tenant.conn, "agent_credentials", row)
+    stored = tenant.conn.execute(
+        sql.SQL("SELECT count(*) FROM {} WHERE id = %s").format(
+            sql.Identifier(SCHEMA, "agent_credentials")
+        ),
+        (row["id"],),
+    ).fetchone()
+    assert stored == (0,)
+    # Today the refusal is incidental: array_position() in the CHECK raises "searching for
+    # elements in multidimensional arrays is not supported" (0A000), not a CheckViolation, so
+    # the constraint-to-error mapping cannot name it. Observation M1-22-O1 in docs/TESTING.md §4.
+    assert isinstance(caught.value, errors.CheckViolation | errors.FeatureNotSupported)
+
+
+# ---- M1-22: upgrading a database that already holds rows ---------------------------------
+
+PRE_HARDENING = "18bb3aa4fb5a"
+HARDENING = "4f0ffc4a5b5a"
+
+
+def _checks(conn: psycopg.Connection) -> dict[str, str]:
+    return {
+        str(name): str(definition)
+        for name, definition in conn.execute(
+            "SELECT k.conname, pg_get_constraintdef(k.oid) FROM pg_catalog.pg_constraint k"
+            " JOIN pg_catalog.pg_namespace n ON n.oid = k.connamespace"
+            " WHERE n.nspname = %s AND k.contype = 'c'",
+            (SCHEMA,),
+        )
+    }
+
+
+def _alembic_ok(postgres: PostgresInstance, database: str, *arguments: str) -> None:
+    result = postgres.alembic(*arguments, database=database)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+# The three new rules the developer's upgrade test does not seed (it covers the lifetime, the
+# tenant name and the security_events correlation ID).
+@pytest.mark.parametrize(
+    ("table", "constraint", "bad"),
+    [
+        ("agents", "agents_name_chars", {"name": "Cafe" + chr(0x0301)}),
+        (
+            "agent_credentials",
+            "agent_credentials_scopes_valid",
+            {"scopes": "[0:0]={purchase:read}"},
+        ),
+        ("audit_events", "audit_events_correlation_id_format", {"correlation_id": "x-AGP_y"}),
+    ],
+)
+def test_upgrade_stops_on_an_existing_row_that_breaks_a_new_rule(
+    postgres: PostgresInstance,
+    fresh_database: str,
+    table: str,
+    constraint: str,
+    bad: dict[str, Any],
+) -> None:
+    db = fresh_database
+    _alembic_ok(postgres, db, "upgrade", PRE_HARDENING)
+    with postgres.connect_migrator(db) as conn:
+        tenant = _new_tenant(conn)
+        agent = tenant.agent()
+        if table == "agents":
+            tenant.agent(bad["name"])
+        elif table == "agent_credentials":
+            tenant.credential(agent, **bad)
+        else:
+            _insert(conn, table, _audit_row(tenant.tenant_id, **bad))
+        before = _checks(conn)
+
+    result = postgres.alembic("upgrade", "head", database=db)
+
+    assert result.returncode != 0
+    assert constraint in result.stderr
+    with postgres.connect_migrator(db) as conn:
+        assert conn.execute("SELECT version_num FROM public.alembic_version").fetchall() == [
+            (PRE_HARDENING,)
+        ]
+        assert _checks(conn) == before
+
+
+def test_valid_rows_survive_upgrade_and_downgrade_unchanged(
+    postgres: PostgresInstance, fresh_database: str
+) -> None:
+    db = fresh_database
+    _alembic_ok(postgres, db, "upgrade", PRE_HARDENING)
+    tables = ("tenants", "agents", "agent_credentials", "audit_events", "security_events")
+    with postgres.connect_migrator(db) as conn:
+        tenant = _new_tenant(conn, name="Caf" + chr(0xE9) + " tenant")
+        agent = tenant.agent("team " + chr(0x1F469) + chr(0x200D) + chr(0x1F4BB))
+        tenant.credential(agent, scopes=[])
+        tenant.credential(tenant.agent(), scopes=["purchase:create", "purchase:read"])
+        _insert(conn, "audit_events", _audit_row(tenant.tenant_id, correlation_id="agp-1"))
+        _insert(conn, "security_events", _security_row(correlation_id="x_agp"))
+        rows = _snapshot(conn, tables)
+    assert all(rows.values())
+
+    for step in (("upgrade", HARDENING), ("downgrade", PRE_HARDENING), ("upgrade", "head")):
+        _alembic_ok(postgres, db, *step)
+        with postgres.connect_migrator(db) as conn:
+            assert _snapshot(conn, tables) == rows, step
+
+
+def _snapshot(conn: psycopg.Connection, tables: tuple[str, ...]) -> dict[str, list[Any]]:
+    return {
+        t: conn.execute(
+            sql.SQL("SELECT to_jsonb(r) FROM {} r ORDER BY id").format(sql.Identifier(SCHEMA, t))
+        ).fetchall()
+        for t in tables
+    }
+
+
+def test_the_migration_graph_has_one_head_and_hardening_is_it(
+    postgres: PostgresInstance, fresh_database: str
+) -> None:
+    heads = postgres.alembic("heads", database=fresh_database)
+    assert heads.returncode == 0, heads.stderr
+    assert [line.split()[0] for line in heads.stdout.splitlines() if line.strip()] == [HARDENING]
+
+
+# ---- M1-22: correlation IDs never carry agp_ (ADR-069) -----------------------------------------
+
+_AGP_VARIANTS = [
+    "agp_",
+    "AGP_",
+    "aGP_x",
+    "x.agp_",
+    "req:agp_" + "a" * 40,
+    "1agp_" + "b" * 100,
+    "agp_" + str(uuid.UUID(int=9)) + "_" + "A" * 43,
+    # Lookalikes are refused by the ASCII-only base pattern: Cyrillic a, fullwidth letters and
+    # low line, dotless i in a mixed case pair, and a newline before the end anchor.
+    chr(0x0430) + "gp_x",
+    chr(0xFF41) + chr(0xFF47) + chr(0xFF50) + chr(0xFF3F) + "x",
+    "agp" + chr(0x2017) + "x",
+    "corr\n",
+    "corr-ok\nagp_",
+]
+
+
+@pytest.mark.parametrize("table", EVENT_TABLES)
+@pytest.mark.parametrize("correlation_id", _AGP_VARIANTS, ids=range(len(_AGP_VARIANTS)))
+def test_no_event_row_can_carry_agp_in_any_form(
+    tenant: Tenant, table: str, correlation_id: str
+) -> None:
+    row = _event_row(table, tenant.tenant_id)
+    row["correlation_id"] = correlation_id
+    with pytest.raises(errors.CheckViolation) as caught, tenant.conn.transaction():
+        _insert(tenant.conn, table, row)
+    assert caught.value.diag.constraint_name == f"{table}_correlation_id_format"
+
+
+@pytest.mark.parametrize("table", EVENT_TABLES)
+@pytest.mark.parametrize("correlation_id", ["agp", "agp-x", "agpx", "ag_p", "a.gp_", "AGP:1"])
+def test_ids_that_only_resemble_agp_are_still_stored(
+    tenant: Tenant, table: str, correlation_id: str
+) -> None:
+    row = _event_row(table, tenant.tenant_id)
+    row["correlation_id"] = correlation_id
+    _insert(tenant.conn, table, row)
 
 
 # ---- names: case-insensitive uniqueness beyond ASCII ----------------------------------------

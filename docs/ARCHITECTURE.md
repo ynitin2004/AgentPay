@@ -603,7 +603,7 @@ an ADR is proposed.
 | G10 | The simulator needs durable storage to dedupe on `execution_id` across restarts; plan does not say where | Must not share tables or a DB role with the core | M5-04 |
 | G11 | Relationship between request `expires_at`, reservation `expires_at`, and the retry window; the janitor must never expire a reservation whose purchase is `EXECUTING` | Rule stated in §8.2; values not set | M3-01, M5-02 |
 | G12 | Authentication failures with an unknown credential have no tenant, but `audit_events.tenant_id` is tenant-owned | Resolved: `security_events` (ADR-058); table in `docs/DATA_MODEL.md` §3.7 | — |
-| G13 | No task builds request-size limits, or alert rules for outbox backlog age (A20) | Not resolved | Coordinator: add tasks |
+| G13 | No task builds request-size limits, or alert rules for outbox backlog age (A20) | Request-size limit built in M1-11 (API_SPEC §1.3, `apps/api/request_size.py`); backlog alert not resolved | M6-12 |
 | G14 | The janitor job exists from M2-11, but the worker process enters Compose only at M5-10 | Not resolved | Coordinator / M2 |
 | G15 | `approvals.idempotency_key` column vs the shared `idempotency_records` table for approval idempotency | Not resolved | M4-01, M4-02 |
 | G16 | Policy re-evaluation is required "at approval and execution"; grant issuance sits between. §8.1 re-evaluates at both issuance and execute claim | Confirm | M5-02 |

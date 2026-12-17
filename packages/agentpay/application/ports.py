@@ -10,6 +10,7 @@ from typing import Protocol
 from agentpay.audit.records import SecurityEventReason
 from agentpay.domain.principals import ActorType
 from agentpay.domain.secret import Secret
+from agentpay.identity.human_tokens import HumanTokenRejection, VerifiedHumanToken
 
 
 class Clock(Protocol):
@@ -39,6 +40,18 @@ class CredentialKeyring(Protocol):
 
     def get(self, key_id: str) -> Secret | None:
         """The key named ``key_id`` (current or previous), or ``None`` if it is not loaded."""
+        ...
+
+
+class HumanTokenVerifier(Protocol):
+    """Checks a presented JWT (DATA_MODEL §6). Runs before any transaction opens."""
+
+    def verify(self, token: Secret) -> VerifiedHumanToken | HumanTokenRejection:
+        """Never raises for a bad token: every failure is a ``HumanTokenRejection``.
+
+        Raises ``AuthenticationUnavailableError`` only when no key material is configured,
+        which is a ``503``, never a ``401`` (API_SPEC §3.5 R11).
+        """
         ...
 
 

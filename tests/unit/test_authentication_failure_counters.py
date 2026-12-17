@@ -21,6 +21,7 @@ from identity_fakes import IdentityStore
 from prometheus_client import CollectorRegistry
 
 from agentpay.application.authenticate_agent import AuthenticateAgent
+from agentpay.application.authenticate_human import AuthenticateHuman
 from agentpay.application.authenticate_request import AuthenticateAgentRequest
 from agentpay.application.authentication_rejections import AuthenticationRejections
 from agentpay.application.context import AdminContext
@@ -37,6 +38,7 @@ from agentpay.domain.principals import ActorType
 from agentpay.domain.secret import Secret
 from agentpay.infrastructure.credential_keyring import PepperKeyring
 from agentpay.infrastructure.ids import UuidV7Generator
+from agentpay.infrastructure.jwt_verifier import UnconfiguredTokenVerifier
 from agentpay.infrastructure.random_secrets import TokenSecretGenerator
 from agentpay.infrastructure.readiness import ReadinessCheck
 from agentpay.infrastructure.settings import Settings
@@ -120,8 +122,11 @@ def _api(
             ),
             rejections,
             metrics.authentication_unavailable,
+            human=AuthenticateHuman(factory, UnconfiguredTokenVerifier()),
         ),
-        record_rejection=RecordRejection(factory, clock, ids, metrics.rejection_record_failures),
+        record_rejection=RecordRejection(
+            factory, clock, ids, metrics.rejection_record_failures, metrics.security_events
+        ),
     )
     app = create_app(
         Settings(environment="test"),
@@ -290,9 +295,10 @@ def test_a_jwt_on_a_human_endpoint_counts_human_verifier_unavailable_once() -> N
             AuthenticateAgent(store.factory, clock, PepperKeyring("new", KEY_NEW, {}), rejections),
             rejections,
             metrics.authentication_unavailable,
+            human=AuthenticateHuman(store.factory, UnconfiguredTokenVerifier()),
         ),
         record_rejection=RecordRejection(
-            store.factory, clock, ids, metrics.rejection_record_failures
+            store.factory, clock, ids, metrics.rejection_record_failures, metrics.security_events
         ),
     )
     from apps.api.app import identity_admin_services
@@ -302,7 +308,10 @@ def test_a_jwt_on_a_human_endpoint_counts_human_verifier_unavailable_once() -> N
         readiness_checks=[ReadinessCheck("postgres", _reachable)],
         agent_auth=services,
         identity_admin=identity_admin_services(
-            store.factory, PepperKeyring("new", KEY_NEW, {}), metrics.rejection_record_failures
+            store.factory,
+            PepperKeyring("new", KEY_NEW, {}),
+            metrics.rejection_record_failures,
+            metrics.security_events,
         ),
     )
     with TestClient(app, raise_server_exceptions=False) as client:

@@ -1,6 +1,7 @@
 """SQLAlchemy Core tables for the M1 identity schema (docs/DATA_MODEL.md §3).
 
-The Alembic revision ``18bb3aa4fb5a`` is the source of truth; these definitions mirror it so
+The Alembic revisions ``18bb3aa4fb5a`` and ``4f0ffc4a5b5a`` (which tightens six of its CHECKs
+under the same names) are the source of truth; these definitions mirror them so
 repositories can build queries, and so repositories can map a violated constraint to a domain
 error by its name (DATA_MODEL §12). Every constraint and index carries the migration's name.
 tests/integration/test_identity_schema.py builds a database from this metadata and compares
@@ -21,9 +22,13 @@ SCHEMA = "agentpay"
 
 metadata = sa.MetaData(schema=SCHEMA)
 
-# Human-supplied names: no control characters, no leading or trailing whitespace (API_SPEC §1.4).
-_NAME_CHARS = r"name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$'"
-_CORRELATION_ID_FORMAT = r"correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'"
+# Human-supplied names: no control characters, no leading or trailing whitespace, stored in
+# NFC (API_SPEC §1.4; NFC added by 4f0ffc4a5b5a).
+_NAME_CHARS = r"name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$' AND name IS NFC NORMALIZED"
+# ADR-069: never a presented agent credential, in any letter case (added by 4f0ffc4a5b5a).
+_CORRELATION_ID_FORMAT = (
+    r"correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' AND correlation_id !~* 'agp_'"
+)
 
 
 def _check(sql_text: str, name: str) -> sa.CheckConstraint:
@@ -134,14 +139,17 @@ agent_credentials = sa.Table(
     _check(
         "cardinality(scopes) <= 16"
         " AND array_position(scopes, NULL) IS NULL"
-        " AND scopes <@ ARRAY['purchase:create', 'purchase:read']::text[]",
+        " AND scopes <@ ARRAY['purchase:create', 'purchase:read']::text[]"
+        " AND array_lower(scopes, 1) = 1",
         "agent_credentials_scopes_valid",
     ),
     _check("replaces_credential_id <> id", "agent_credentials_not_self_replacing"),
     # Fixed hours, not days: timestamptz + interval '1 day' follows the session TimeZone and is
     # 23 h or 25 h across a DST change; an interval of hours is always that many hours.
+    # isfinite: 'infinity' + interval is 'infinity', which would satisfy both bounds.
     _check(
-        "expires_at >= created_at + interval '24 hours'"
+        "isfinite(created_at) AND isfinite(expires_at)"
+        " AND expires_at >= created_at + interval '24 hours'"
         " AND expires_at <= created_at + interval '8760 hours'",
         "agent_credentials_lifetime",
     ),

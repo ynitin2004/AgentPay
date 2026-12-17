@@ -21,6 +21,7 @@ import logging
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -762,20 +763,74 @@ BLANK_RENDERING = [0x034F, 0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D, 0x180F, 0xFE0
                    0x2065, 0xFFF0, 0xE0100, 0x2800]  # fmt: skip
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT QA-M1-04-4: a name made only of blank-rendering code points is accepted: "
-        "default-ignorable characters outside Cf (U+034F combining grapheme joiner, variation "
-        "selectors U+FE00-FE0F and U+E0100-E01EF, Mongolian free variation selectors, Khmer "
-        "inherent vowels U+17B4/5, reserved U+2065 and U+FFF0-FFF8) and U+2800 braille blank"
-    ),
-)
+# QA-M1-04-4, fixed in M1-22: these were accepted before.
 @pytest.mark.parametrize("code_point", BLANK_RENDERING, ids=hex)
 def test_a_name_that_renders_blank_is_rejected(code_point: int) -> None:
     for value in (chr(code_point), chr(code_point) * 3):
         with pytest.raises(InvalidNameError):
             normalize_name(value)
+
+
+# Default_Ignorable_Code_Point from DerivedCoreProperties.txt, Unicode 15.0.0 (the version of
+# Python 3.12's unicodedata), transcribed independently of agentpay.identity.names so a gap or a
+# typo in the production table shows up here. M1-22 review.
+DEFAULT_IGNORABLE_15_0 = [
+    (0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160),
+    (0x17B4, 0x17B5), (0x180B, 0x180D), (0x180E, 0x180E), (0x180F, 0x180F),
+    (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x2064), (0x2065, 0x2065),
+    (0x2066, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0000), (0xE0001, 0xE0001), (0xE0002, 0xE001F), (0xE0020, 0xE007F),
+    (0xE0080, 0xE00FF), (0xE0100, 0xE01EF), (0xE01F0, 0xE0FFF),
+]  # fmt: skip
+
+
+def test_the_python_unicode_version_is_the_one_the_ignorable_table_was_taken_from() -> None:
+    # A new Python with a newer unicodedata may add Default_Ignorable code points; the table in
+    # names.py (and the one above) must then be refreshed, and this test says so.
+    assert unicodedata.unidata_version == "15.0.0"
+
+
+def test_every_default_ignorable_code_point_is_rejected_at_either_edge() -> None:
+    accepted = [
+        hex(code_point)
+        for first, last in DEFAULT_IGNORABLE_15_0
+        for code_point in range(first, last + 1)
+        for value in ("x" + chr(code_point), chr(code_point) + "x")
+        if _accepted(value)
+    ]
+    assert accepted == []
+
+
+def test_a_default_ignorable_code_point_inside_a_name_is_still_allowed() -> None:
+    # The rule is about the edges; an emoji ZWJ sequence or a variation selector in the middle
+    # of a name stays valid.
+    for code_point in (0x200D, 0xFE0F, 0x034F, 0xE0100, 0x2800):
+        assert normalize_name("a" + chr(code_point) + "b") == "a" + chr(code_point) + "b"
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "DEFECT QA-M1-22-1 (Low): M1-22 says a name must have at least one visible character, "
+        "but two blank-rendering characters outside Default_Ignorable_Code_Point are accepted "
+        "as a whole name: U+1D159 MUSICAL SYMBOL NULL NOTEHEAD (So) and U+16FE4 KHITAN SMALL "
+        "SCRIPT FILLER (Mn), like U+2800 before the fix"
+    ),
+)
+@pytest.mark.parametrize("code_point", [0x1D159, 0x16FE4], ids=hex)
+def test_a_name_of_other_blank_rendering_characters_is_rejected(code_point: int) -> None:
+    for value in (chr(code_point), chr(code_point) * 3):
+        with pytest.raises(InvalidNameError):
+            normalize_name(value)
+
+
+def _accepted(value: str) -> bool:
+    try:
+        normalize_name(value)
+    except InvalidNameError:
+        return False
+    return True
 
 
 def test_canonically_equivalent_names_collide_after_nfc(world: World) -> None:
@@ -1049,17 +1104,20 @@ def _no_pepper_in_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
     yield
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT QA-M1-04-1: no process calls credential_keyring_from_settings at startup; the "
-        "API builds with no AGENTPAY_CREDENTIAL_PEPPER, so 'a missing pepper stops startup' "
-        "(M1-04, ADR-060, FAILURE_MATRIX F-30) is not met by any process yet"
-    ),
-)
 @pytest.mark.usefixtures("_no_pepper_in_environment")
 def test_the_api_process_refuses_to_start_without_a_pepper() -> None:
+    """QA-M1-04-1, fixed in M1-05. The control builds the same app with the pepper, so the
+    refusal is caused by the missing pepper and nothing else."""
     from apps.api.main import build_app
 
-    with pytest.raises(CredentialPepperConfigurationError):
-        build_app(_settings(environment="test"))
+    database = {"postgres_app_password": "agentpay-local-only"}
+    with pytest.raises(CredentialPepperConfigurationError, match="AGENTPAY_CREDENTIAL_PEPPER"):
+        build_app(_settings(environment="test", **database))
+    build_app(
+        _settings(
+            environment="test",
+            credential_pepper="qa-startup-pepper",
+            credential_pepper_id="qa",
+            **database,
+        )
+    )

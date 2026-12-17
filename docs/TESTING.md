@@ -140,10 +140,11 @@ writing); set it locally when you are running a gate:
 | A database created after bootstrap gets PUBLIC's defaults (CONNECT, TEMPORARY) until bootstrap is re-run, which removes them | `test_db_roles.py::test_a_database_created_after_bootstrap_is_closed_by_re_running_it` |
 | Bootstrap is idempotent and refuses to run without passwords | `test_harness.py` |
 | `/readyz`: a live PostgreSQL is reachable; closed ports give 503 problem+json naming exactly them, without addresses or credentials | `test_readiness.py` |
+| `/readyz` logs in as `agentpay_app` (M1-12): a wrong, missing, or migrator password, or a database the role may not connect to, gives 503 naming `postgres`; the failure log line holds neither password nor driver message. Open (strict xfail): an unmigrated database still reports ready, because the migration-head check is not built. QA additions (role changed under a running API, no session left open): see "M1 request-size limit (M1-11) and readiness login (M1-12)" below | `test_readiness.py::test_a_wrong_application_password_makes_readyz_503`, `...::test_a_database_the_application_role_may_not_connect_to_makes_readyz_503`, `...::test_a_failed_login_logs_neither_password_nor_driver_message`, `...::test_an_unmigrated_database_makes_readyz_503` (xfail), `test_readiness_qa.py` |
 
-Redis and Redpanda containers are not started: readiness is TCP-only in M0, so a real
-listening PostgreSQL and a closed port cover both outcomes of every check. They join the
-harness when a feature uses a real client (rate limits in M6, outbox publishing in M6).
+Redis and Redpanda containers are not started: their readiness is TCP-only, so a closed port
+covers the failure outcome. They join the harness when a feature uses a real client (rate
+limits in M6, outbox publishing in M6).
 
 When the role tests were written (M0-12) they were run once against a deliberately broken
 database (bootstrap without the PUBLIC revoke; `agentpay_app` given CREATE on the schema,
@@ -162,7 +163,7 @@ unless it says otherwise.
 | `alembic check` is clean at head and reports FK, nullability, index, unique, default, and type drift (it cannot see CHECKs, partial predicates, triggers, functions, or privileges; the row above and the privilege rows cover those) | `I::test_alembic_check_finds_no_difference_...`, `Q::test_alembic_check_reports_column_key_index_and_default_drift` |
 | Every CHECK constraint rejects a violating row, by constraint name; every CHECK has a case | `I::test_check_constraint_rejects_a_violating_row`, `I::test_every_check_constraint_has_a_rejection_case` |
 | Exactly the DATA_MODEL §3 columns are nullable; every other column rejects an explicit NULL, even where it has a default | `Q::test_exactly_the_data_model_columns_are_nullable`, `Q::test_every_required_column_rejects_an_explicit_null` |
-| Credential lifetime is 24 h to 8760 h in any session TimeZone, across DST | `I::test_credential_lifetime_bounds_are_exact_hours_in_any_session_timezone` (infinite timestamps: strict xfail below) |
+| Credential lifetime is 24 h to 8760 h in any session TimeZone, across DST; infinite timestamps are refused (M1-22, see below) | `I::test_credential_lifetime_bounds_are_exact_hours_in_any_session_timezone`, `Q::test_lifetime_check_rejects_infinite_timestamps` (8) |
 | Primary keys, `(issuer, subject)`, credential hash, one replacement per credential, one tenant per human are unique | `I` unique-constraint tests |
 | Tenant and agent names are unique case-insensitively, including non-ASCII letters (needs a non-C `LC_CTYPE`, asserted) | `I::test_tenant_names_are_unique_...`, `I::test_agent_names_...`, `Q::test_the_database_folds_non_ascii_case`, `Q::test_*_names_differing_only_in_non_ascii_case_collide` |
 | At most one current credential per agent; an `AGENT_REVOKED` credential stays current, so a revoked agent can never gain a new one | `I::test_an_agent_has_at_most_one_current_credential`, `I::test_a_credential_revoked_with_its_agent_still_counts_as_current`, `Q::test_a_revoked_credentials_slot_cannot_be_taken_by_a_new_current_credential` |
@@ -218,7 +219,7 @@ real use cases and the SQL Unit of Work.
 | Expiry is exclusive at microsecond precision; rotated-and-expired reports rotation; agent-revoked is attributed to the tenant; a suspended agent authenticates and can be rotated | `UQ::test_expiry_instant_boundary`, `IQ::test_expiry_boundary_at_microsecond_precision`, `UQ::test_rotated_and_expired_reports_rotation`, `UQ::test_agent_revoked_*`, `UQ::test_suspended_agent_can_be_rotated` |
 | The audit row is in the same transaction as the change: an audit insert that fails rolls back register, rotate, revoke, and both kinds of update (F-28) | `IQ::test_a_failed_audit_insert_rolls_back_*` |
 | Names: NFC and case variants (including the Kelvin sign) collide; a revoked agent's name stays taken; another tenant may reuse it; renaming to a case variant of one's own name works; edge whitespace and format characters (20 code points) and controls (C0, DEL, C1) are rejected; lone surrogates (U+D800–DFFF), the 12 Unicode bidi controls and the 4 Hangul fillers are rejected in every position, on register and rename, before any statement (QA-M1-04-2, fixed) | `U::test_*name*`, `U::test_lone_surrogates_are_rejected_anywhere`, `U::test_bidi_controls_and_hangul_fillers_are_rejected_anywhere`, `UQ::test_*name*`, `UQ::test_invisible_*`, `UQ::test_lone_surrogates_are_rejected`, `UQ::test_bidi_controls_and_hangul_fillers_are_rejected_in_any_position`, `IQ::test_nfc_and_case_variants_collide_in_the_database`, `IQ::test_a_revoked_agents_name_*`, `IQ::test_a_lone_surrogate_name_is_a_validation_error_not_a_driver_error` |
-| A name that renders blank is rejected | **Not met**: `UQ::test_a_name_that_renders_blank_is_rejected` (strict xfail QA-M1-04-4) |
+| A name that renders blank is rejected: every Unicode 15.0 `Default_Ignorable_Code_Point` and U+2800 at either edge (QA-M1-04-4, fixed in M1-22); inside a name they stay allowed | `UQ::test_a_name_that_renders_blank_is_rejected` (13), `UQ::test_every_default_ignorable_code_point_is_rejected_at_either_edge`, `UQ::test_a_default_ignorable_code_point_inside_a_name_is_still_allowed`; U+1D159 and U+16FE4 still accepted: strict xfail QA-M1-22-1 |
 | Lifetimes 1 and 365 days are stored as exactly 24 h × days; 0, 366, negative, bool, float, string, `None`, huge values are rejected before any unit of work opens (register and rotate) | `U::test_lifetime_*`, `UQ::test_bad_lifetimes_*`, `UQ::test_lifetime_bounds_*`, `IQ::test_lifetime_bounds_are_stored_exactly` |
 | Revocation is idempotent (second call writes nothing, same timestamps); revoking after rotation leaves the `ROTATED` row's `revoked_at` untouched and audits only the live credential | `U::test_revoke_*`, `UQ::test_a_second_revoke_changes_nothing_at_all`, `UQ::test_revoke_after_rotation_*`, `IQ::test_revoke_after_rotation_keeps_the_rotated_rows_revocation` |
 | Cross-tenant: get, update (name and status), revoke, rotate → not found, nothing changes, no audit row in either tenant; every repository method called with another tenant's ID reaches no row; a foreign credential ID in a rotation is a conflict; a listing position from tenant A yields only tenant B rows | `U::test_*another_tenants*`, `I4::test_other_tenants_agents_are_not_found_and_unchanged`, `UQ::test_every_use_case_treats_another_tenants_agent_as_absent`, `IQ::test_repositories_never_reach_another_tenants_rows`, `IQ::test_every_use_case_returns_not_found_for_another_tenants_agent` |
@@ -286,8 +287,9 @@ build the record the way M1-05 will, from an `AuthenticateAgent` rejection.
 | Tenant-less failures cannot be `auth.rejected` audit rows (every tenant-less `AuthFailureReason`, upper-case and padded spellings, non-text reasons); the `AuthFailureReason` enum itself is accepted | `U::test_a_tenantless_failure_cannot_become_an_audit_row`, `SQ::test_auth_rejected_*` |
 | Tenant-less failures cannot be audited under **any** action | `SQ::test_no_audit_action_accepts_a_tenantless_failure_reason` (strict xfail QA-M1-18-3; XPASSes since M1-06 made `access.denied` accept only `principal_type_not_allowed`, `insufficient_role`, `insufficient_scope`; QA to retire the xfail) |
 | A `Secret` is refused by every text column and the human pair; a presented credential is refused as method and client address; human IDs over 255 characters are refused | `U::test_a_secret_cannot_be_put_in_a_text_column`, `SQ::test_a_secret_object_is_refused_*`, `SQ::test_a_presented_credential_is_refused_by_the_constrained_text_columns` |
-| No row carries a full credential through `correlation_id` | **Not met**: `SQ::test_a_presented_credential_is_refused_as_a_correlation_id` (strict xfail QA-M1-18-4); control `SQ::test_the_correlation_pattern_admits_a_presented_credential` |
-| `id`, `credential_id`, `reason` are type-checked, so a presented credential in `credential_id` never reaches the driver (whose error text quotes it) | **Not met**: `SQ::test_identifier_and_reason_columns_are_type_checked` (6), `IQ::test_a_presented_credential_in_credential_id_never_reaches_the_driver` (strict xfails QA-M1-18-2). Holding today: the uuid column keeps it out of every row (`IQ::test_a_mistyped_credential_id_never_lands_in_a_row`) and `scrub_text` redacts it from the driver message and SQLAlchemy's `[parameters: …]` (checked by hand, see QA-M1-18-2) |
+| No row carries a full credential through `correlation_id` (ADR-069 (2); fixed in M1-05, QA-M1-18-4) | `SQ::test_a_presented_credential_is_refused_as_a_correlation_id` (6 spellings, refused for the prefix, value not echoed), `SQ::test_an_audit_record_refuses_*`; control `SQ::test_the_correlation_pattern_admits_the_credential_shape_without_its_prefix` |
+| `id`, `credential_id`, `reason`, `principal_type` are type-checked, so a presented credential in `credential_id` never reaches the driver (fixed in M1-05, QA-M1-18-2); the app engine hides bound parameters from database errors | `SQ::test_identifier_and_reason_columns_are_type_checked` (8, `TypeError` naming the column), `IQ::test_a_presented_credential_in_credential_id_never_reaches_the_driver`, `IQ::test_the_app_engine_hides_bound_parameters_from_database_errors`; also `IQ::test_a_mistyped_credential_id_never_lands_in_a_row` |
+| ADR-067: `principal_type` is a function of the reason, declared and enforced | `SQ::test_every_reason_has_a_column_rule_matching_its_principal` (independent table), `SQ::test_a_record_with_the_wrong_principal_type_is_refused` (18); every `SQ`/`IQ`/`CQ` fixture sets `principal_type` per ADR-067 and `SQ::test_the_fixture_records_are_accepted` proves the fixtures build, so a `pytest.raises` cannot pass because the fixture itself is invalid |
 | Any record the Python side accepts inserts: IPv4/IPv6 forms (unspecified, upper case, full form, IPv4-mapped, IPv4-compatible, all-ones), a 2048-code-point astral path, 255-code-point astral human IDs, a 16-letter method, C1 / U+2028 / U+202E in a path | `IQ::test_edge_values_the_record_accepts_also_insert` (11) |
 | NUL and lone surrogates refused by the record before the database | **Not met**: `IQ::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4, strict xfail QA-M1-18-1); control `IQ::test_the_database_does_refuse_those_values` |
 | The count survives an insert that fails: a fake that raises, a rolled-back unit of work, a primary-key violation, and a revoked INSERT privilege | `U::test_the_count_survives_a_failed_insert`, `U::test_a_rolled_back_event_*`, `I::test_a_rolled_back_event_is_counted_but_not_stored`, `IQ::test_the_count_survives_an_insert_the_database_refuses`, `IQ::test_the_count_survives_a_revoked_insert_privilege` |
@@ -324,12 +326,178 @@ decoded `?` or NUL reach the dependency.
 | QA-M1-18-5: a decoded `?`, NUL, controls, `#`, `%`, invalid UTF-8 or a path over 2,048 characters is stored re-encoded and counted, never a 500/503 | `UA::test_a_decoded_query_*`, `UA::test_a_path_over_2048_*`, `IA::test_a_hostile_path_*`, `UR` (including two Hypothesis properties) |
 | ADR-068: `client_address` is the socket peer only (zone index dropped, non-IP null, forwarding headers ignored); uvicorn runs with `proxy_headers=False` | `UA::test_the_client_address_is_the_socket_peer_only`, `UR::test_an_ip_peer_*`, `UR::test_anything_else_is_no_address`, `US::test_uvicorn_runs_without_proxy_header_trust` |
 | ADR-069: an `agp_` correlation ID (any case) is replaced, never echoed, logged or stored, and both record types refuse it | `tests/unit/test_correlation.py::test_an_id_containing_agp_*`, `UA::test_a_credential_sent_as_the_correlation_id_*`, `IA::test_a_credential_in_the_correlation_header_*`, `tests/unit/test_security_events.py::test_a_correlation_id_containing_agp_*` |
-| QA-M1-04-1 / F-30: the API process refuses to start without a safe pepper (checked before the database password) | `US`, and the QA strict xfail `test_the_api_process_refuses_to_start_without_a_pepper` (now XPASS) |
+| QA-M1-04-1 / F-30: the API process refuses to start without a safe pepper (checked before the database password) | `US`, `tests/unit/test_credentials_qa.py::test_the_api_process_refuses_to_start_without_a_pepper` (xfail removed; with a control build that has the pepper), `SA::test_the_api_process_refuses_to_start_without_a_safe_pepper` (7) |
+
+QA files for M1-05 (2026-12-17, uncommitted tree on `4fd0797`): `SA` =
+`tests/security/test_agent_auth_attacks.py` (no database; includes the real process
+`python -m apps.api.main`); `IAQ` = `tests/integration/test_agent_auth_http_qa.py` (the app
+`apps.api.main.main()` builds, served by a real uvicorn with the keyword arguments `main()` passes
+to `uvicorn.run`; requests over a socket with `http.client`, so uvicorn's own decoding applies);
+`CA` = `tests/concurrency/test_agent_auth_http_races.py` (real uvicorn, many connections).
+
+| Guarantee | Test |
+| --- | --- |
+| R2 header shapes: scheme only, empty value, two spaces, tab separator, trailing space or tab, space inside the value, other schemes, no scheme, non-ASCII, one byte over 8,192 (and exactly 8,192 accepted); more than one header whatever the values; `Bearer` case-insensitive with the value kept exactly; only lowercase `agp_` reaches the agent verifier | `SA::test_a_malformed_header_*` (14), `SA::test_the_8192_byte_boundary_is_exact`, `SA::test_more_than_one_header_*`, `SA::test_the_scheme_is_case_insensitive_*`, `SA::test_only_the_exact_lowercase_prefix_*` |
+| Fail closed (R11): R4 is `503`, never `200`/`401`/`500`, when the store breaks at enter, read, insert or commit, or the clock, keyring or counter raises; the exception text never reaches the response; R1-R3 stay `401` and counted when their write breaks at any step or the clock raises; a non-`agp_` bearer is `503`, unrecorded and uncounted, until M1-16; an app without identity wiring refuses everything | `SA::test_r4_fails_closed_*` (7), `SA::test_r1_to_r3_stay_401_*` (10), `SA::test_a_value_for_the_human_verifier_*` (3), `SA::test_an_app_without_identity_wiring_*` |
+| Fail closed against PostgreSQL: SELECT on `agent_credentials` revoked → valid credential `503`, R1 still `401` and stored; INSERT on `security_events` revoked → R4/R5 `503` and counted, R1-R3 `401` and counted; INSERT on `audit_events` revoked → R6 `503`, R16 still `403`; UPDATE on `agent_credentials` revoked → first use `503`; the application role loses LOGIN and its sessions are terminated → `503`, R1 `401`, and the API recovers when LOGIN returns | `IAQ::test_without_*` (4), `IAQ::test_a_role_that_cannot_connect_fails_closed` |
+| The real process: local configuration with no reachable database serves `/healthz`, R1 `401`, agent credential `503`, JWT-shaped value `503`; startup WARNING logged; no log line carries the presented secret, an `agp_` correlation ID, a credential in the query string or path, or the pepper | `SA::test_the_local_process_serves_and_fails_closed_without_a_database` |
+| QA-M1-18-5 through uvicorn: 16 hostile segments (`%3F`, `%23`, `%00`, `%0A`, `%0D%0A`, `%7F`, C1, `%FF`, `%C3%28`, an encoded surrogate, a bidi override, `%25`, `%2F`, `%20`, 5,000 characters, 2,000 `%00`) × R1/R3/R4, with a real query string carrying a marker: `401`, one row, counted once, stored path ≤ 2,048, no `?`/`#`/control character, decodes back to what uvicorn decoded (or a prefix of it when cut), marker absent | `IAQ::test_a_hostile_path_is_stored_counted_and_answered_401` (48). CR/LF are tested on a `{thing}` route (Starlette's `[^/]+` admits them; `{thing:path}` does not, so such a path is a `404` before authentication) |
+| ADR-068 through uvicorn with `main()`'s arguments: `X-Forwarded-For` (single, chain, with proto, garbage), `Forwarded`, `X-Real-IP` never change `client_address` (`127.0.0.1`) | `IAQ::test_forwarding_headers_*` (6), `IAQ::test_the_server_runs_with_mains_arguments_and_no_proxy_trust` |
+| ADR-069 through the app and uvicorn: lower, upper, mixed, embedded `agp_` correlation IDs are replaced by a UUID that is echoed, stored and used in the problem body; the refused value is in no response, row or log record | `SA::test_a_correlation_id_with_the_prefix_*` (5), `IAQ::test_a_correlation_id_with_the_prefix_is_replaced_everywhere` (3) |
+| R16 stores the route template even when the raw path holds a credential; holding the scope passes | `IAQ::test_r16_*` (2) |
+| A header (`X-Tenant-ID`, `X-Agent-ID`) or query parameter cannot choose the tenant or agent of `/v1/agents/me`; a SUSPENDED agent authenticates (ADR-059 (4)) | `IAQ::test_a_request_cannot_choose_its_tenant`, `IAQ::test_a_suspended_agent_still_authenticates` |
+| After the module: no `security_events` or `audit_events` row and no captured log line holds a presented marker secret (any case), an issued secret, a stored hash (hex) or the pepper; no stored correlation ID contains `agp_` | `IAQ::test_zz_no_row_or_log_line_holds_a_secret_or_a_hash` |
+| A credential in the URL path is not stored | **Not met**: `IAQ::test_a_credential_in_the_path_is_not_stored` (3, strict xfail QA-M1-05-1); control `IAQ::test_a_credential_in_the_path_is_redacted_from_the_request_log` |
+| 120 concurrent requests on separate connections (30 valid, 12 each of R1-R5, 10 each of R6-R8): every answer has the expected status and code; every rejection has exactly one row in the table DATA_MODEL names and every success none; the counter delta equals the stored rows per reason; method, path and address stored correctly; every valid credential has `last_used_at`; reconciliation clean | `CA::test_one_hundred_and_twenty_mixed_requests_store_exactly_one_record_each` |
+| 40 requests racing a rotation or a revocation of the same credential: each is `200` or `401 credential_revoked`; the `auth.rejected` rows (reason `credential_rotated` / `agent_revoked`) equal the `401` answers one for one; afterwards the credential is refused; reconciliation clean | `CA::test_requests_racing_a_rotation_or_revocation_*` (2) |
+
+Mutation proof (M1-05 QA, 2026-12-17, uncommitted tree on `4fd0797`). Each file was copied
+first, mutated with the editor, restored with the editor, and compared with the SHA-256 taken
+before the mutation (all six matched):
+
+| Mutation | Failed (QA tests) |
+| --- | --- |
+| A: `normalise_request_path` returns the decoded path unchanged | `IAQ` (30 failed) |
+| B: count after the write (`record_without_read` counts after commit; `count_then_record` counts after `add`) | `SA` (12), `IAQ::test_without_insert_on_security_events_*` |
+| C: fail-closed wrapper in `AuthenticateAgent` narrowed to `ZeroDivisionError` | `SA` (8), `IAQ` (5: every privilege and NOLOGIN test) |
+| D: `proxy_headers=False` removed from `apps/api/main.py` | `IAQ::test_the_server_runs_*`, `IAQ::test_forwarding_headers_*` (4 of 6: the `X-Forwarded-For` cases) |
+| E: `accept_or_generate` checks `agp_` case-sensitively | `SA` (4), `IAQ` (3) |
+
+### M1 schema hardening (M1-22, revision `4f0ffc4a5b5a`)
+
+`I` and `Q` as above; `UQ` = `tests/unit/test_credentials_qa.py`. QA verification 2026-12-17
+on the uncommitted M1-22 diff over `4fd0797`.
+
+| Guarantee | Test |
+| --- | --- |
+| `agent_credentials_lifetime` refuses `infinity`, `-infinity`, `+infinity`, any letter case, padded, and mixed finite/infinite pairs, by constraint name | `Q::test_lifetime_check_rejects_infinite_timestamps` (8), `I` CHECK cases |
+| Python 3.12 (`unicodedata` 15.0.0) and PostgreSQL 16.14 agree on NFC for every code point and for the NFD form of every composed character and Hangul syllable, so a name `normalize_name` returns never trips `*_name_chars` (`IS NFC NORMALIZED`) as a 500. These fail when either side's Unicode version changes | `Q::test_postgres_and_python_agree_on_nfc_for_every_code_point`, `Q::test_postgres_composes_every_decomposed_sequence_as_python_does`, `Q::test_every_name_normalize_name_accepts_satisfies_both_name_checks` (7) |
+| A non-NFC name is refused by both name CHECKs | `I` CHECK cases (NFD e-acute, Kelvin sign) |
+| A scopes array with a lower bound other than 1 is refused by `agent_credentials_scopes_valid`; a 2-D array is refused and nothing is stored (observation M1-22-O1) | `I` CHECK cases, `Q::test_a_multi_dimensional_scopes_array_is_refused` (5) |
+| No `audit_events` or `security_events` row can carry `agp_` in any letter case or position; Unicode look-alikes (Cyrillic, fullwidth, U+2017) and a trailing newline are refused by the ASCII base pattern; IDs that only resemble it (`agp`, `agp-x`, `ag_p`, `AGP:1`) are stored | `Q::test_no_event_row_can_carry_agp_in_any_form` (24), `Q::test_ids_that_only_resemble_agp_are_still_stored` (12), `I` CHECK cases |
+| The upgrade stops, rolls back whole, and leaves every CHECK as it was when an existing row breaks any of the six new rules | `I::test_hardening_upgrade_refuses_an_existing_row_that_breaks_a_new_rule` (3), `Q::test_upgrade_stops_on_an_existing_row_that_breaks_a_new_rule` (3) |
+| Upgrade and downgrade change exactly the six CHECKs; downgrade restores the previous definitions and catalog; valid rows survive upgrade, downgrade, upgrade byte-identical; one head, `4f0ffc4a5b5a` | `I::test_hardening_upgrade_and_downgrade_swap_exactly_six_checks`, `Q::test_valid_rows_survive_upgrade_and_downgrade_unchanged`, `Q::test_the_migration_graph_has_one_head_and_hardening_is_it` |
+
+Mutation proof (M1-22 QA). Each file was copied to the scratchpad first, mutated and restored with
+the editor, and compared with the copy (SHA-256 and `cmp`):
+
+| Mutation | Failed |
+| --- | --- |
+| Migration: lifetime entry removed from `CHANGES` | `Q::test_lifetime_check_rejects_infinite_timestamps` (5 of 8; the 3 mixed pairs were already refused by the bounds) |
+| Migration: `!~*` weakened to `!~`, and the `agents_name_chars` entry removed | `Q::test_no_event_row_can_carry_agp_in_any_form` (4: the upper- and mixed-case cases on both tables), `Q::test_upgrade_stops_...` (agents, audit_events) |
+| `names.py`: default-ignorable and U+2800 clauses removed from `_blank_at_edge` | `UQ` (14), developer unit tests (32) |
+| `names.py`: range `0xE0000-0xE0FFF` narrowed to `0xE0000-0xE01EF` | `UQ::test_every_default_ignorable_code_point_is_rejected_at_either_edge`, `U` (4) |
+| `names.py`: U+2800 clause removed | `UQ` (1), `U` (2) |
+
+Observations (no acceptance criterion broken):
+
+- M1-22-O1 (Informational): the scopes CHECK does not test `array_ndims`. A 2-D array
+  (`'{{purchase:read}}'`, any bounds) is still refused, but only because `array_position`
+  raises `FeatureNotSupported` (0A000) inside the CHECK, so the error names no constraint and
+  would map to a 500, not to a constraint error. No application path builds such an array.
+- M1-22-O2 (Low, product decision): the edge rule judges code points, not grapheme clusters,
+  so a name ending in a variation selector or emoji tag is refused even though it renders
+  visibly: `Bot` + U+2764 U+FE0F, a subdivision flag (ends U+E007F), a CJK ideograph with an
+  ideographic variation selector (U+845B U+E0100, used in Japanese names), a Mongolian word
+  ending in a free variation selector. A keycap (`#` U+FE0F U+20E3) or a skin-tone emoji is
+  accepted. The refusal fails closed with a validation error.
+- M1-22-O3 (Informational): rows written before ADR-069's application checks that carry `agp_`
+  in a correlation ID stop the upgrade (by design). Only the migration role can rewrite
+  them, and event rows are otherwise append-only, so the remedy is a one-off data fix as the
+  migration role. No deployed database exists today.
+- M1-22-O4 (Integration note): in this tree the application does not yet refuse `agp_`
+  correlation IDs (ADR-069 parts 1 and 2 are not in `4fd0797`); `accept_or_generate` and
+  `AuditRecord` / `SecurityEventRecord` still accept `x-agp_y`, which the database now
+  refuses. M1-22 must not reach a branch that writes event rows from request correlation IDs
+  without those parts, or such a request fails at insert instead of getting a new ID.
+  Resolved by merge order on `m1/identity`: M1-05 landed first.
+
+### M1 human authentication (M1-16)
+
+`U` = `tests/unit/test_jwt_verifier.py`, `UH` = `tests/unit/test_human_authentication.py`,
+`UD` = `tests/unit/test_dev_jwt.py`, `I` = `tests/integration/test_human_authentication.py`
+(developer); `SQ` = `tests/security/test_human_jwt_attacks.py`, `IQ` =
+`tests/integration/test_human_authentication_qa.py` (QA). The layer beneath HTTP only: the
+`Authorization` routing (`agp_` or JWT), the `security_events` row per rejection, the
+`401`/`503` mapping, and calling `human_token_verifier_from_settings` at process start are
+tested with the HTTP wiring (M1-16): `tests/unit/test_human_request_authentication.py`,
+`tests/unit/test_api_startup.py`, and the human-path tests in
+`tests/integration/test_admin_endpoints_http.py`.
+
+| Guarantee | Test |
+| --- | --- |
+| Acceptance: one rejection per DATA_MODEL §6 reason (`jwt_malformed`, `jwt_algorithm`, `jwt_signature`, `jwt_issuer`, `jwt_audience`, `jwt_not_yet_valid`, `jwt_claims`, `jwt_expired` → `credential_expired`) | `U` (per-reason tests), `UH::test_every_reason_matches_a_security_event_reason_and_a_problem_code` |
+| Acceptance: a valid token carrying role, tenant, scope and `platform_admin` claims (14 shapes, including `app_metadata`, namespaced and list forms) gains no authority; claims cannot widen an approver or move a member to another tenant | `U::test_a_valid_token_with_role_tenant_scope_and_admin_claims_gains_no_authority`, `SQ::test_forged_authority_claims_on_an_unknown_subject_grant_nothing`, `SQ::test_forged_claims_cannot_widen_an_approver_or_move_their_tenant`, `I::test_claims_grant_nothing_and_no_row_is_created_at_login`, `IQ::test_a_tenant_a_admin_is_resolved_only_into_tenant_a` |
+| Algorithm confusion: `none` in four spellings with and without a real signature; HS256/384/512 keyed with the PEM, DER and X9.62 public key; real ES384, ES512 and ES256K signatures; an ES256 header signed on secp256k1, P-384 and P-521; `r = s = 0` and `r = s = n` | `SQ::test_alg_none_*`, `SQ::test_hmac_keyed_*` (9), `SQ::test_real_signatures_under_other_ec_algorithms_*` (3), `SQ::test_an_es256_header_signed_with_a_key_on_another_curve_*` (3), `SQ::test_the_all_zero_psychic_signature_is_refused`, `SQ::test_r_and_s_equal_to_the_group_order_are_refused` |
+| Key choice never comes from the token: `kid`, `jwk`, `jku`, `x5u`, `x5c` with an attacker key; `crit` and `b64` refused even when correctly signed | `U::test_kid_jwk_and_jku_headers_cannot_choose_the_key`, `SQ::test_key_pointer_headers_*` (5), `SQ::test_crit_and_b64_headers_*` (4) |
+| Duplicate JSON members are read last-wins by both the header pre-check and PyJWS (RFC 7515 §4), so no parser differential: `alg` ES256-then-none is refused, none-then-ES256 verifies; duplicate `iss`/`sub`/`exp` resolve to the last | `SQ::test_duplicate_alg_is_read_lexically_last_by_both_checks`, `SQ::test_duplicate_claims_are_read_lexically_last` |
+| Shape: non-object or non-JSON header, BOM / UTF-16 / UTF-32 headers, `=` padding, `+` `/`, whitespace, NUL, homoglyph, 4 and 5 segments, empty segments, a `Bearer` scheme prefix, a segment 1 mod 4 long, 3,000-deep nesting, a 5,000-digit integer: each refused, none raises | `SQ::test_a_header_that_is_not_a_json_object_is_malformed` (8), `SQ::test_a_utf8_bom_*`, `SQ::test_encoding_tricks_never_verify` (15), `SQ::test_a_header_segment_of_impossible_base64_length_is_malformed`, `SQ::test_deeply_nested_json_*`, `SQ::test_an_integer_too_long_*` |
+| Size: a correctly signed token of exactly 8,192 characters verifies, 8,193 is `jwt_malformed`; a 5 MB value is refused before any base64 decoding | `SQ::test_the_size_limit_boundary_is_exact`, `SQ::test_an_oversized_value_is_refused_before_any_decoding` |
+| Claims: each of `exp`/`iss`/`aud`/`sub` missing (with role claims present); `aud` 14 wrong shapes (empty list, non-string items, substring, case, padded); `iss` 12 wrong values (list, case, trailing `/`, NUL, C1, U+2028, BOM, 4,000 extra characters); `sub` 16 wrong values (empty, 256 and 5,000 characters, int, float, bool, null, list, object, C0, C1, DEL); 255 characters and 255 astral code points accepted; time claims as string, bool, null, array, object, NaN, ±Infinity, `1e999` | `U` (per-claim tests), `SQ::test_each_missing_required_claim_*` (4), `SQ::test_aud_*` (15), `SQ::test_iss_*` (12), `SQ::test_sub_*` (18), `SQ::test_time_claims_of_the_wrong_type_*` (30), `SQ::test_a_huge_but_parseable_exp_is_not_an_error` |
+| Leeway boundaries exact (whole-second clock, leeway 30): `exp = now − 30` expired, `now − 29.999` accepted; `nbf`/`iat = now + 30` accepted, `now + 30.001` not yet valid; leeway 0: `exp = now` expired | `U::test_exp_inside_the_leeway_*`, `SQ::test_exp_leeway_boundary` (5), `SQ::test_nbf_and_iat_leeway_boundary` (8), `SQ::test_with_zero_leeway_exp_equal_to_now_is_expired` |
+| A bad signature is reported before any claim (no expiry or issuer oracle on unauthenticated payloads) | `U::test_a_bad_signature_is_reported_before_any_claim`, `SQ::test_a_signature_failure_is_reported_before_an_expiry` |
+| Authority only from `human_principals` and `tenant_memberships`, re-read every request: role flip, membership removed, platform flag revoked all take effect on the next presentation of the same token; the same subject under another issuer, an upper-case, trailing-space or NFD subject get nothing; platform admin has no tenant authority and a tenant admin no platform authority | `UH::test_roles_are_reread_on_every_request`, `IQ::test_a_role_change_applies_on_the_next_request`, `IQ::test_a_removed_membership_leaves_no_tenant_and_no_role`, `IQ::test_a_revoked_platform_admin_flag_applies_on_the_next_request`, `IQ::test_a_same_subject_row_under_another_issuer_grants_nothing`, `IQ::test_subject_matching_is_exact` (3), `SQ::test_platform_admin_has_no_tenant_authority_*` |
+| QA-M1-18-1, JWT path: a signed `sub` with NUL or a lone surrogate is `jwt_claims` before any query; `iss` with NUL can never equal the configured issuer; every character the verifier admits in `sub` (U+00AD, U+200B, U+2028, U+2029, U+FEFF, U+FFFE) is storable under `human_principals_no_control_chars` in the pinned image (`en_US.utf8`, libc), and C1 is refused by the verifier although that CHECK would store it | `U::test_a_signed_sub_with_nul_or_a_lone_surrogate_is_refused`, `I::test_a_signed_sub_the_database_cannot_store_never_reaches_it`, `IQ::test_a_sub_the_verifier_accepts_is_storable_in_human_principals` (8), `IQ::test_the_database_ctype_is_what_the_parity_test_assumes` |
+| Fail closed: an unexpected exception inside PyJWS (5 types, message quoting the token) is `jwt_malformed` and logs only the type; a database error and a clock error propagate (no principal); an unreachable database raises `OperationalError`; the unconfigured verifier never accepts | `SQ::test_an_unexpected_verifier_exception_*` (5), `SQ::test_a_database_error_during_the_read_*`, `SQ::test_a_clock_failure_*`, `IQ::test_an_unreachable_database_raises_*`, `SQ::test_the_unconfigured_verifier_never_accepts` |
+| Settings fail closed: hosted with no key (with issuer and audience set), a key with no issuer or audience in every environment, an empty, DER, directory, certificate, secp256k1, plain or encrypted private key file; algorithm setting other than `ES256`; leeway `-1`, `61`, `30.5`, `1e1`, `true`, `3600`; the constructor refuses a P-384 or private key and a bool leeway | `U::test_*refuses_to_start*`, `SQ::test_unusable_key_files_refuse_to_start` (5), `SQ::test_an_encrypted_or_plain_private_key_file_refuses_to_start`, `SQ::test_a_key_without_issuer_or_audience_refuses_to_start` (6), `SQ::test_hosted_without_a_key_*`, `SQ::test_the_algorithm_cannot_be_configured_away_from_es256` (5), `SQ::test_leeway_outside_*` (6), `SQ::test_the_verifier_constructor_*` |
+| Nothing from a token is logged: ten attack tokens at DEBUG on every logger; no segment prefix or suffix, and no subject, in any record's message or attributes | `U::test_rejections_log_nothing_from_the_token`, `SQ::test_no_attack_logs_anything_from_the_token` |
+| `dev_jwt.py`: refuses `hosted` before creating any file (both commands); never overwrites either half of a keypair and does not create the other half; default paths are git-ignored; no PEM private key is tracked or untracked-and-unignored anywhere in the repository | `UD::test_the_script_refuses_to_run_when_hosted`, `UD::test_generate_keys_never_overwrites`, `SQ::test_dev_jwt_*` (5), `SQ::test_no_private_key_material_is_tracked_or_unignored_in_the_repository` |
+
+Mutation proof (M1-16 QA, 2026-12-17, uncommitted tree on `4fd0797`). Each file was copied
+first, mutated with the editor, restored with the editor, and checked against the SHA-256
+taken before the first mutation:
+
+| Mutation | Failed (developer tests) | Failed (QA tests) |
+| --- | --- | --- |
+| A1: header `alg` pre-check disabled (`if False`) | none | none. Expected: PyJWS is built with and passed `algorithms=["ES256"]`, so it raises `InvalidAlgorithmError` → `jwt_algorithm` for the same tokens; the pre-check is a second layer, not the only one |
+| A2: both layers widened to `ES256`, `ES384` | `U::test_every_other_algorithm_name_is_refused[ES384]` | `SQ::test_real_signatures_under_other_ec_algorithms_are_refused_by_name[ES384…]` |
+| B1: `exp <= now − leeway` → `<` | `U::test_exp_inside_the_leeway_is_accepted_and_beyond_it_is_expired` | `SQ::test_exp_leeway_boundary[…-jwt_expired]`, `SQ::test_with_zero_leeway_exp_equal_to_now_is_expired` |
+| B2: leeway doubled in the `exp` check | `U::test_exp_inside_the_leeway_*` | `SQ::test_exp_leeway_boundary` (2) |
+| C1: `AuthenticateHuman` adds `approver` whatever the row says | none of `U`/`UH` | `SQ::test_platform_admin_has_no_tenant_authority_and_tenant_admin_no_platform_authority` |
+| C2: `platform_admin = row.platform_admin or row.tenant_admin` | `UH::test_roles_and_tenant_come_from_the_membership_row` | `SQ::test_platform_admin_has_no_tenant_authority_*` |
+| C3 (repository, Docker): `tenant_admin = has_membership` (any member is admin) | not run against `I` | `IQ::test_a_role_change_applies_on_the_next_request` |
+
+### M1 request-size limit (M1-11) and readiness login (M1-12)
+
+`U` = `tests/unit/test_request_size_limit.py` (developer); `SO` =
+`tests/security/test_oversized_payload.py` (QA, ASGI level and a real uvicorn `h11` server on
+loopback, no Docker); `SR` = `tests/security/test_readiness_login_bounds.py` (QA, a loopback
+listener that accepts and never answers, no Docker); `R` = `tests/integration/test_readiness.py`
+(developer); `RQ` = `tests/integration/test_readiness_qa.py` (QA, Docker).
+
+| Guarantee | Test |
+| --- | --- |
+| Acceptance (M1-11): a body over the limit is `413 payload_too_large`, problem+json, `max_bytes` an integer, `Cache-Control: no-store`, `Connection: close`, correlation ID in body and header (a supplied one is echoed) | `U::test_a_declared_body_over_the_limit_*`, `SO::test_the_413_is_problem_json_no_store_close_with_the_correlation_id`, `SO::test_wire_declared_oversize_is_answered_before_the_body_is_sent` |
+| Exactly the limit passes intact, one byte more is refused, declared or streamed; a 256-byte limit counts 1-byte chunks | `U::test_a_body_of_exactly_the_limit_*`, `SO::test_exactly_the_limit_is_accepted_and_one_byte_more_is_refused`, `SO::test_many_one_byte_chunks_are_counted` |
+| A declared oversize (including 2^64, 10^30, 5,000 digits, leading zeros) is refused before one body message is read; over the wire the 413 arrives before the client sends the body | `SO::test_a_declared_oversize_is_refused_without_reading_any_body`, `SO::test_an_absurd_declared_length_is_413_without_reading` (4), `SO::test_wire_declared_oversize_*` |
+| A malformed, negative, signed, hex, exponent, empty, or full-width-digit `Content-Length`, a duplicated one (either order) or a comma list falls back to the bytes received; over the wire uvicorn answers duplicated and negative lengths with 400 and never serves them | `SO::test_a_malformed_declared_length_*` (8), `SO::test_duplicated_content_length_*` (3), `SO::test_wire_duplicated_*`, `SO::test_wire_negative_*` |
+| An understated length, a chunked body, and a trickled chunked body with no terminator are refused once the limit is crossed; reading stops at the first chunk past it (66 of 10,240 offered), and traced memory for a 16 MiB stream stays under 1 MiB | `U::test_a_content_length_that_understates_*`, `SO::test_an_understated_length_*`, `SO::test_reading_stops_at_the_first_chunk_past_the_limit`, `SO::test_memory_held_for_one_request_is_bounded_by_the_limit`, `SO::test_wire_chunked_oversize_is_413`, `SO::test_wire_trickled_oversize_*` |
+| Order (API_SPEC §1.6): unknown route → 404, wrong method → 405 (also `DELETE /readyz`), both without reading the body; oversize → 413 before authentication (the dependency never runs); a GET with an oversized body is 413 and runs no readiness probe | `U::test_an_unknown_route_*`, `U::test_a_wrong_method_*`, `U::test_the_size_check_runs_before_authentication`, `SO::test_unknown_route_and_wrong_method_win_over_size_and_read_nothing`, `SO::test_an_oversized_body_never_reaches_authentication`, `SO::test_a_get_with_an_oversized_body_*` |
+| After a 413 (and after a 404 with an unread body) the server closes; an unread body made of valid requests is never parsed as further requests; a keep-alive request of exactly the limit is followed by a second one on the same connection | `SO::test_wire_unread_body_is_not_parsed_as_a_second_request`, `SO::test_wire_404_with_an_oversized_body_*`, `SO::test_wire_keep_alive_survives_a_request_within_the_limit` |
+| Acceptance (M1-12, login part): a wrong, missing, or migrator password, a database the role may not connect to, a password changed under a ready API, `NOLOGIN`, and a revoked `CONNECT` each give 503 naming only `postgres`; restoring the role gives 200 again | `R::test_a_wrong_application_password_*`, `R::test_a_missing_*`, `R::test_the_migration_password_*`, `R::test_a_database_the_application_role_*`, `RQ::test_a_password_changed_under_a_ready_api_*`, `RQ::test_a_role_that_loses_login_*`, `RQ::test_a_role_that_loses_connect_*` |
+| A fresh login per probe: no `agentpay-readiness` session remains in `pg_stat_activity` after 25 sequential or 60 concurrent probes | `RQ::test_the_probe_holds_no_session_between_probes`, `RQ::test_many_concurrent_probes_leave_no_session_behind` |
+| A database that accepts TCP and never answers, and an unroutable host (192.0.2.1), give 503 within the probe timeout + 1 s; 20 repeated probes never hold 20 logins at once and none is left open 5 s later (libpq's 2 s floor ends them) | `SR::test_a_database_that_never_answers_*`, `SR::test_an_unroutable_host_*`, `SR::test_repeated_probes_against_a_hung_database_do_not_pile_up_logins` |
+| No password, driver message, address, or port in the response or any log record | `R::test_a_failed_login_logs_neither_*`, `R::test_readiness_failure_body_leaks_*`, `SR::test_a_failed_login_puts_no_password_or_address_*` |
+| Unmigrated database → 503 | **Not met**: `R::test_an_unmigrated_database_makes_readyz_503` (strict xfail; migration-head check awaits an architect decision, `alembic_version` is not readable by `agentpay_app`) |
+
+Mutation proof (M1-11/M1-12 QA, 2026-12-17, uncommitted tree on `4fd0797`). Each file was
+copied first, mutated with the editor, restored with the editor, and compared with the copy
+(SHA-256 and `cmp`):
+
+| Mutation | Failed (developer tests) | Failed (QA tests) |
+| --- | --- | --- |
+| A: declared length `>` → `>=` | `U` (2) | `SO` (2) |
+| B: bytes received `> max` → `> max + 1` | `U` (1) | `SO` (13) |
+| C: route match `is Match.FULL` → `is not Match.NONE` (405 loses to 413) | `U::test_a_wrong_method_*` | `SO::test_unknown_route_and_wrong_method_*` |
+| D: route check removed (404 and 405 lose to 413) | `U` (2) | `SO` (1) |
+| E: whole body buffered, size checked only at the end | none | `SO` (4): stop-reading, 1-byte chunks, memory bound, wire trickle |
+| F: libpq `connect_timeout` × 30 | none | `SR::test_repeated_probes_*` (20 logins open at once) |
+| G: one held connection reused across probes (a pool of one) | `R` not run against it | `RQ` (5) |
 
 ### M1 tenant and agent endpoints (M1-06) and failure counters (ADR-070)
 
-`UE` = `tests/unit/test_admin_endpoints.py` (the real app, in-memory fakes, a test human
-principal injected by overriding `app.state.human_access` until M1-16 wires human JWTs);
+`UE` = `tests/unit/test_admin_endpoints.py` (the real app, in-memory fakes, callers signed in
+with real ES256 tokens for humans seeded in the fake store);
 `IE` = `tests/integration/test_admin_endpoints_http.py` (PostgreSQL as `agentpay_app`);
 `UP` = `tests/unit/test_post_authentication_rejections.py`; `UC` =
 `tests/unit/test_list_cursor.py`; `UT` = `tests/unit/test_create_tenant.py`; `UF` =
@@ -340,7 +508,8 @@ principal injected by overriding `app.state.human_access` until M1-16 wires huma
 | Every route of API_SPEC §6.3–§6.9 succeeds with its status, body and `Location`, and writes its §9 audit action in the same transaction as the change (same `xmin`) | `UE`, `IE`, `UT` |
 | Check order: authentication, then 415, 400 `Idempotency-Key`, 422 `forbidden_field` (R18), 422 `validation_error` / 400 `invalid_cursor`, 404 (R17), 409 | `UE` |
 | Tenant comes from the principal only; another tenant's agent is a 404 identical to a missing one; non-canonical IDs are a 404 with `requested_id_valid: false` | `UE`, `IE` |
-| Human-only routes fail closed: no wiring → 503; a JWT → 503 until M1-16; an agent credential → 403 `principal_type_not_allowed` and an R12 `access.denied` row | `UE`, `IE` |
+| Human-only routes fail closed: no wiring → 503; a malformed JWT → 401 and a `jwt_malformed` row; an agent credential → 403 `principal_type_not_allowed` and an R12 `access.denied` row | `UE`, `IE` |
+| M1-16 wiring: R9/R10 rows with no issuer/subject; no key → 503 counted `human/verifier_unavailable`; principal read failure → 503 counted `human/error`; R13 on `/v1/agents/me`, R14/R15 → `access.denied` in the human's tenant or a `security_events` row naming the human; claims grant nothing; role changes apply on the next request; hosted start without a key refused | `tests/unit/test_human_request_authentication.py`, `tests/unit/test_api_startup.py`, `IE` |
 | Keyset cursor (DATA_MODEL §9.9, ADR-065): strict decoding, reuse with another filter → 400, paging returns every agent once | `UC`, `UE` |
 | QA-M1-18-3: `access.denied` accepts only `principal_type_not_allowed`, `insufficient_role`, `insufficient_scope`; `forbidden_field` and `resource.not_found` metadata are checked | `UP` |
 | ADR-070: `agentpay_authentication_unavailable` counts exactly once per 503 with the right labels (DB error → `agent/error`, missing pepper → `agent/key_unavailable`, JWT → `human/verifier_unavailable`); `agentpay_rejection_record_failures` counts a failed R1–R3 (`security_events`) or `record_rejection` (`audit_events`) write while the original status is kept; label sets are closed and pre-initialised; all three counters share one registry | `UF`, `UP` |
@@ -356,13 +525,10 @@ the defect is fixed, so the marker must then be removed. Current list:
 | `tests/security/test_secret_and_text_scrubbing.py::test_escaped_json_pairs_are_scrubbed` | M1-21 QA: escaped JSON (`{\"password\": \"S\"}`, `{\'password\': \'S\'}`), e.g. a response body quoted inside an error string, keeps the secret |
 | `tests/security/test_secret_and_text_scrubbing.py::test_header_style_pairs_inside_quoted_strings_are_scrubbed` | M1-21 QA: a `Name: value` pair inside a quoted string (`{"note": "password: S"}`) keeps the secret; rule 5i refuses a name preceded by a quote |
 | `tests/security/test_secret_and_text_scrubbing.py::test_percent_encoded_nested_query_secrets_are_scrubbed` | M1-21 QA: a percent-encoded query inside a query value (`?next=%2Fcb%3Ftoken%3DS`) is not decoded, so the token is logged |
-| `tests/integration/test_identity_schema_qa.py::test_lifetime_check_rejects_infinite_timestamps` (`infinity`, `-infinity`) | QA-M1-03-1: `agent_credentials_lifetime` accepts `created_at = expires_at = 'infinity'` (a credential that never expires) and `'-infinity'`, because `±infinity + interval` is `±infinity` and both bounds hold |
-| `tests/unit/test_credentials_qa.py::test_the_api_process_refuses_to_start_without_a_pepper` | QA-M1-04-1: nothing calls `credential_keyring_from_settings` at process startup; `apps.api.main.build_app` builds with no pepper set (planned for M1-05) |
-| `tests/unit/test_credentials_qa.py::test_a_name_that_renders_blank_is_rejected` (13 code points) | QA-M1-04-4 (Low): a name made only of blank-rendering code points is accepted, e.g. U+034F, U+FE0F, U+180B, U+17B4, U+E0100, reserved U+2065 / U+FFF0, and U+2800 braille blank. These are Unicode `Default_Ignorable_Code_Point` characters outside `Cf` (plus U+2800), so neither the edge rule (`Zs`/`Zl`/`Zp`/`Cf`) nor the bidi/Hangul list sees them; the same characters are accepted at a name's edges |
+| `tests/unit/test_credentials_qa.py::test_a_name_of_other_blank_rendering_characters_is_rejected` (2) | QA-M1-22-1 (Low): M1-22 requires at least one visible character, but a name made only of U+1D159 MUSICAL SYMBOL NULL NOTEHEAD (`So`) or U+16FE4 KHITAN SMALL SCRIPT FILLER (`Mn`) is accepted; both render blank and are not `Default_Ignorable_Code_Point` |
 | `tests/integration/test_security_events_qa.py::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4) | QA-M1-18-1 (Low): `SecurityEventRecord` accepts NUL in `human_issuer` / `human_subject` and lone surrogates in `human_subject` / `request_path`; psycopg refuses NUL (`DataError`) and cannot encode a surrogate (`UnicodeEncodeError`), so the insert fails instead of the record |
-| `tests/security/test_security_events_qa.py::test_identifier_and_reason_columns_are_type_checked` (6), `tests/integration/test_security_events_qa.py::test_a_presented_credential_in_credential_id_never_reaches_the_driver` | QA-M1-18-2 (Low): `id`, `credential_id` and `reason` are not type-checked; a `str` (including a whole presented credential), a `Secret`, or a plain-`str` reason is accepted. A presented credential as `credential_id` reaches PostgreSQL, whose error (`invalid input syntax for type uuid: "agp_…_<secret>"`) and SQLAlchemy's `[parameters: …]` quote it |
 | `tests/security/test_security_events_qa.py::test_no_audit_action_accepts_a_tenantless_failure_reason` (4) | QA-M1-18-3 (Low): only `auth.rejected` checks its `reason`; `access.denied` accepts `unknown_credential`, `secret_mismatch`, `secret_unverifiable`, `malformed_credential` |
-| `tests/security/test_security_events_qa.py::test_a_presented_credential_is_refused_as_a_correlation_id` | QA-M1-18-4 (Low, spec conflict): the API correlation-ID pattern contains `_` and `-`, so a whole `agp_<id>_<secret>` sent as `X-Correlation-ID` is accepted and would be stored on every security-event and audit row of the request, against API_SPEC §9 |
+| `tests/integration/test_agent_auth_http_qa.py::test_a_credential_in_the_path_is_not_stored` (3) | QA-M1-05-1 (Medium): `normalise_request_path` keeps the path's content, so a whole `agp_<id>_<secret>` the client puts in the URL path (as a segment, or after a percent-encoded `?`, any case) is stored in `security_events.request_path`, against API_SPEC §3.5 ("No row ever contains a secret … or the presented credential"); the JSON log formatter redacts the same value from the request log line |
 
 Fixed and now asserted normally:
 
@@ -383,6 +549,19 @@ Fixed and now asserted normally:
   `CREDENTIAL_PEPPERS_PREVIOUS` now means none; a comma can no longer be part of a pepper;
   edge whitespace is refused for current and previous peppers alike; a failed `BEGIN` returns
   the connection to the pool (`U::test_a_failed_begin_returns_the_connection_to_the_pool`).
+- M1-05 QA verification (2026-12-17): QA-M1-04-1 for the API process (the CLI does not exist
+  yet; M1-17 must make the same startup call); QA-M1-18-2 (type checks; `hide_parameters`);
+  QA-M1-18-4 (ADR-069 (1), (2); the database backstop is M1-22); QA-M1-18-5 (path
+  re-encoded, counted before the record is built). Before the markers were removed, the QA
+  fixtures were corrected for ADR-067: `_record()` and `_event()` built an R4 record without
+  `principal_type`, which the record now refuses, so several `pytest.raises` tests (and the
+  QA-M1-18-2 XPASSes) were passing because the fixture itself was invalid. The fixtures now set
+  `principal_type` from an independent ADR-067 table, a control proves they build, and the
+  type-check test matches `TypeError` naming the column.
+- M1-22 QA verification (2026-12-17): QA-M1-03-1 (`agent_credentials_lifetime` accepted
+  `infinity` / `-infinity`, a never-expiring credential; now 8 spellings and pairs refused) and
+  QA-M1-04-4 (a name of blank-rendering default-ignorable code points or U+2800 was accepted;
+  the 13 cases and every Unicode 15.0 default-ignorable code point at either edge are refused).
 - M1-21 QA verification (QA R1, R2, S1, T1-T3 from M1-13): `scrub_text` no longer recurses
   (`a=a=a=…` and `GET /a=a=a=…` are logged normally), runs in linear time on pathological
   input (21 shapes at 100,000 characters, each well under 1 s), and caps one string at

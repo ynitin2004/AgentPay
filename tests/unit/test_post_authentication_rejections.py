@@ -1,8 +1,8 @@
 """Rejections made after authentication: the record rules and ``RecordRejection`` (task M1-06;
 API_SPEC §3.5 R12, R17, R18; DATA_MODEL §9.8, §11.1; QA-M1-18-3).
 
-R16 is covered with its HTTP route in test_agent_authentication.py; R13-R15 need a human
-principal and arrive with human authentication (M1-16).
+R16 is covered with its HTTP route in test_agent_authentication.py; R13-R15 in
+test_human_request_authentication.py.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from agentpay.identity.scopes import Scope
 from agentpay.observability.metrics import (
     REJECTION_RECORD_FAILURES_METRIC,
     RejectionRecordFailureMetrics,
+    SecurityEventMetrics,
 )
 
 NOW = datetime(2026, 12, 17, 9, 30, tzinfo=UTC)
@@ -190,7 +191,13 @@ def _failure_count(metrics: RejectionRecordFailureMetrics, table: str) -> float:
 def _recorder(
     store: IdentityStore, failures: RejectionRecordFailureMetrics | None = None
 ) -> RecordRejection:
-    return RecordRejection(store.factory, FixedClock(), SequentialIds(), failures or _failures())
+    return RecordRejection(
+        store.factory, FixedClock(), SequentialIds(), failures or _failures(), _events()
+    )
+
+
+def _events() -> SecurityEventMetrics:
+    return SecurityEventMetrics(CollectorRegistry(), [r.value for r in SecurityEventReason])
 
 
 def _agent() -> AgentPrincipal:
@@ -304,6 +311,7 @@ def test_a_failed_rejection_write_is_logged_and_counted_not_raised(
         FixedClock(),
         SequentialIds(),
         failures,
+        _events(),
     )
 
     call(recorder)  # type: ignore[operator]

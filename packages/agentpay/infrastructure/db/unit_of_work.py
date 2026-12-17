@@ -13,6 +13,7 @@ from agentpay.infrastructure.db.repositories import (
     SqlAgentRepository,
     SqlAuditEventRepository,
     SqlCredentialRepository,
+    SqlHumanPrincipalRepository,
     SqlSecurityEventRepository,
     SqlTenantRepository,
 )
@@ -31,6 +32,7 @@ class SqlUnitOfWork:
         self._tenants: SqlTenantRepository | None = None
         self._agents: SqlAgentRepository | None = None
         self._credentials: SqlCredentialRepository | None = None
+        self._human_principals: SqlHumanPrincipalRepository | None = None
         self._audit_events: SqlAuditEventRepository | None = None
         self._security_events: SqlSecurityEventRepository | None = None
         self._committed = False
@@ -49,6 +51,7 @@ class SqlUnitOfWork:
         self._tenants = SqlTenantRepository(connection)
         self._agents = SqlAgentRepository(connection)
         self._credentials = SqlCredentialRepository(connection)
+        self._human_principals = SqlHumanPrincipalRepository(connection)
         self._audit_events = SqlAuditEventRepository(connection)
         self._security_events = SqlSecurityEventRepository(connection)
         return self
@@ -94,6 +97,12 @@ class SqlUnitOfWork:
         if self._credentials is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._credentials
+
+    @property
+    def human_principals(self) -> SqlHumanPrincipalRepository:
+        if self._human_principals is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._human_principals
 
     @property
     def audit_events(self) -> SqlAuditEventRepository:

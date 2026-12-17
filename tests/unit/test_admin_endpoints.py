@@ -1,34 +1,38 @@
 """Tenant and agent administration endpoints over HTTP against in-memory fakes (task M1-06;
 API_SPEC §1.4-§1.6, §3.5 R12, R17, R18, §5, §6.3-§6.9; DATA_MODEL §9.8, §9.9).
 
-Human authentication arrives with M1-16, so an authorised human is substituted at the one
-seam the app exposes for it: the ``HumanAccess`` dependencies in ``app.state.human_access``.
-Everything after that seam (input checks, use cases, rejection records) is production code.
-Without the substitution the same routes are exercised for R1, R3, R12 and the JWT ``503``.
+Callers authenticate as in production: each request carries a real ES256 token for a human
+seeded in the fake store (a tenant admin of A, one of B, and a platform admin), and the
+production verifier, ``AuthenticateHuman`` and ``HumanAccess`` turn it into the use case's
+context (M1-16). The ``unauthenticated`` fixture sends no token, for R1, R3, R9 and R12.
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx2 as httpx
+import jwt
 import pytest
-from fastapi import Request
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
-from identity_fakes import IdentityStore
+from identity_fakes import IdentityStore, MembershipRow
 
 from agentpay.application.authenticate_agent import AuthenticateAgent
+from agentpay.application.authenticate_human import AuthenticateHuman
 from agentpay.application.authenticate_request import AuthenticateAgentRequest
 from agentpay.application.authentication_rejections import AuthenticationRejections
-from agentpay.application.context import AdminContext, PlatformAdminContext
+from agentpay.application.context import AdminContext
 from agentpay.application.create_tenant import CreateTenant
 from agentpay.application.get_agent import GetAgent
 from agentpay.application.list_agents import ListAgents
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.application.register_agent import RegisterAgent
+from agentpay.application.repositories import HumanPrincipalRow
 from agentpay.application.revoke_agent import RevokeAgent
 from agentpay.application.rotate_credential import RotateCredential
 from agentpay.application.update_agent import UpdateAgent
@@ -38,12 +42,13 @@ from agentpay.domain.principals import ActorType
 from agentpay.domain.secret import Secret
 from agentpay.infrastructure.credential_keyring import PepperKeyring
 from agentpay.infrastructure.ids import UuidV7Generator
+from agentpay.infrastructure.jwt_verifier import Es256TokenVerifier
 from agentpay.infrastructure.random_secrets import TokenSecretGenerator
 from agentpay.infrastructure.readiness import ReadinessCheck
 from agentpay.infrastructure.settings import Settings
 from agentpay.observability.metrics import AuthenticationMetrics
 from apps.api.app import authentication_metrics, create_app
-from apps.api.auth import AgentAuthServices, HumanAccess
+from apps.api.auth import AgentAuthServices
 from apps.api.services import IdentityAdminServices
 
 START = datetime(2026, 12, 17, 9, 30, tzinfo=UTC)
@@ -56,6 +61,9 @@ PLATFORM = Actor.human(uuid.UUID("01930000-0000-7000-8000-0000000000f1"))
 AGENTS = "/v1/agents"
 TENANTS = "/v1/tenants"
 JSON = {"Content-Type": "application/json"}
+ISSUER = "https://issuer.agentpay.test"
+AUDIENCE = "agentpay-api"
+SIGNING_KEY = ec.generate_private_key(ec.SECP256R1())
 
 
 class SteppingClock:
@@ -73,19 +81,74 @@ async def _reachable() -> None:
     return None
 
 
+def _subject(actor: Actor) -> str:
+    return f"human-{actor.actor_id}"
+
+
+def _token(actor: Actor) -> str:
+    claims = {
+        "iss": ISSUER,
+        "aud": AUDIENCE,
+        "sub": _subject(actor),
+        "iat": START - timedelta(minutes=1),
+        "exp": START + timedelta(days=1),
+    }
+    return jwt.encode(claims, SIGNING_KEY, algorithm="ES256")
+
+
+def _seed_human(store: IdentityStore, actor: Actor, *, platform_admin: bool = False) -> None:
+    assert actor.actor_id is not None
+    store.state.human_principals[actor.actor_id] = HumanPrincipalRow(
+        id=actor.actor_id,
+        issuer=ISSUER,
+        subject=_subject(actor),
+        platform_admin=platform_admin,
+        created_at=START,
+        updated_at=START,
+    )
+
+
+def _seed_membership(
+    store: IdentityStore, actor: Actor, tenant_id: uuid.UUID, *, tenant_admin: bool
+) -> None:
+    assert actor.actor_id is not None
+    store.state.memberships[actor.actor_id] = MembershipRow(
+        tenant_id=tenant_id, tenant_admin=tenant_admin, approver=not tenant_admin
+    )
+
+
+class _AsCaller(httpx.Auth):
+    """Signs each request without an ``Authorization`` header as the current caller: the
+    platform admin on ``/v1/tenants``, the current tenant admin everywhere else."""
+
+    def __init__(self, tenant: dict[str, Any]) -> None:
+        self._tenant = tenant
+
+    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+        if "authorization" not in request.headers:
+            caller = PLATFORM if request.url.path.startswith(TENANTS) else self._tenant["actor"]
+            request.headers["Authorization"] = f"Bearer {_token(caller)}"
+        yield request
+
+
 @dataclass
 class Env:
     store: IdentityStore
     client: TestClient
-    access: HumanAccess
     metrics: AuthenticationMetrics
     tenant: dict[str, Any]
-    """Who the substituted ``tenant_admin`` is: ``{"id": UUID, "actor": Actor}``."""
-    platform: dict[str, Any]
+    """Who the ``tenant_admin`` caller is: ``{"id": UUID, "actor": Actor}``."""
     register: RegisterAgent
 
     def as_admin_of(self, tenant_id: uuid.UUID, actor: Actor) -> None:
+        """Call the agent endpoints as ``actor``, a tenant admin of ``tenant_id``."""
+        _seed_membership(self.store, actor, tenant_id, tenant_admin=True)
         self.tenant.update(id=tenant_id, actor=actor)
+
+    def platform_admin_member_of(self, tenant_id: uuid.UUID) -> None:
+        """Give the platform admin an approver membership: it names where R18 is recorded and
+        grants nothing on ``/v1/tenants`` (ADR-057)."""
+        _seed_membership(self.store, PLATFORM, tenant_id, tenant_admin=False)
 
     def audit(self, action: AuditAction) -> list[AuditRecord]:
         return [row for row in self.store.state.audit if row.action is action]
@@ -98,7 +161,7 @@ class Env:
         )
 
 
-def _build(*, substitute: bool = True) -> Env:
+def _build(*, authenticated: bool = True) -> Env:
     store = IdentityStore()
     clock = SteppingClock()
     ids = UuidV7Generator(time_ms=lambda: int(clock.current.timestamp() * 1000))
@@ -109,13 +172,19 @@ def _build(*, substitute: bool = True) -> Env:
     rejections = AuthenticationRejections(
         store.factory, clock, ids, metrics.security_events, failures
     )
+    verifier = Es256TokenVerifier(
+        SIGNING_KEY.public_key(), issuer=ISSUER, audience=AUDIENCE, leeway_seconds=0, clock=clock
+    )
     agent_auth = AgentAuthServices(
         authenticate=AuthenticateAgentRequest(
             AuthenticateAgent(store.factory, clock, keyring, rejections),
             rejections,
             metrics.authentication_unavailable,
+            human=AuthenticateHuman(store.factory, verifier),
         ),
-        record_rejection=RecordRejection(store.factory, clock, ids, failures),
+        record_rejection=RecordRejection(
+            store.factory, clock, ids, failures, metrics.security_events
+        ),
     )
     admin = IdentityAdminServices(
         create_tenant=CreateTenant(store.factory, clock, ids),
@@ -125,7 +194,9 @@ def _build(*, substitute: bool = True) -> Env:
         update_agent=UpdateAgent(store.factory, clock, ids),
         rotate_credential=RotateCredential(store.factory, clock, ids, secrets, keyring),
         revoke_agent=RevokeAgent(store.factory, clock, ids),
-        record_rejection=RecordRejection(store.factory, clock, ids, failures),
+        record_rejection=RecordRejection(
+            store.factory, clock, ids, failures, metrics.security_events
+        ),
     )
     app = create_app(
         Settings(environment="test"),
@@ -133,26 +204,20 @@ def _build(*, substitute: bool = True) -> Env:
         agent_auth=agent_auth,
         identity_admin=admin,
     )
-    access: HumanAccess = app.state.human_access
+    _seed_human(store, ADMIN_A)
+    _seed_human(store, ADMIN_B)
+    _seed_human(store, PLATFORM, platform_admin=True)
+    _seed_membership(store, ADMIN_A, TENANT_A, tenant_admin=True)
+    _seed_membership(store, ADMIN_B, TENANT_B, tenant_admin=True)
     tenant: dict[str, Any] = {"id": TENANT_A, "actor": ADMIN_A}
-    platform: dict[str, Any] = {"tenant_id": None}
-
-    def as_tenant_admin(request: Request) -> AdminContext:
-        return AdminContext(tenant["id"], tenant["actor"], request.state.correlation_id)
-
-    def as_platform_admin(request: Request) -> PlatformAdminContext:
-        return PlatformAdminContext(PLATFORM, request.state.correlation_id, platform["tenant_id"])
-
-    if substitute:
-        app.dependency_overrides[access.tenant_admin] = as_tenant_admin
-        app.dependency_overrides[access.platform_admin] = as_platform_admin
+    client = TestClient(app, raise_server_exceptions=False)
+    if authenticated:
+        client.auth = _AsCaller(tenant)
     return Env(
         store=store,
-        client=TestClient(app, raise_server_exceptions=False),
-        access=access,
+        client=client,
         metrics=metrics,
         tenant=tenant,
-        platform=platform,
         register=admin.register_agent,
     )
 
@@ -213,7 +278,7 @@ def test_create_tenant_name_conflict_is_409_case_insensitively(env: Env) -> None
 
 @pytest.mark.parametrize("field", ["tenant_id", "id", "status", "created_at"])
 def test_create_tenant_refuses_server_owned_fields(env: Env, field: str) -> None:
-    env.platform["tenant_id"] = TENANT_B
+    env.platform_admin_member_of(TENANT_B)
 
     body = _problem(
         env.client.post(TENANTS, json={"name": "X", field: "v"}), 422, "forbidden_field"
@@ -855,64 +920,66 @@ ROUTES = [
 
 
 @pytest.fixture
-def unsubstituted() -> Iterator[Env]:
-    built = _build(substitute=False)
+def unauthenticated() -> Iterator[Env]:
+    built = _build(authenticated=False)
     yield built
     built.client.close()
 
 
 @pytest.mark.parametrize(("method", "path"), ROUTES)
 def test_r1_no_authorization_is_401_before_the_body_is_read(
-    unsubstituted: Env, method: str, path: str
+    unauthenticated: Env, method: str, path: str
 ) -> None:
-    response = unsubstituted.client.request(
+    response = unauthenticated.client.request(
         method, path, content=b"{not json", headers={"Content-Type": "text/plain"}
     )
 
     _problem(response, 401, "unauthenticated")
     assert response.headers["www-authenticate"] == 'Bearer realm="agentpay"'
-    (event,) = unsubstituted.store.state.security_events
+    (event,) = unauthenticated.store.state.security_events
     assert event.reason is SecurityEventReason.MISSING_AUTHORIZATION
 
 
 @pytest.mark.parametrize(("method", "path"), ROUTES)
-def test_a_jwt_is_503_until_human_authentication_exists(
-    unsubstituted: Env, method: str, path: str
+def test_r9_a_malformed_jwt_is_401_before_the_body_is_read(
+    unauthenticated: Env, method: str, path: str
 ) -> None:
-    response = unsubstituted.client.request(
+    response = unauthenticated.client.request(
         method, path, json={"tenant_id": "x"}, headers={"Authorization": "Bearer h.p.s"}
     )
 
-    _problem(response, 503, "authentication_unavailable")
-    assert unsubstituted.store.state.audit == []
+    _problem(response, 401, "invalid_credential")
+    (event,) = unauthenticated.store.state.security_events
+    assert event.reason is SecurityEventReason.JWT_MALFORMED
+    assert unauthenticated.store.state.audit == []
 
 
 @pytest.mark.parametrize(("method", "path"), ROUTES)
 def test_r12_an_agent_credential_on_a_human_endpoint_is_403_and_audited(
-    unsubstituted: Env, method: str, path: str
+    unauthenticated: Env, method: str, path: str
 ) -> None:
-    issued = unsubstituted.agent()
+    issued = unauthenticated.agent()
     secret = issued.credential.reveal()
     assert isinstance(secret, str)
 
-    response = unsubstituted.client.request(
+    response = unauthenticated.client.request(
         method, path, json={"tenant_id": "x"}, headers={"Authorization": f"Bearer {secret}"}
     )
 
     body = _problem(response, 403, "principal_type_not_allowed")
     assert body["allowed_principal_types"] == ["human"]
-    (row,) = unsubstituted.audit(AuditAction.ACCESS_DENIED)
+    (row,) = unauthenticated.audit(AuditAction.ACCESS_DENIED)
     assert row.tenant_id == TENANT_A
     assert (row.actor.actor_type, row.actor.actor_id) == (ActorType.AGENT, issued.agent.agent_id)
     assert row.metadata["reason"] == "principal_type_not_allowed"
     assert row.metadata["required"] == ["human"]
     assert row.metadata["method"] == method
-    assert unsubstituted.audit(AuditAction.REQUEST_REJECTED) == []
+    assert unauthenticated.audit(AuditAction.REQUEST_REJECTED) == []
 
 
-def test_r3_a_malformed_agent_credential_on_a_human_endpoint_is_401(unsubstituted: Env) -> None:
+def test_r3_a_malformed_agent_credential_on_a_human_endpoint_is_401(unauthenticated: Env) -> None:
     _problem(
-        unsubstituted.client.get(AGENTS, headers={"Authorization": "Bearer agp_x"}),
+        unauthenticated.client.get(AGENTS, headers={"Authorization": "Bearer agp_x"}),
         401,
         "invalid_credential",
     )

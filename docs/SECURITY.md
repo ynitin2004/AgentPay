@@ -10,7 +10,9 @@ It is kept there and not copied here.
 
 **Status: skeleton.** The first tests exist (M0-12): the database role split
 (`tests/integration/test_db_roles.py`) and log redaction (`tests/security/test_log_redaction.py`,
-with known gaps held as strict xfails) and readiness fail-closed (`tests/security/test_readiness_fail_closed.py`).
+with known gaps held as strict xfails) and readiness fail-closed (`tests/security/test_readiness_fail_closed.py`;
+the PostgreSQL login of M1-12 in `tests/security/test_readiness_login_bounds.py` and
+`tests/integration/test_readiness_qa.py`).
 From M1-03, the identity schema's database-level controls are tested (Controls table below). "planned: ..." is the intended test file,
 not evidence that a control works. A control counts as verified only when its test has been
 run and the command and result are recorded (`AGENTS.md` rule 6).
@@ -62,7 +64,7 @@ ADR numbers refer to `DECISIONS.md`.
 | T-21 | Forged or replayed event messages | A-6, A-8 | Broker reachable only on the internal network; consumers validate schema and version; dedupe by `event_id`; effects guarded by state transitions, so a replayed event cannot repeat an effect. Residual risk: no broker authentication in MVP | 005, 038 | M6 | planned: `tests/security/test_forged_event_rejected.py` |
 | T-22 | Forged or replayed webhook messages | A-6 | Only if webhooks are built: signature, timestamp, replay window | decision in M8-05 | M8 (conditional) | planned: `tests/security/test_webhook_signature_replay.py` |
 | T-23 | Rate-limit bypass | A-1, A-4 | Limits keyed by the authenticated principal, not by headers the client controls; fail closed on sensitive endpoints when Redis is down | 034 | M6 | planned: `tests/security/test_rate_limit.py` |
-| T-24 | Oversized payloads and unbounded lists | Service availability | Request-size limits; pagination caps. No task in `docs/TASKS.md` builds the size limit yet (`docs/ARCHITECTURE.md` gap G13) | — | M1 (proposed) | planned: `tests/security/test_oversized_payload.py` |
+| T-24 | Oversized payloads and unbounded lists | Service availability | Request-size limits; pagination caps. Body limit (M1-11, API_SPEC §1.3): 64 KiB by default (`AGENTPAY_MAX_REQUEST_BODY_BYTES`), checked after route matching and before authentication, on the declared `Content-Length` and on the bytes received, so at most the limit is buffered per request; `413 payload_too_large` with `Connection: close`. Pagination caps arrive with the list endpoints (M1-06). Residual risk: no body-read timeout; a client that sends part of a body and stalls holds its connection and up to the limit in memory indefinitely (observed > 20 s on uvicorn with no answer). Bounding that needs a server or proxy timeout and a connection cap (M9 hosting) | — | M1 | M1-11 QA (2026-12-17, uncommitted tree on `4fd0797`): `tests/unit/test_request_size_limit.py` (developer) and `tests/security/test_oversized_payload.py` (QA, ASGI level and a real uvicorn server): exactly-at / one-over, absurd, negative, malformed, duplicated and comma-list `Content-Length`; understated length; chunked, trickled and 1-byte-chunk bodies; reading stops at the first chunk past the limit and a 16 MiB stream traces under 1 MiB; 404/405 win and read nothing; 413 before authentication; GET with a body; `Connection: close` honoured and an unread body never parsed as further requests. Mutation-checked (`docs/TESTING.md` §4) |
 | T-25 | Sensitive log or trace leakage | A-1, A-2, A-5 | Redaction of credentials, grants, human tokens, and prompt content in logs, spans, and error bodies; log-capture test after a full flow | 015 | M1 (credentials), M5 (grants), M6 (spans) | `tests/security/test_log_redaction.py` (formatter level, M0-12). Fixed (M0 QA re-verification): `agent_credential`, `access_token`, `refresh_token`, `raw_grant`, `bearer_token` are redacted. Fixed (M1-15 QA verification): camelCase multi-word names (`privateKey`, `databaseUrl`, ...) are redacted, and `grant_id` / `credential_id` keep only canonical UUIDs. Fixed (M1-13 QA verification): digit-suffixed names, abbreviations (`privKey`, `ssh_key`, `pem`, `conn_str`), non-URL free text (libpq conninfo, `Authorization` lines, bare `access_token=`, `#access_token=`), dataclass / set / bytes values; `Secret` renders as `[REDACTED]` in every text path and `Secret`/`SecretStr` are redacted anywhere in a record, including chained exceptions (`tests/security/test_secret_and_text_scrubbing.py`). Fixed (M1-21 QA verification): no recursion (`GET /a=a=...` is answered and logged), linear-time scrubbing with a 100,000-character cap per string, a log call never raises (minimal line without record content), `Secret.__getstate__()` raises, and `--password S` flags, unquoted `Name: value` / cookie header lines, and `Basic <b64>` anywhere are scrubbed. Open defects (strict xfails): a quoted value with spaces cut by the cap is partly logged; escaped JSON (`{\"password\": \"S\"}`); a `Name: value` pair inside a quoted string; a percent-encoded nested query (`?next=%2Fcb%3Ftoken%3DS`). Secrets in unnamed prose are a documented limit (use `Secret`). M1-04 QA (2026-12-17): across a full use-case flow (register, every authentication outcome, rotate, update, revoke, failing calls) no secret or pepper appears in any formatted log line, raw log record, exception, `repr`, or audit metadata, and no credential hash appears in audit metadata (`tests/unit/test_credentials_qa.py`). Full HTTP-flow log capture still planned (M1-08) |
 | T-26 | Secret exposure | A-9 | Secrets from environment or secret manager; `.env` never committed; gitleaks in CI; hosted secrets from SSM | 013, 046 | M0 (CI scan, `.gitignore`), M9 (hosted) | planned: CI secret-scan job (M0-11) |
 | T-27 | LLM sees secrets (A23) | A-1, A-5, A-9 | The trusted tool adapter holds credentials; model input never contains credentials, grants, DB credentials, or human tokens | 036 | M8 | planned: `tests/security/test_credential_not_in_model_input.py` |
@@ -71,37 +73,57 @@ ADR numbers refer to `DECISIONS.md`.
 
 | Control | Threats | Milestone | Verified by |
 | --- | --- | --- | --- |
-| Machine and human identities are separate principals | T-06, T-13, T-14 | M1, M4 | planned: agent-on-human-endpoint tests |
+| Machine and human identities are separate principals | T-06, T-13, T-14 | M1, M4 | M1-16 QA (2026-12-17, layer beneath HTTP): human tokens are ES256 only, with the key never chosen from the token (algorithm confusion, other curves, `jku`/`x5u`/`x5c`/`jwk`/`kid`, `crit`/`b64`, duplicate members, size and leeway boundaries); tenant, roles and `platform_admin` come only from `human_principals` and `tenant_memberships`, re-read on every request, and no claim grants anything; settings fail closed; nothing from a token is logged (`tests/security/test_human_jwt_attacks.py`, `tests/integration/test_human_authentication_qa.py`; the alg pin, the `exp` comparison and the roles-from-database rule proven by mutation, `docs/TESTING.md` §4). Planned: agent-on-human-endpoint and human-on-agent-endpoint tests once routers are wired (M1-19) |
 | Least-privilege scopes; tenant and resource ownership checked on every call | T-03, T-04, T-06 | M1 onward | planned: cross-tenant and scope suites |
 | Only hashes of credentials and grants stored; secrets in environment / secret manager | T-01, T-16, T-26 | M1, M5 | M1-04 QA (2026-12-17, credentials): the stored value is the 32-byte HMAC, never equal to or containing the secret; after register, rotate, authenticate, and revoke no row of any of the seven identity tables contains a secret in text or hex (`tests/integration/test_credentials_qa.py`, `tests/integration/test_credentials.py`). Pepper settings refuse missing, empty, malformed, repeated-ID, and (hosted) short or local-literal values without echoing them. Grants planned (M5) |
-| Rate limits on sensitive endpoints; request-size limits | T-23, T-24 | M6 (rate limits), size limit unassigned | planned |
+| Rate limits on sensitive endpoints; request-size limits | T-23, T-24 | M6 (rate limits), M1-11 (size limit) | Size limit built (M1-11, see T-24); rate limits planned |
 | Redaction of secrets and sensitive values in logs and traces | T-25 | M1, M5, M6 | `Secret` type (primary control) and formatter safety net: `tests/security/test_log_redaction.py`, `tests/security/test_secret_and_text_scrubbing.py` (open gaps as strict xfails, see T-25); full-flow log-capture test planned |
 | TLS in hosted environments; secure cookie and session settings for the console | T-13 | M9 (TLS), M7 (cookies) | planned |
 | Append-only audit: application role may insert and select, not update or delete; migrations use a separate privileged role | INV-8 | M0 (roles, M0-10), M1 (audit table grants) | `tests/integration/test_db_roles.py` (role split, M0-12). Fixed (M0 QA re-verification): neither role can connect to `postgres` or `template1` or has TEMPORARY on any database; a database created later is closed by re-running bootstrap (tested). M1-03 QA (2026-12-17, uncommitted tree on `a949bd7`): `audit_events` and `security_events` grant `agentpay_app` SELECT and INSERT only; UPDATE, DELETE, `ON CONFLICT DO UPDATE`, `MERGE`, writable CTEs, `FOR UPDATE`/`SHARE` locks, `LOCK ... ACCESS EXCLUSIVE`, TRUNCATE, rules, RLS changes, and `COPY` to a server file are refused (`tests/integration/test_identity_schema.py`, `tests/integration/test_identity_schema_qa.py`; proven to fail when DELETE is granted). Append-only holds against the application only; the migration role (owner) can still change rows |
-| Identity invariants in the database (DATA_MODEL §2, ID-1 to ID-11) as a backstop to the application | T-01, T-02, T-03, T-06 | M1 | M1-03 QA (2026-12-17): composite FKs stop a credential or rotation chain naming another tenant's agent or credential; the application cannot change `tenant_id`, `agent_id`, `scopes`, `expires_at`, `issuer`, `subject` (column grants, also through upserts); no DELETE on any identity table; at most one current credential per agent and one tenant per human, also under 16 concurrent transactions with no application lock (`tests/concurrency/test_identity_schema_races.py`); `REVOKED` agents and credentials cannot be reopened by any UPDATE form, and the application cannot disable the trigger; credential hash column holds exactly 32 bytes. Open: QA-M1-03-1 (strict xfail) — `agent_credentials_lifetime` accepts `infinity`/`infinity`, a never-expiring credential. Not enforced by the database (application only, M1-04): NFC normalisation of names (`'Café'` and `'Café'` are distinct rows), Unicode whitespace other than what `\s` matches in the database locale (for example a trailing U+00A0 is accepted) |
+| Identity invariants in the database (DATA_MODEL §2, ID-1 to ID-11) as a backstop to the application | T-01, T-02, T-03, T-06 | M1 | M1-03 QA (2026-12-17): composite FKs stop a credential or rotation chain naming another tenant's agent or credential; the application cannot change `tenant_id`, `agent_id`, `scopes`, `expires_at`, `issuer`, `subject` (column grants, also through upserts); no DELETE on any identity table; at most one current credential per agent and one tenant per human, also under 16 concurrent transactions with no application lock (`tests/concurrency/test_identity_schema_races.py`); `REVOKED` agents and credentials cannot be reopened by any UPDATE form, and the application cannot disable the trigger; credential hash column holds exactly 32 bytes. QA-M1-03-1 (`agent_credentials_lifetime` accepted `infinity`/`infinity`, a never-expiring credential) is fixed by M1-22 (revision `4f0ffc4a5b5a`: `isfinite` on both timestamps; also `name IS NFC NORMALIZED` in `*_name_chars`, `array_lower(scopes, 1) = 1`, and the ADR-069 `agp_` exclusion on both correlation-ID checks), verified by M1-22 QA (2026-12-17): every infinity spelling refused, no event row can hold `agp_` in any case or position, Python and PostgreSQL 16.14 agree on NFC for every code point (a test fails if either Unicode version moves), upgrade stops on an existing bad row, downgrade restores the old definitions with data intact. A 2-D scopes array is refused only incidentally (`array_position` raises 0A000; `docs/TESTING.md` §4 M1-22-O1). Not enforced by the database before M1-22: NFC normalisation of names (`'Café'` and `'Café'` are distinct rows). Still not enforced by the database (application only, M1-04 and M1-22): Unicode whitespace other than what `\s` matches in the database locale (for example a trailing U+00A0 is accepted), and the default-ignorable / U+2800 edge rule for names |
 | Functions created by the migration role are not executable by PUBLIC or the application role unless granted (M1-14) | T-06 (privilege escalation through a definer function) | M1 | M1-03/M1-14 QA (2026-12-17): global default privilege in `da22c6d2308c`; functions and procedures in `agentpay` and in `public` are refused to `agentpay_app` until granted; the trigger still fires; no `SECURITY DEFINER` function exists (`tests/integration/test_identity_schema.py`, `tests/integration/test_identity_schema_qa.py`; proven to fail when the default is restored to PUBLIC) |
-| Fail closed if identity, policy, grant, or approval verification cannot complete | T-01, T-13, T-16 | M1, M4, M5 | M1-04 QA (2026-12-17): an active credential whose pepper is not loaded raises `AuthenticationUnavailableError` and writes nothing; a revoked one is rejected (`secret_unverifiable`) (`tests/integration/test_credentials_qa.py`). M1-05 (2026-12-17, awaiting QA): `apps.api.main.build_app` calls `credential_keyring_from_settings` before building anything, so the API process refuses to start without a safe pepper (QA-M1-04-1's strict xfail now XPASSes; `tests/unit/test_api_startup.py`); any failure of agent verification after the credential parses, including an unreachable PostgreSQL, is `503 authentication_unavailable` (`tests/unit/test_agent_authentication.py`, `tests/integration/test_agent_auth_http.py`). Human-token requests get `503` until M1-16 adds the verifier. The admin CLI does not exist yet; M1-17 must make the same startup call |
+| Fail closed if identity, policy, grant, or approval verification cannot complete | T-01, T-13, T-16 | M1, M4, M5 | M1-04 QA (2026-12-17): an active credential whose pepper is not loaded raises `AuthenticationUnavailableError` and writes nothing; a revoked one is rejected (`secret_unverifiable`) (`tests/integration/test_credentials_qa.py`). M1-05 QA (2026-12-17, uncommitted tree on `4fd0797`): `apps.api.main.build_app` calls `credential_keyring_from_settings` before building anything; the real process `python -m apps.api.main` exits non-zero without a pepper, with an empty or padded one, or (hosted) with a short or the local-only one, and never prints the value (`tests/security/test_agent_auth_attacks.py`; QA-M1-04-1 fixed for the API). Any failure of agent verification after the credential parses is `503 authentication_unavailable`, never `200` or `500`: a store that breaks at enter/read/insert/commit, a raising clock, keyring or counter; against PostgreSQL, a revoked SELECT, INSERT or UPDATE privilege and a role that cannot log in (`tests/integration/test_agent_auth_http_qa.py`; mutation-proven). R1-R3 stay `401` and counted when their row cannot be written. Human tokens (M1-16 wiring, dev, awaiting QA): `build_app` calls `human_token_verifier_from_settings` at startup (hosted without a key refuses to start); no key material → `503`, counted `human/verifier_unavailable`; a principal read that fails → `503`, counted `human/error`, never a principal (`tests/unit/test_human_request_authentication.py`, `tests/unit/test_api_startup.py`). The admin CLI does not exist yet; M1-17 must make the same startup call |
 | Synthetic identifiers only; no real PAN, CVV, bank credentials, or payment tokens | — | All | Review; gitleaks |
 
 ## Open items
 
 - `docs/ARCHITECTURE.md` gaps G7 (lost grant-issuance response), G9 (principal for tenant
   creation and policy administration), G12 (audit for unauthenticated failures), and G13
-  (no task for request-size limits) have security consequences and are not yet decided.
+  (request-size limits, now M1-11; outbox-backlog alert, M6-12) have security consequences
+  and are not yet decided.
+- M1-11/M1-12 QA observations (2026-12-17), not defects against the acceptance criteria:
+  - No body-read timeout (T-24 residual risk): a stalled body holds a connection and up to the
+    body limit until the client goes away.
+  - `/readyz` is unauthenticated and each probe opens a real PostgreSQL login. Concurrent
+    logins per process are capped by the event loop's default thread pool
+    (`min(32, CPU + 4)`), and a hung database cannot keep them open past libpq's 2 s floor
+    (`tests/security/test_readiness_login_bounds.py`), but a probe flood still costs database
+    connections and authentication work. Expose `/readyz` only to the orchestrator (M9).
+  - `/readyz` does not yet check the migration head (M1-12 acceptance item open; strict xfail
+    `tests/integration/test_readiness.py::test_an_unmigrated_database_makes_readyz_503`).
 - M1-04 QA open defects, each a strict xfail listed in `docs/TESTING.md` §4:
-  - QA-M1-04-1 (High): addressed by M1-05 (the API process checks the pepper at startup);
-    awaiting QA verification. The CLI part follows with M1-17, which creates the CLI.
-  - QA-M1-04-4 (Low, re-verification 2026-12-17): a name made only of blank-rendering code
-    points is accepted — `Default_Ignorable_Code_Point` characters outside `Cf` (U+034F,
-    variation selectors, Mongolian free variation selectors, U+17B4/5, reserved U+2065 and
-    U+FFF0–FFF8) and U+2800 braille blank, which the earlier review listed as an observation.
-    Severity Low: names are tenant-scoped, set only by a tenant admin, and carry no authority;
-    the harm is a blank or padded agent name shown to an approver in the M7 console. Suggested
-    rule: reject `Default_Ignorable_Code_Point` and U+2800 at the edges and require at least one
-    visible character. Not a defect against the current text, which allows inner invisible
-    characters by design (a zero-width joiner in an emoji), so two names can still look
-    identical (`buyer` and `buy` + U+200B + `er`); that is accepted risk until the console shows
-    names next to agent IDs.
+  - QA-M1-04-1 (High): fixed for the API process by M1-05 and verified by QA (2026-12-17,
+    strict xfail removed; process-level test added). The CLI part follows with M1-17, which
+    creates the CLI.
+- Closed by M1-22 QA verification (2026-12-17): QA-M1-04-4. Every Unicode 15.0
+  `Default_Ignorable_Code_Point` character and U+2800 is refused at either edge of a name
+  (checked against an independent transcription of DerivedCoreProperties.txt; a test fails
+  when Python's Unicode version changes). Inner invisible characters stay allowed by design
+  (a zero-width joiner in an emoji), so two names can still look identical (`buyer` and
+  `buy` with U+200B before `er`); that is accepted risk until the console shows names next to
+  agent IDs.
+- M1-22 QA open items (`docs/TESTING.md` §4):
+  - QA-M1-22-1 (Low, strict xfail): a name made only of U+1D159 MUSICAL SYMBOL NULL NOTEHEAD
+    or U+16FE4 KHITAN SMALL SCRIPT FILLER is accepted and renders blank; neither is
+    default-ignorable. Same harm as QA-M1-04-4: a blank agent name in the M7 console. Private-use
+    (`Co`) and unassigned (`Cn`) names, which render as a box or nothing depending on the font,
+    remain an accepted observation.
+  - M1-22-O2 (Low, product decision): names ending in a variation selector or an emoji tag are
+    refused (`Bot` + U+2764 U+FE0F, subdivision flags, ideographic variation sequences in
+    Japanese names). Fails closed; no security impact.
+  - M1-22-O4 (integration): resolved by merge order — M1-05 (ADR-069 parts 1 and 2:
+    `accept_or_generate` and the event records refuse `agp_`) landed before M1-22's database
+    backstop on `m1/identity`.
 - Closed by M1-04 QA re-verification (2026-12-17): QA-M1-04-2 (lone-surrogate name was a 500;
   bidi controls and Hangul fillers are now rejected anywhere), QA-M1-04-3 (re-hash on use
   deadlocked with a concurrent rotation or revocation; the cause was the foreign-key re-check
@@ -122,11 +144,22 @@ ADR numbers refer to `DECISIONS.md`.
   `security_events` holds a secret, token, hash or presented credential in the tested paths;
   tenant-less failures cannot be `auth.rejected`; the counter is incremented before the insert
   and its labels are only the 18 catalogue reasons; the insert takes no identity row lock
-  (ADR-063). M1-05 (2026-12-17, awaiting QA) addresses QA-M1-18-5 (the request path is
-  re-encoded by `normalise_request_path` and R1–R3 are counted before the record is built),
-  QA-M1-18-4 (ADR-069 (1) and (2); the database backstop is M1-22) and QA-M1-18-2 (type checks
-  on `id`, `credential_id`, `reason`, `principal_type`; `hide_parameters=True` on the app
-  engine). QA-M1-18-1 and -3 remain open. Listed as found:
+  (ADR-063). M1-05 fixes, verified by QA on 2026-12-17 (strict xfails removed, mutation-proven):
+  QA-M1-18-5 (the request path is re-encoded by `normalise_request_path` and R1–R3 are counted
+  before the record is built; 16 hostile segments × R1/R3/R4 through a real uvicorn),
+  QA-M1-18-4 (ADR-069 (1) and (2), any letter case; the database backstop is M1-22) and
+  QA-M1-18-2 (type checks on `id`, `credential_id`, `reason`, `principal_type`;
+  `hide_parameters=True` on the app engine, asserted on a real `IntegrityError`). ADR-068
+  verified through uvicorn with `main()`'s arguments: `X-Forwarded-For`, `Forwarded` and
+  `X-Real-IP` never change `client_address`. QA-M1-18-1 and -3 remain open. New from M1-05 QA:
+  - QA-M1-05-1 (Medium, strict xfail): `request_path` keeps the path's content, so a whole
+    `agp_<id>_<secret>` a client puts in the URL path (a segment, or after `%3F`, any case)
+    is stored in `security_events`, against API_SPEC §3.5 ("No row ever contains a secret …").
+    The log pipeline already redacts the same value. Suggested fix, by analogy with ADR-069:
+    redact an `agp_` run (case-insensitive) in `normalise_request_path`; needs an
+    `architect` decision because DATA_MODEL §3.7 now describes storing the path's content.
+
+  Listed as found:
   - QA-M1-18-5 (Medium, for M1-05, no xfail possible until the HTTP dependency exists):
     ASGI servers percent-decode the path (`uvicorn`: `unquote(raw_path)`), so a client can put
     `?` (`%3F`) or a control character (`%00`, `%0A`, `%7F`) into `scope["path"]`, and
@@ -156,10 +189,30 @@ ADR numbers refer to `DECISIONS.md`.
     `request_path` pass the record and fail the insert. Not client-reachable through uvicorn
     paths (`%00` is refused by the record's control-character rule; `unquote` replaces invalid
     UTF-8 instead of producing surrogates); reachable through a verified JWT `sub` or `iss`
-    containing `\u0000` or an unpaired `\ud800` escape.
+    containing `\u0000` or an unpaired `\ud800` escape. **JWT path closed by M1-16** (QA
+    2026-12-17, uncommitted tree on `4fd0797`): `VerifiedHumanToken` and `HumanPrincipal`
+    refuse such values on construction, the verifier returns `jwt_claims` for a signed `sub`
+    with NUL, C0, C1, DEL or a lone surrogate before any query, and a signed `iss` with any of
+    them can never equal the configured issuer (itself checked at startup). Every character the
+    verifier still admits in `sub` (U+00AD, U+200B, U+2028, U+2029, U+FEFF, U+FFFE) was inserted
+    into `human_principals` under the pinned image's `en_US.utf8` ctype
+    (`tests/integration/test_human_authentication_qa.py`). The record-level defect stays open
+    (strict xfail) for any other caller of `SecurityEventRecord`.
   - Observations: the per-reason column table (DATA_MODEL §11.2) is enforced in Python only;
     no database `CHECK` backs it. `request_path` keeps the path's content by design (re-encoded
     since M1-05, so C1 / bidi-override characters are stored as `%XX` escapes), so a credential
-    a client puts in a URL path is still stored.
+    a client puts in a URL path is still stored (now tracked as QA-M1-05-1).
+- M1-16 QA (2026-12-17, uncommitted tree on `4fd0797`), human JWT verification beneath HTTP.
+  No defect found. Carry-overs for the wiring after M1-05:
+  - `human_token_verifier_from_settings` refuses a hosted start with no key. Wired (dev,
+    awaiting QA): `apps.api.main.build_app` calls it at startup, and
+    `AuthenticateAgentRequest` maps `AuthenticationUnavailableError` and any exception from
+    `AuthenticateHuman` to `503`, never to a principal.
+  - Observations, no spec rule broken: there is no maximum token lifetime (an IdP-signed
+    `exp` 10^300 is accepted; DATA_MODEL §6 sets none); one token has several accepted string
+    forms (unused low bits in the last base64url character, and ECDSA high-`s`), so anything
+    later keyed on the token string (a replay cache, a rate-limit key) must key on the
+    principal instead; `sub` may contain U+2028/U+2029, U+200B, U+00AD and U+FEFF, which are
+    storable but can render oddly where a subject is displayed (M7 console).
 - T-21 residual risk: the MVP broker has no client authentication. Acceptable only while it is
   reachable on the internal Compose network alone; revisit before hosting (M9).

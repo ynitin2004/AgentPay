@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from fastapi import FastAPI
 
 from agentpay.application.authenticate_agent import AuthenticateAgent
+from agentpay.application.authenticate_human import AuthenticateHuman
 from agentpay.application.authenticate_request import AuthenticateAgentRequest
 from agentpay.application.authentication_rejections import AuthenticationRejections
 from agentpay.application.create_tenant import CreateTenant
@@ -21,6 +22,7 @@ from agentpay.application.ports import (
     AuthenticationUnavailableCause,
     AuthenticationUnavailableCounter,
     CredentialKeyring,
+    HumanTokenVerifier,
     RejectionRecordFailureCounter,
     RejectionRecordTable,
     SecurityEventCounter,
@@ -39,7 +41,7 @@ from agentpay.infrastructure.readiness import (
     ReadinessCheck,
     ReadinessReport,
     check_readiness,
-    tcp_readiness_checks,
+    dependency_readiness_checks,
 )
 from agentpay.infrastructure.settings import Settings
 from agentpay.observability.metrics import AuthenticationMetrics
@@ -47,6 +49,7 @@ from apps.api.auth import AgentAuthentication, AgentAuthServices, HumanAccess
 from apps.api.errors import install_error_handlers
 from apps.api.health import ReadinessProbe, health_router
 from apps.api.middleware import RequestContextMiddleware
+from apps.api.request_size import RequestBodyLimitMiddleware
 from apps.api.routers.agents import agents_router
 from apps.api.routers.tenants import tenants_router
 from apps.api.services import IdentityAdminServices
@@ -76,16 +79,22 @@ def agent_auth_services(
     *,
     unavailable: AuthenticationUnavailableCounter,
     record_failures: RejectionRecordFailureCounter,
+    human_verifier: HumanTokenVerifier,
 ) -> AgentAuthServices:
-    """Wire agent authentication (DATA_MODEL §9.6) and post-authentication rejections (§9.8)."""
+    """Wire request authentication, agents and humans (DATA_MODEL §9.6, §9.7), and
+    post-authentication rejections (§9.8). ``human_verifier`` comes from
+    ``human_token_verifier_from_settings``, which the process entrypoint calls at startup."""
     clock = SystemClock()
     ids = UuidV7Generator()
     rejections = AuthenticationRejections(uow_factory, clock, ids, counter, record_failures)
     return AgentAuthServices(
         authenticate=AuthenticateAgentRequest(
-            AuthenticateAgent(uow_factory, clock, keyring, rejections), rejections, unavailable
+            AuthenticateAgent(uow_factory, clock, keyring, rejections),
+            rejections,
+            unavailable,
+            human=AuthenticateHuman(uow_factory, human_verifier),
         ),
-        record_rejection=RecordRejection(uow_factory, clock, ids, record_failures),
+        record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
     )
 
 
@@ -93,6 +102,7 @@ def identity_admin_services(
     uow_factory: UnitOfWorkFactory,
     keyring: CredentialKeyring,
     record_failures: RejectionRecordFailureCounter,
+    counter: SecurityEventCounter,
 ) -> IdentityAdminServices:
     """Wire the tenant and agent administration use cases (DATA_MODEL §9.1-§9.5, §9.9)."""
     clock = SystemClock()
@@ -106,7 +116,7 @@ def identity_admin_services(
         update_agent=UpdateAgent(uow_factory, clock, ids),
         rotate_credential=RotateCredential(uow_factory, clock, ids, secrets, keyring),
         revoke_agent=RevokeAgent(uow_factory, clock, ids),
-        record_rejection=RecordRejection(uow_factory, clock, ids, record_failures),
+        record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
     )
 
 
@@ -116,26 +126,29 @@ def create_app(
     agent_auth: AgentAuthServices | None = None,
     identity_admin: IdentityAdminServices | None = None,
 ) -> FastAPI:
-    """Build the API. ``readiness_checks`` defaults to TCP checks of the configured dependencies.
+    """Build the API. ``readiness_checks`` defaults to ``dependency_readiness_checks``.
 
     ``agent_auth`` is what every endpoint authenticates with; without it they answer
     ``503 authentication_unavailable`` (fail closed). The human-only endpoints also need
     ``identity_admin`` and fail closed the same way without it. The process entrypoint always
-    supplies both. ``app.state.human_access`` is the ``HumanAccess`` whose dependencies the
-    routes use: the one seam where a test substitutes an authorised human.
+    supplies both.
 
     Raises ``ValueError`` if ``readiness_checks`` is empty: ``/readyz`` must check at least one
     dependency, or it would report ready with nothing verified.
     """
-    checks = tcp_readiness_checks(settings) if readiness_checks is None else readiness_checks
+    checks = dependency_readiness_checks(settings) if readiness_checks is None else readiness_checks
     if not checks:
         raise ValueError("the API needs at least one readiness check")
     app = FastAPI(title="AgentPay Gateway API", version="0.0.0")
     install_error_handlers(app)
+    # Added first, so it runs inside RequestContextMiddleware and its 413 carries the
+    # correlation ID.
+    app.add_middleware(
+        RequestBodyLimitMiddleware, max_bytes=settings.max_request_body_bytes, router=app.router
+    )
     app.add_middleware(RequestContextMiddleware)
     app.include_router(health_router(readiness_probe(checks, settings.readiness_timeout_seconds)))
     human_access = HumanAccess(agent_auth if identity_admin is not None else None)
-    app.state.human_access = human_access
     app.include_router(tenants_router(human_access.platform_admin, identity_admin))
     app.include_router(
         agents_router(

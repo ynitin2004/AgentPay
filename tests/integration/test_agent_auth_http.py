@@ -37,6 +37,7 @@ from agentpay.infrastructure.credential_keyring import PepperKeyring
 from agentpay.infrastructure.db.engine import create_app_engine
 from agentpay.infrastructure.db.unit_of_work import sql_unit_of_work_factory
 from agentpay.infrastructure.ids import UuidV7Generator
+from agentpay.infrastructure.jwt_verifier import human_token_verifier_from_settings
 from agentpay.infrastructure.random_secrets import TokenSecretGenerator
 from agentpay.infrastructure.readiness import ReadinessCheck
 from agentpay.observability.metrics import SECURITY_EVENTS_METRIC, SecurityEventMetrics
@@ -68,6 +69,7 @@ def _app(postgres: PostgresInstance, engine: sa.Engine) -> tuple[FastAPI, Securi
         counter,
         unavailable=metrics.authentication_unavailable,
         record_failures=metrics.rejection_record_failures,
+        human_verifier=human_token_verifier_from_settings(postgres.settings(), SystemClock()),
     )
     app = create_app(
         postgres.settings(),

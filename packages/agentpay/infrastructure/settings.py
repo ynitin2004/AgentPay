@@ -6,6 +6,7 @@ Values may also come from a ``.env`` file in the current working directory (see
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
@@ -86,6 +87,9 @@ class Settings(BaseSettings):
     # Readiness must answer fast; a dependency slower than this is treated as unreachable.
     readiness_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
 
+    # Largest request body the API accepts, in bytes (API_SPEC §1.3, DATA_MODEL §13).
+    max_request_body_bytes: int = Field(default=65_536, ge=1)
+
     # Agent credential hash peppers (DATA_MODEL §5.4, §13). No defaults: a process that issues
     # or verifies credentials builds its keyring with
     # agentpay.infrastructure.credential_keyring.credential_keyring_from_settings, which refuses
@@ -95,6 +99,17 @@ class Settings(BaseSettings):
     # Comma-separated key_id:pepper pairs still accepted for verification during a rotation;
     # empty means none. Parsed and checked by credential_keyring_from_settings.
     credential_peppers_previous: SecretStr | None = None
+
+    # Human token verification (DATA_MODEL §6, §13; ADR-061). None of these is a secret: the
+    # API holds only a public key and can never mint a token. Unset key: local and test start
+    # and answer JWT requests with 503; hosted refuses to start. Checked by
+    # agentpay.infrastructure.jwt_verifier.human_token_verifier_from_settings.
+    human_jwt_public_key_file: Path | None = None
+    human_jwt_issuer: str | None = None
+    human_jwt_audience: str | None = None
+    # Widened only by an ADR.
+    human_jwt_algorithm: Literal["ES256"] = "ES256"
+    human_jwt_leeway_seconds: int = Field(default=30, ge=0, le=60)
 
     @field_validator("redpanda_bootstrap_servers")
     @classmethod

@@ -26,7 +26,13 @@ from agentpay.application.errors import (
     CredentialRotationConflictError,
     TenantNameConflictError,
 )
-from agentpay.application.repositories import AgentRow, CredentialRow, TenantRow
+from agentpay.application.repositories import (
+    AgentRow,
+    CredentialRow,
+    HumanAuthorityRow,
+    HumanPrincipalRow,
+    TenantRow,
+)
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
@@ -36,12 +42,23 @@ def _is_current(row: CredentialRow) -> bool:
     return row.revocation_reason is not RevocationReason.ROTATED
 
 
+@dataclass(frozen=True)
+class MembershipRow:
+    """A principal's ``tenant_memberships`` row, keyed by ``human_principal_id`` (one per human)."""
+
+    tenant_id: uuid.UUID
+    tenant_admin: bool
+    approver: bool
+
+
 @dataclass
 class IdentityState:
     agents: dict[uuid.UUID, AgentRow] = field(default_factory=dict)
     credentials: dict[uuid.UUID, CredentialRow] = field(default_factory=dict)
     audit: list[AuditRecord] = field(default_factory=list)
     security_events: list[SecurityEventRecord] = field(default_factory=list)
+    human_principals: dict[uuid.UUID, HumanPrincipalRow] = field(default_factory=dict)
+    memberships: dict[uuid.UUID, MembershipRow] = field(default_factory=dict)
     tenants: dict[uuid.UUID, TenantRow] = field(default_factory=dict)
 
     def copy(self) -> IdentityState:
@@ -50,6 +67,8 @@ class IdentityState:
             dict(self.credentials),
             list(self.audit),
             list(self.security_events),
+            dict(self.human_principals),
+            dict(self.memberships),
             dict(self.tenants),
         )
 
@@ -295,6 +314,24 @@ class FakeSecurityEvents:
         self._s.security_events.append(record)
 
 
+class FakeHumanPrincipals:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def find_for_authentication(self, issuer: str, subject: str) -> HumanAuthorityRow | None:
+        for row in self._s.human_principals.values():
+            if row.issuer == issuer and row.subject == subject:
+                membership = self._s.memberships.get(row.id)
+                return HumanAuthorityRow(
+                    human_principal_id=row.id,
+                    platform_admin=row.platform_admin,
+                    tenant_id=None if membership is None else membership.tenant_id,
+                    tenant_admin=membership is not None and membership.tenant_admin,
+                    approver=membership is not None and membership.approver,
+                )
+        return None
+
+
 class FakeUnitOfWork:
     def __init__(self, store: IdentityStore) -> None:
         self._store = store
@@ -302,6 +339,7 @@ class FakeUnitOfWork:
         self.tenants = FakeTenants(self._work)
         self.agents = FakeAgents(self._work)
         self.credentials = FakeCredentials(self._work, store.credential_writes)
+        self.human_principals = FakeHumanPrincipals(self._work)
         self.audit_events = FakeAuditEvents(self._work)
         self.security_events = FakeSecurityEvents(self._work)
         self._committed = False

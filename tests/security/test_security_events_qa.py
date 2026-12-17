@@ -39,8 +39,23 @@ PRESENTED: str = _REVEALED
 HTTP: dict[str, Any] = {"request_method": "GET", "request_path": "/v1/agents/me"}
 TENANTLESS_FAILURES = sorted(r.value for r in AuthFailureReason if not r.possession_proven)
 
+# ADR-067, written out here rather than read from SECURITY_EVENT_COLUMNS, so a wrong production
+# table cannot make these fixtures agree with it.
+AGENT_VALUE_REASONS = frozenset(
+    {"malformed_credential", "unknown_credential", "secret_mismatch", "secret_unverifiable"}
+)
+NO_PRINCIPAL_REASONS = frozenset({"missing_authorization", "malformed_authorization"})
+
+
+def principal_for(reason: SecurityEventReason) -> ActorType | None:
+    if reason.value in NO_PRINCIPAL_REASONS:
+        return None
+    return ActorType.AGENT if reason.value in AGENT_VALUE_REASONS else ActorType.HUMAN
+
 
 def _record(**overrides: Any) -> SecurityEventRecord:
+    """A valid R4 record unless ``overrides`` change it. ``principal_type`` follows the reason
+    (ADR-067), so a test that expects a refusal fails only for the column it names."""
     base: dict[str, Any] = {
         "id": uuid.uuid4(),
         "created_at": NOW,
@@ -48,7 +63,23 @@ def _record(**overrides: Any) -> SecurityEventRecord:
         "correlation_id": "qa-1",
         "credential_id": CREDENTIAL_ID,
     } | HTTP
-    return SecurityEventRecord(**(base | overrides))
+    values = base | overrides
+    if "principal_type" not in overrides and isinstance(values["reason"], SecurityEventReason):
+        values["principal_type"] = principal_for(values["reason"])
+    return SecurityEventRecord(**values)
+
+
+def test_the_fixture_records_are_accepted() -> None:
+    """Control for every ``pytest.raises`` below: without an override the fixtures build, so a
+    refusal is caused by the overridden column and nothing else."""
+    assert _record().reason is SecurityEventReason.UNKNOWN_CREDENTIAL
+    human = _record(
+        reason=SecurityEventReason.INSUFFICIENT_ROLE,
+        credential_id=None,
+        human_issuer="https://issuer.example",
+        human_subject="s",
+    )
+    assert human.principal_type is ActorType.HUMAN
 
 
 def _metrics() -> tuple[SecurityEventMetrics, CollectorRegistry]:
@@ -93,21 +124,51 @@ def test_a_presented_credential_is_refused_by_the_constrained_text_columns(colum
         _record(**{column: PRESENTED})
 
 
-def test_the_correlation_pattern_admits_a_presented_credential() -> None:
-    """Control for the xfail below: the API pattern ``[A-Za-z0-9][A-Za-z0-9._:-]{0,127}``
-    contains ``_`` and ``-``, so all 84 characters of ``agp_<id>_<secret>`` match it."""
-    assert _record(correlation_id=PRESENTED).correlation_id == PRESENTED
+def test_the_correlation_pattern_admits_the_credential_shape_without_its_prefix() -> None:
+    """ADR-069 keeps the base pattern (``_`` and ``-`` allowed) and refuses only ``agp_``. The
+    84 characters of a presented credential with the prefix swapped are an ordinary ID, so the
+    refusal below is caused by the prefix, not by the pattern; ADR-069 accepts that a bare
+    secret without its prefix cannot be told apart."""
+    unprefixed = "xyz_" + PRESENTED[4:]
+    assert _record(correlation_id=unprefixed).correlation_id == unprefixed
+    assert _record(correlation_id=SECRET_TEXT).correlation_id == SECRET_TEXT
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-M1-18-4: a client-sent X-Correlation-ID holding a full agent credential passes "
-    "the API pattern and is stored as correlation_id, against API_SPEC §9 ('none carries a "
-    "secret, a JWT, or a full credential')",
+@pytest.mark.parametrize(
+    "correlation_id",
+    [
+        PRESENTED,
+        PRESENTED.upper(),
+        "Agp_" + PRESENTED[4:],
+        "req-" + PRESENTED,
+        "aGP_x",
+        "x.agp_",
+    ],
+    ids=["presented", "upper", "mixed", "wrapped", "short-mixed", "suffix"],
 )
-def test_a_presented_credential_is_refused_as_a_correlation_id() -> None:
-    with pytest.raises(ValueError):
-        _record(correlation_id=PRESENTED)
+def test_a_presented_credential_is_refused_as_a_correlation_id(correlation_id: str) -> None:
+    """QA-M1-18-4, fixed by ADR-069 (2): refused for its prefix, without echoing the value."""
+    with pytest.raises(ValueError, match="agent credential prefix") as refused:
+        _record(correlation_id=correlation_id)
+    assert SECRET_TEXT not in str(refused.value)
+    assert SECRET_TEXT.upper() not in str(refused.value)
+
+
+def test_an_audit_record_refuses_a_presented_credential_as_its_correlation_id() -> None:
+    """ADR-069 (2) for ``AuditRecord``: the same refusal as the security-event record."""
+    with pytest.raises(ValueError, match="agent credential prefix") as refused:
+        AuditRecord(
+            id=uuid.uuid4(),
+            tenant_id=uuid.uuid4(),
+            created_at=NOW,
+            actor=Actor.agent(uuid.uuid4()),
+            action=AuditAction.AUTH_REJECTED,
+            resource_type=None,
+            resource_id=None,
+            correlation_id=PRESENTED.upper(),
+            metadata={"reason": "credential_expired"},
+        )
+    assert SECRET_TEXT.upper() not in str(refused.value)
 
 
 def test_the_human_columns_refuse_a_value_longer_than_a_jwt_identifier() -> None:
@@ -120,12 +181,6 @@ def test_the_human_columns_refuse_a_value_longer_than_a_jwt_identifier() -> None
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-M1-18-2: id, credential_id and reason are not type-checked; a str (even a "
-    "presented credential), a Secret, or a plain-str reason is accepted and fails only at the "
-    "insert",
-)
 @pytest.mark.parametrize(
     "overrides",
     [
@@ -134,7 +189,9 @@ def test_the_human_columns_refuse_a_value_longer_than_a_jwt_identifier() -> None
         {"credential_id": str(CREDENTIAL_ID)},
         {"id": Secret("x")},
         {"id": "not-a-uuid"},
+        {"id": str(uuid.uuid4())},
         {"reason": "unknown_credential"},
+        {"principal_type": "agent"},
     ],
     ids=[
         "cred_str_presented",
@@ -142,12 +199,18 @@ def test_the_human_columns_refuse_a_value_longer_than_a_jwt_identifier() -> None
         "cred_uuid_text",
         "id_secret",
         "id_str",
+        "id_uuid_text",
         "reason_str",
+        "principal_str",
     ],
 )
 def test_identifier_and_reason_columns_are_type_checked(overrides: dict[str, Any]) -> None:
-    with pytest.raises((TypeError, ValueError)):
+    """QA-M1-18-2 (fixed in M1-05): refused as a ``TypeError`` naming the column, before any
+    value check, and the message never carries the value."""
+    (column,) = overrides
+    with pytest.raises(TypeError, match=rf"^{column} must be") as refused:
         _record(**overrides)
+    assert SECRET_TEXT not in str(refused.value)
 
 
 def test_a_presented_credential_never_shows_in_a_record_repr() -> None:
@@ -284,13 +347,28 @@ def test_an_uncountable_reason_stops_the_insert() -> None:
 
 
 def test_every_reason_has_a_column_rule_matching_its_principal() -> None:
-    """DATA_MODEL §11.2 names a principal type only for R3 (agent) and the JWT reasons
-    (human); a CLI reason never has request columns."""
+    """ADR-067 / DATA_MODEL §11.2: ``agent`` for the four ``agp_`` reasons, null only for R1
+    and R2, ``human`` for everything else; a CLI reason never has request columns."""
+    assert set(SECURITY_EVENT_COLUMNS) == set(SecurityEventReason)
+    assert {r.value for r in SecurityEventReason} >= AGENT_VALUE_REASONS | NO_PRINCIPAL_REASONS
     for reason, columns in SECURITY_EVENT_COLUMNS.items():
-        if reason is SecurityEventReason.MALFORMED_CREDENTIAL:
-            assert columns.principal_type is ActorType.AGENT
-        elif reason.value.startswith("jwt_"):
-            assert columns.principal_type is ActorType.HUMAN
-        else:
-            assert columns.principal_type is None
+        assert columns.principal_type is principal_for(reason), reason
         assert columns.request is (not reason.value.startswith("platform_admin_"))
+
+
+@pytest.mark.parametrize("reason", list(SecurityEventReason))
+def test_a_record_with_the_wrong_principal_type_is_refused(reason: SecurityEventReason) -> None:
+    """The table is enforced on the record, not only declared: every other value is refused."""
+    columns: dict[str, Any] = {"reason": reason, "credential_id": None}
+    if reason.value in {"unknown_credential", "secret_mismatch", "secret_unverifiable"}:
+        columns["credential_id"] = CREDENTIAL_ID
+    if principal_for(reason) is ActorType.HUMAN and not reason.value.startswith("jwt_"):
+        columns |= {"human_issuer": "https://issuer.example", "human_subject": "s"}
+    if reason.value.startswith("platform_admin_"):
+        columns |= {"request_method": None, "request_path": None}
+    assert _record(**columns).principal_type is principal_for(reason)  # control
+    for wrong in [None, ActorType.AGENT, ActorType.HUMAN]:
+        if wrong is principal_for(reason):
+            continue
+        with pytest.raises(ValueError, match="principal_type"):
+            _record(**columns, principal_type=wrong)
