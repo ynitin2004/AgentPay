@@ -48,3 +48,35 @@ AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "
 """The only ``auth.rejected`` reasons: failures after possession was proven (DATA_MODEL §11.1).
 Every other authentication failure has no proven tenant and is a security event (ADR-058,
 ADR-059 (5)), so it cannot reach a tenant's audit even by mistake."""
+
+ACCESS_DENIED_REASONS = frozenset(
+    {"principal_type_not_allowed", "insufficient_role", "insufficient_scope"}
+)
+"""The only ``access.denied`` reasons: R12-R16 for a principal with a tenant (DATA_MODEL §11.1).
+QA-M1-18-3: a tenant-less authentication failure is refused here as it is by ``auth.rejected``."""
+
+SERVER_OWNED_FIELDS = frozenset(
+    {
+        "tenant_id",
+        "agent_id",
+        "id",
+        "status",
+        "created_at",
+        "updated_at",
+        "revoked_at",
+        "expires_at",
+        "last_used_at",
+        "credential_id",
+        "secret",
+        "credential_hash",
+        "scopes",
+        "role",
+        "roles",
+        "platform_admin",
+        "actor_type",
+        "actor_id",
+    }
+)
+"""API_SPEC §1.4: names a caller can never set, except where an endpoint allows one. The API
+answers them with ``422 forbidden_field``; ``request.rejected`` stores only names from this set
+(DATA_MODEL §9.8), so neither a value nor a caller-chosen name reaches the audit."""

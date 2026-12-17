@@ -14,6 +14,7 @@ from agentpay.infrastructure.db.repositories import (
     SqlAuditEventRepository,
     SqlCredentialRepository,
     SqlSecurityEventRepository,
+    SqlTenantRepository,
 )
 
 
@@ -27,6 +28,7 @@ class SqlUnitOfWork:
     def __init__(self, engine: sa.Engine) -> None:
         self._engine = engine
         self._connection: sa.Connection | None = None
+        self._tenants: SqlTenantRepository | None = None
         self._agents: SqlAgentRepository | None = None
         self._credentials: SqlCredentialRepository | None = None
         self._audit_events: SqlAuditEventRepository | None = None
@@ -44,6 +46,7 @@ class SqlUnitOfWork:
             connection.close()
             raise
         self._connection = connection
+        self._tenants = SqlTenantRepository(connection)
         self._agents = SqlAgentRepository(connection)
         self._credentials = SqlCredentialRepository(connection)
         self._audit_events = SqlAuditEventRepository(connection)
@@ -73,6 +76,12 @@ class SqlUnitOfWork:
         if self._connection is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._connection
+
+    @property
+    def tenants(self) -> SqlTenantRepository:
+        if self._tenants is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._tenants
 
     @property
     def agents(self) -> SqlAgentRepository:

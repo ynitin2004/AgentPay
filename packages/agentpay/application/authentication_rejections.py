@@ -8,8 +8,9 @@ the secret matched (R6-R8) is an ``auth.rejected`` row in the credential's tenan
 Two transaction shapes:
 
 - R1-R3 read nothing, so their event is the only write, in its own transaction. The ``401``
-  stands whatever happens to that write: a failure is logged at ERROR and the event has
-  already been counted (DATA_MODEL §9.6, "DB error").
+  stands whatever happens to that write: the event has already been counted, and a failed
+  write is logged at ERROR and then counted in ``agentpay_rejection_record_failures_total``
+  (DATA_MODEL §9.6, "DB error"; ADR-070).
 - R4-R8 and ``secret_unverifiable`` are added to the authentication transaction itself
   (``AuthenticateAgent``), which holds no business change; a database error there fails the
   whole authentication closed (``503``).
@@ -23,7 +24,13 @@ from datetime import datetime
 
 from agentpay.application.context import RequestOrigin
 from agentpay.application.errors import InvariantViolationError
-from agentpay.application.ports import Clock, IdGenerator, SecurityEventCounter
+from agentpay.application.ports import (
+    Clock,
+    IdGenerator,
+    RejectionRecordFailureCounter,
+    RejectionRecordTable,
+    SecurityEventCounter,
+)
 from agentpay.application.security_events import count_then_record
 from agentpay.application.unit_of_work import UnitOfWork, UnitOfWorkFactory
 from agentpay.audit.actions import AuditAction, ResourceType
@@ -46,11 +53,13 @@ class AuthenticationRejections:
         clock: Clock,
         ids: IdGenerator,
         counter: SecurityEventCounter,
+        record_failures: RejectionRecordFailureCounter,
     ) -> None:
         self._uow_factory = uow_factory
         self._clock = clock
         self._ids = ids
         self._counter = counter
+        self._record_failures = record_failures
 
     def record_without_read(self, reason: SecurityEventReason, origin: RequestOrigin) -> None:
         """R1-R3: count the event, then write it in its own transaction. Only an uncountable
@@ -65,6 +74,7 @@ class AuthenticationRejections:
         except Exception:
             # The rejection is already the safe outcome.
             logger.exception("security_event.not_recorded", extra={"reason": reason.value})
+            self._record_failures.increment(RejectionRecordTable.SECURITY_EVENTS)
 
     def add_to(
         self,

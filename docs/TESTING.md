@@ -284,7 +284,7 @@ build the record the way M1-05 will, from an `AuthenticateAgent` rejection.
 | R5 on a real credential has no tenant and writes no audit row | `I::test_secret_mismatch_on_a_real_credential_stores_only_its_id` |
 | Each reason fills exactly the columns of DATA_MODEL §11.2 (required columns required, others refused, principal type fixed) and every reason round-trips through the schema checks | `U::test_a_column_the_reason_*`, `U::test_each_reason_*`, `I::test_every_reason_round_trips_through_the_database_checks`, `SQ::test_every_reason_has_a_column_rule_matching_its_principal` |
 | Tenant-less failures cannot be `auth.rejected` audit rows (every tenant-less `AuthFailureReason`, upper-case and padded spellings, non-text reasons); the `AuthFailureReason` enum itself is accepted | `U::test_a_tenantless_failure_cannot_become_an_audit_row`, `SQ::test_auth_rejected_*` |
-| Tenant-less failures cannot be audited under **any** action | **Not met**: `SQ::test_no_audit_action_accepts_a_tenantless_failure_reason` (strict xfail QA-M1-18-3) |
+| Tenant-less failures cannot be audited under **any** action | `SQ::test_no_audit_action_accepts_a_tenantless_failure_reason` (strict xfail QA-M1-18-3; XPASSes since M1-06 made `access.denied` accept only `principal_type_not_allowed`, `insufficient_role`, `insufficient_scope`; QA to retire the xfail) |
 | A `Secret` is refused by every text column and the human pair; a presented credential is refused as method and client address; human IDs over 255 characters are refused | `U::test_a_secret_cannot_be_put_in_a_text_column`, `SQ::test_a_secret_object_is_refused_*`, `SQ::test_a_presented_credential_is_refused_by_the_constrained_text_columns` |
 | No row carries a full credential through `correlation_id` | **Not met**: `SQ::test_a_presented_credential_is_refused_as_a_correlation_id` (strict xfail QA-M1-18-4); control `SQ::test_the_correlation_pattern_admits_a_presented_credential` |
 | `id`, `credential_id`, `reason` are type-checked, so a presented credential in `credential_id` never reaches the driver (whose error text quotes it) | **Not met**: `SQ::test_identifier_and_reason_columns_are_type_checked` (6), `IQ::test_a_presented_credential_in_credential_id_never_reaches_the_driver` (strict xfails QA-M1-18-2). Holding today: the uuid column keeps it out of every row (`IQ::test_a_mistyped_credential_id_never_lands_in_a_row`) and `scrub_text` redacts it from the driver message and SQLAlchemy's `[parameters: …]` (checked by hand, see QA-M1-18-2) |
@@ -325,6 +325,25 @@ decoded `?` or NUL reach the dependency.
 | ADR-068: `client_address` is the socket peer only (zone index dropped, non-IP null, forwarding headers ignored); uvicorn runs with `proxy_headers=False` | `UA::test_the_client_address_is_the_socket_peer_only`, `UR::test_an_ip_peer_*`, `UR::test_anything_else_is_no_address`, `US::test_uvicorn_runs_without_proxy_header_trust` |
 | ADR-069: an `agp_` correlation ID (any case) is replaced, never echoed, logged or stored, and both record types refuse it | `tests/unit/test_correlation.py::test_an_id_containing_agp_*`, `UA::test_a_credential_sent_as_the_correlation_id_*`, `IA::test_a_credential_in_the_correlation_header_*`, `tests/unit/test_security_events.py::test_a_correlation_id_containing_agp_*` |
 | QA-M1-04-1 / F-30: the API process refuses to start without a safe pepper (checked before the database password) | `US`, and the QA strict xfail `test_the_api_process_refuses_to_start_without_a_pepper` (now XPASS) |
+
+### M1 tenant and agent endpoints (M1-06) and failure counters (ADR-070)
+
+`UE` = `tests/unit/test_admin_endpoints.py` (the real app, in-memory fakes, a test human
+principal injected by overriding `app.state.human_access` until M1-16 wires human JWTs);
+`IE` = `tests/integration/test_admin_endpoints_http.py` (PostgreSQL as `agentpay_app`);
+`UP` = `tests/unit/test_post_authentication_rejections.py`; `UC` =
+`tests/unit/test_list_cursor.py`; `UT` = `tests/unit/test_create_tenant.py`; `UF` =
+`tests/unit/test_authentication_failure_counters.py`.
+
+| Guarantee | Test |
+| --- | --- |
+| Every route of API_SPEC §6.3–§6.9 succeeds with its status, body and `Location`, and writes its §9 audit action in the same transaction as the change (same `xmin`) | `UE`, `IE`, `UT` |
+| Check order: authentication, then 415, 400 `Idempotency-Key`, 422 `forbidden_field` (R18), 422 `validation_error` / 400 `invalid_cursor`, 404 (R17), 409 | `UE` |
+| Tenant comes from the principal only; another tenant's agent is a 404 identical to a missing one; non-canonical IDs are a 404 with `requested_id_valid: false` | `UE`, `IE` |
+| Human-only routes fail closed: no wiring → 503; a JWT → 503 until M1-16; an agent credential → 403 `principal_type_not_allowed` and an R12 `access.denied` row | `UE`, `IE` |
+| Keyset cursor (DATA_MODEL §9.9, ADR-065): strict decoding, reuse with another filter → 400, paging returns every agent once | `UC`, `UE` |
+| QA-M1-18-3: `access.denied` accepts only `principal_type_not_allowed`, `insufficient_role`, `insufficient_scope`; `forbidden_field` and `resource.not_found` metadata are checked | `UP` |
+| ADR-070: `agentpay_authentication_unavailable` counts exactly once per 503 with the right labels (DB error → `agent/error`, missing pepper → `agent/key_unavailable`, JWT → `human/verifier_unavailable`); `agentpay_rejection_record_failures` counts a failed R1–R3 (`security_events`) or `record_rejection` (`audit_events`) write while the original status is kept; label sets are closed and pre-initialised; all three counters share one registry | `UF`, `UP` |
 
 ### Known defects held as strict xfails
 

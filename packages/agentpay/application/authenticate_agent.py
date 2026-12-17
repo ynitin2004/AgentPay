@@ -31,9 +31,10 @@ from dataclasses import dataclass
 from agentpay.application.authentication_rejections import AuthenticationRejections
 from agentpay.application.context import RequestOrigin
 from agentpay.application.errors import AuthenticationUnavailableError
-from agentpay.application.ports import Clock, CredentialKeyring
+from agentpay.application.ports import AuthenticationUnavailableCause, Clock, CredentialKeyring
 from agentpay.application.unit_of_work import UnitOfWork, UnitOfWorkFactory
 from agentpay.audit.records import SecurityEventReason
+from agentpay.domain.principals import ActorType
 from agentpay.domain.secret import Secret
 from agentpay.identity.credentials import (
     CredentialCheck,
@@ -100,7 +101,9 @@ class AuthenticateAgent:
                 exc_info=True,
                 extra={"credential_id": str(credential.credential_id)},
             )
-            raise AuthenticationUnavailableError() from error
+            raise AuthenticationUnavailableError(
+                principal_type=ActorType.AGENT, cause=AuthenticationUnavailableCause.ERROR
+            ) from error
 
     def _recorder(self, origin: RequestOrigin | None) -> AuthenticationRejections | None:
         if origin is not None and self._rejections is None:
@@ -151,7 +154,10 @@ class AuthenticateAgent:
                     "credential.key_unavailable",
                     extra={"credential_id": str(credential_id), "hash_key_id": stored.hash_key_id},
                 )
-                raise AuthenticationUnavailableError()
+                raise AuthenticationUnavailableError(
+                    principal_type=ActorType.AGENT,
+                    cause=AuthenticationUnavailableCause.KEY_UNAVAILABLE,
+                )
             if check is not CredentialCheck.ACCEPTED:
                 reason = REJECTION_FOR_CHECK[check]
                 if reason.possession_proven:

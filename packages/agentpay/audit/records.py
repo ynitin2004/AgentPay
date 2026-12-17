@@ -17,8 +17,10 @@ from typing import Any
 from urllib.parse import quote
 
 from agentpay.audit.actions import (
+    ACCESS_DENIED_REASONS,
     AUTH_REJECTED_REASONS,
     METADATA_KEYS,
+    SERVER_OWNED_FIELDS,
     AuditAction,
     ResourceType,
 )
@@ -125,6 +127,41 @@ class AuditRecord:
             raise ValueError(
                 f"auth.rejected records only {sorted(AUTH_REJECTED_REASONS)}; a failure without "
                 "proven possession is a security event"
+            )
+        if self.action is AuditAction.ACCESS_DENIED:
+            self._check_access_denied_reason()
+        if self.action is AuditAction.REQUEST_REJECTED:
+            self._check_forbidden_fields()
+        if self.action is AuditAction.RESOURCE_NOT_FOUND:
+            self._check_not_found_resource()
+
+    def _check_access_denied_reason(self) -> None:
+        reason = self.metadata.get("reason")
+        if not isinstance(reason, str) or reason not in ACCESS_DENIED_REASONS:
+            raise ValueError(
+                f"access.denied records only {sorted(ACCESS_DENIED_REASONS)}; an authentication "
+                "failure without a proven tenant is a security event"
+            )
+
+    def _check_forbidden_fields(self) -> None:
+        # Messages never echo the names: a refused one came from the caller.
+        fields = self.metadata.get("forbidden_fields")
+        if not isinstance(fields, list | tuple) or not fields:
+            raise ValueError("request.rejected needs a non-empty forbidden_fields list")
+        if any(not isinstance(name, str) or name not in SERVER_OWNED_FIELDS for name in fields):
+            raise ValueError("request.rejected records only server-owned field names")
+        if len(set(fields)) != len(fields):
+            raise ValueError("request.rejected records each field name once")
+
+    def _check_not_found_resource(self) -> None:
+        valid = self.metadata.get("requested_id_valid")
+        if not isinstance(valid, bool):
+            raise ValueError("resource.not_found needs requested_id_valid as a boolean")
+        named = self.resource_type is not None and self.resource_id is not None
+        unnamed = self.resource_type is None and self.resource_id is None
+        if (valid and not named) or (not valid and not unnamed):
+            raise ValueError(
+                "resource.not_found names its resource exactly when the requested ID is valid"
             )
 
 

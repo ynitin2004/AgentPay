@@ -1,4 +1,5 @@
-"""What the agent use cases return: the Agent representation of API_SPEC §6.7."""
+"""What the identity use cases return: the Tenant (API_SPEC §6.3) and Agent (§6.7)
+representations."""
 
 from __future__ import annotations
 
@@ -11,6 +12,17 @@ from agentpay.domain.secret import Secret
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import CredentialStatus, credential_status
 from agentpay.identity.scopes import Scope
+from agentpay.identity.tenants import TenantStatus
+
+
+@dataclass(frozen=True, slots=True)
+class TenantView:
+    """The ``201`` body of API_SPEC §6.3."""
+
+    tenant_id: uuid.UUID
+    name: str
+    status: TenantStatus
+    created_at: datetime
 
 
 @dataclass(frozen=True, slots=True)

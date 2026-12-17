@@ -148,7 +148,8 @@ ADR numbers refer to `DECISIONS.md`.
     (M6) would not be. The engine does not set `hide_parameters=True`, so any database error
     renders every bound value of the statement, including `credential_hash` on credential
     writes; worth setting before M1-05 logs database errors at ERROR.
-  - QA-M1-18-3 (Low, for M1-06): only `auth.rejected` checks its reason; `access.denied` accepts
+  - QA-M1-18-3 (Low, addressed in M1-06, awaiting QA): `AuditRecord` now limits `access.denied`
+    to `principal_type_not_allowed`, `insufficient_role`, `insufficient_scope`. Originally: only `auth.rejected` checks its reason; `access.denied` accepts
     the tenant-less failure reasons, so `record_rejection` could still write one into a
     tenant's audit.
   - QA-M1-18-1 (Low): NUL and lone surrogates in `human_issuer`, `human_subject`,

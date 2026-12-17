@@ -1,5 +1,6 @@
-"""FastAPI dependencies that authenticate agents and check their scopes (API_SPEC §1.6 steps 3
-and 5, §3.5; DATA_MODEL §9.6, §9.8).
+"""FastAPI dependencies that authenticate callers and check what they may call (API_SPEC §1.6
+steps 3 to 5, §3.5; DATA_MODEL §9.6, §9.8): agent endpoints and their scopes, and the
+human-only endpoints (``HumanAccess``).
 
 Every ``Authorization`` header value the request carried is passed on as received, so a
 second header (R2) cannot hide behind the first. The request columns of a rejection record are
@@ -16,7 +17,7 @@ method of the instance that builds it.
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 from fastapi import Depends, Request
 
@@ -24,7 +25,7 @@ from agentpay.application.authenticate_request import (
     AuthenticateAgentRequest,
     AuthenticationFailed,
 )
-from agentpay.application.context import RequestOrigin
+from agentpay.application.context import AdminContext, PlatformAdminContext, RequestOrigin
 from agentpay.application.errors import AuthenticationUnavailableError
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.audit.records import client_address_from_peer, normalise_request_path
@@ -150,3 +151,71 @@ class AgentAuthentication:
             )
 
         return scoped_agent
+
+
+HUMAN_ONLY = ("human",)
+"""``allowed_principal_types`` of every human endpoint (API_SPEC §2.2)."""
+_HUMAN_ONLY_DETAIL = "This endpoint is for human principals only."
+
+
+class HumanAccess:
+    """Dependencies for endpoints only humans may call: ``tenant_admin`` (the ``/v1/agents``
+    administration endpoints) and ``platform_admin`` (``POST /v1/tenants``), API_SPEC §4.2.
+
+    The ``Authorization`` header is classified and checked exactly as for agent endpoints, so
+    R1-R11 answer the same way here. An agent credential that authenticates is then refused
+    (R12: ``403 principal_type_not_allowed``, ``access.denied`` in the agent's tenant). A human
+    bearer value goes to the human verifier, which arrives with task M1-16; until then it
+    cannot be verified and the request fails closed with ``503 authentication_unavailable``
+    (DATA_MODEL §6, "Key missing"). M1-16 wires the verified human here: the role check (R14,
+    R15), the principal-type check on agent endpoints (R13), and the context built from the
+    server-side membership.
+
+    Each dependency yields the context its use case takes, so tests that need an authorised
+    human override it at this seam (``app.dependency_overrides``) and nowhere else.
+    """
+
+    def __init__(self, services: AgentAuthServices | None) -> None:
+        self._services = services
+
+    def tenant_admin(self, request: Request) -> AdminContext:
+        """A human with ``tenant_admin`` in its tenant, or a ``401`` / ``403`` / ``503``."""
+        self._refuse_until_humans_verify(request)
+
+    def platform_admin(self, request: Request) -> PlatformAdminContext:
+        """A human with the ``platform_admin`` flag, or a ``401`` / ``403`` / ``503``."""
+        self._refuse_until_humans_verify(request)
+
+    def _refuse_until_humans_verify(self, request: Request) -> NoReturn:
+        origin = request_origin(request)
+        if self._services is None:
+            raise _unavailable(origin)
+        try:
+            result = self._services.authenticate(_authorization_values(request), origin)
+        except AuthenticationUnavailableError:
+            raise _unavailable(origin) from None
+        if isinstance(result, AuthenticationFailed):
+            raise _unauthorized(result, origin)
+        self._services.record_rejection.principal_type_not_allowed(result, HUMAN_ONLY, origin)
+        raise ProblemError(
+            ProblemDetails(
+                code=ProblemCode.PRINCIPAL_TYPE_NOT_ALLOWED,
+                status=403,
+                detail=_HUMAN_ONLY_DETAIL,
+                correlation_id=origin.correlation_id,
+                extensions={"allowed_principal_types": list(HUMAN_ONLY)},
+            )
+        )
+
+
+def _unauthorized(result: AuthenticationFailed, origin: RequestOrigin) -> ProblemError:
+    code = ProblemCode(result.code)
+    return ProblemError(
+        ProblemDetails(
+            code=code,
+            status=401,
+            detail=_UNAUTHORIZED_DETAILS[code],
+            correlation_id=origin.correlation_id,
+        ),
+        headers={"WWW-Authenticate": WWW_AUTHENTICATE},
+    )

@@ -21,7 +21,12 @@ from agentpay.application.authenticate_agent import (
 from agentpay.application.authentication_rejections import AuthenticationRejections
 from agentpay.application.context import RequestOrigin
 from agentpay.application.errors import AuthenticationUnavailableError
+from agentpay.application.ports import (
+    AuthenticationUnavailableCause,
+    AuthenticationUnavailableCounter,
+)
 from agentpay.audit.records import SecurityEventReason
+from agentpay.domain.principals import ActorType
 from agentpay.identity.access import HeaderRejection, HumanBearer, classify_authorization
 from agentpay.identity.principals import AgentPrincipal
 
@@ -35,25 +40,39 @@ class AuthenticationFailed:
 
 class AuthenticateAgentRequest:
     def __init__(
-        self, authenticate_agent: AuthenticateAgent, rejections: AuthenticationRejections
+        self,
+        authenticate_agent: AuthenticateAgent,
+        rejections: AuthenticationRejections,
+        unavailable: AuthenticationUnavailableCounter,
     ) -> None:
         self._authenticate_agent = authenticate_agent
         self._rejections = rejections
+        self._unavailable = unavailable
 
     def __call__(
         self, authorization: Sequence[bytes], origin: RequestOrigin
     ) -> AgentPrincipal | AuthenticationFailed:
         """``authorization`` is every ``Authorization`` header value, as received.
 
-        Raises ``AuthenticationUnavailableError`` when verification cannot complete.
+        Raises ``AuthenticationUnavailableError`` when verification cannot complete, after
+        counting it once in ``agentpay_authentication_unavailable_total`` (ADR-070).
         """
         classified = classify_authorization(authorization)
         if isinstance(classified, HeaderRejection):
             self._rejections.record_without_read(SecurityEventReason(classified.value), origin)
             return AuthenticationFailed(classified.problem_code)
         if isinstance(classified, HumanBearer):
-            raise AuthenticationUnavailableError()
-        result = self._authenticate_agent(classified.value, origin)
+            unavailable = AuthenticationUnavailableError(
+                principal_type=ActorType.HUMAN,
+                cause=AuthenticationUnavailableCause.VERIFIER_UNAVAILABLE,
+            )
+            self._unavailable.increment(unavailable.principal_type, unavailable.cause)
+            raise unavailable
+        try:
+            result = self._authenticate_agent(classified.value, origin)
+        except AuthenticationUnavailableError as error:
+            self._unavailable.increment(error.principal_type, error.cause)
+            raise
         if isinstance(result, AgentAuthenticationRejected):
             return AuthenticationFailed(result.reason.problem_code)
         return result

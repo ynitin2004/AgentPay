@@ -1,11 +1,12 @@
 """In-memory Unit of Work and repositories for the identity use cases.
 
 They honour the protocols' contracts, including the error behaviour the SQL repositories get
-from database constraints (DATA_MODEL §12): a case-insensitive agent-name clash raises
-``AgentNameConflictError``; a second current credential or a reused ``replaces_credential_id``
-raises ``CredentialRotationConflictError``; a duplicate hash raises
-``CredentialHashCollisionError``. Work is applied to a copy and published only on ``commit``,
-so a use case that raises leaves the store unchanged, as a rolled-back transaction would.
+from database constraints (DATA_MODEL §12): a case-insensitive name clash raises
+``AgentNameConflictError`` or ``TenantNameConflictError``; a second current credential or a
+reused ``replaces_credential_id`` raises ``CredentialRotationConflictError``; a duplicate
+hash raises ``CredentialHashCollisionError``. Work is applied to a copy and published only on
+``commit``, so a use case that raises leaves the store unchanged, as a rolled-back transaction
+would.
 Row locks are not modelled: these tests are single-threaded, and the lock behaviour is proved
 against PostgreSQL in tests/integration/test_credentials.py.
 """
@@ -23,8 +24,9 @@ from agentpay.application.errors import (
     AgentNameConflictError,
     CredentialHashCollisionError,
     CredentialRotationConflictError,
+    TenantNameConflictError,
 )
-from agentpay.application.repositories import AgentRow, CredentialRow
+from agentpay.application.repositories import AgentRow, CredentialRow, TenantRow
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
@@ -40,6 +42,7 @@ class IdentityState:
     credentials: dict[uuid.UUID, CredentialRow] = field(default_factory=dict)
     audit: list[AuditRecord] = field(default_factory=list)
     security_events: list[SecurityEventRecord] = field(default_factory=list)
+    tenants: dict[uuid.UUID, TenantRow] = field(default_factory=dict)
 
     def copy(self) -> IdentityState:
         return IdentityState(
@@ -47,6 +50,7 @@ class IdentityState:
             dict(self.credentials),
             list(self.audit),
             list(self.security_events),
+            dict(self.tenants),
         )
 
 
@@ -60,6 +64,16 @@ class IdentityStore:
 
     def factory(self) -> FakeUnitOfWork:
         return FakeUnitOfWork(self)
+
+
+class FakeTenants:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, tenant: TenantRow) -> None:
+        if any(other.name.lower() == tenant.name.lower() for other in self._s.tenants.values()):
+            raise TenantNameConflictError()
+        self._s.tenants[tenant.id] = tenant
 
 
 class FakeAgents:
@@ -285,6 +299,7 @@ class FakeUnitOfWork:
     def __init__(self, store: IdentityStore) -> None:
         self._store = store
         self._work = store.state.copy()
+        self.tenants = FakeTenants(self._work)
         self.agents = FakeAgents(self._work)
         self.credentials = FakeCredentials(self._work, store.credential_writes)
         self.audit_events = FakeAuditEvents(self._work)

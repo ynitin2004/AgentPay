@@ -130,15 +130,21 @@ def verify_unknown_credential(key: Secret, credential_id: uuid.UUID, secret: Sec
     return False
 
 
-def credential_expires_at(created_at: datetime, days: int) -> datetime:
-    """``created_at`` plus whole 24-hour days, as ``agent_credentials_lifetime`` counts them."""
-    if created_at.tzinfo is None:
-        raise ValueError("created_at must carry a timezone")
+def validate_lifetime_days(days: object) -> int:
+    """``days`` if it is an integer from 1 to 365, else ``InvalidCredentialLifetimeError``."""
     if type(days) is not int or not MIN_LIFETIME_DAYS <= days <= MAX_LIFETIME_DAYS:
         raise InvalidCredentialLifetimeError(
             f"credential lifetime must be an integer from {MIN_LIFETIME_DAYS}"
             f" to {MAX_LIFETIME_DAYS} days"
         )
+    return days
+
+
+def credential_expires_at(created_at: datetime, days: int) -> datetime:
+    """``created_at`` plus whole 24-hour days, as ``agent_credentials_lifetime`` counts them."""
+    if created_at.tzinfo is None:
+        raise ValueError("created_at must carry a timezone")
+    validate_lifetime_days(days)
     try:
         return created_at + timedelta(hours=_HOURS_PER_DAY * days)
     except OverflowError:

@@ -17,6 +17,15 @@ from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.scopes import Scope
+from agentpay.identity.tenants import TenantStatus
+
+
+@dataclass(frozen=True, slots=True)
+class TenantRow:
+    id: uuid.UUID
+    name: str
+    status: TenantStatus
+    created_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +60,13 @@ class CredentialRow:
 
 AgentWithCredential = tuple[AgentRow, CredentialRow]
 """An agent and its current credential (the one not rotated out)."""
+
+
+class TenantRepository(Protocol):
+    def add(self, tenant: TenantRow) -> None:
+        """Insert. Raises ``TenantNameConflictError`` on a case-insensitive name clash. Insert
+        only: nothing updates or deletes a tenant in M1 (DATA_MODEL §4)."""
+        ...
 
 
 class AgentRepository(Protocol):

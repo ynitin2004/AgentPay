@@ -27,6 +27,7 @@ from agentpay.application.authenticate_agent import AuthenticateAgent
 from agentpay.application.authenticate_request import AuthenticateAgentRequest
 from agentpay.application.authentication_rejections import AuthenticationRejections
 from agentpay.application.context import AdminContext
+from agentpay.application.ports import AuthenticationUnavailableCause, RejectionRecordTable
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.application.register_agent import RegisterAgent
 from agentpay.application.revoke_agent import RevokeAgent
@@ -45,7 +46,12 @@ from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.infrastructure.random_secrets import TokenSecretGenerator
 from agentpay.infrastructure.readiness import ReadinessCheck
 from agentpay.infrastructure.settings import Settings
-from agentpay.observability.metrics import SECURITY_EVENTS_METRIC, SecurityEventMetrics
+from agentpay.observability.metrics import (
+    SECURITY_EVENTS_METRIC,
+    AuthenticationUnavailableMetrics,
+    RejectionRecordFailureMetrics,
+    SecurityEventMetrics,
+)
 from apps.api.app import create_app
 from apps.api.auth import AgentAuthentication, AgentAuthServices
 
@@ -68,8 +74,16 @@ class FakeClock:
 
 
 class RecordingCounter:
+    """The security-event counter, with the two ADR-070 counters on the same registry (their
+    behaviour is tested in test_authentication_failure_counters.py)."""
+
     def __init__(self) -> None:
-        self.metrics = SecurityEventMetrics(CollectorRegistry(), list(SecurityEventReason))
+        registry = CollectorRegistry()
+        self.metrics = SecurityEventMetrics(registry, list(SecurityEventReason))
+        self.unavailable = AuthenticationUnavailableMetrics(
+            registry, ["agent", "human"], list(AuthenticationUnavailableCause)
+        )
+        self.record_failures = RejectionRecordFailureMetrics(registry, list(RejectionRecordTable))
 
     def increment(self, reason: SecurityEventReason) -> None:
         self.metrics.increment(reason)
@@ -147,12 +161,12 @@ def _build(
     keyring = keyring or PepperKeyring("k1", KEY_1, {})
     ids = UuidV7Generator(time_ms=lambda: int(clock.now().timestamp() * 1000))
     factory: Callable[[], UnitOfWork] = uow_factory or store.factory
-    rejections = AuthenticationRejections(factory, clock, ids, counter)
+    rejections = AuthenticationRejections(factory, clock, ids, counter, counter.record_failures)
     services = AgentAuthServices(
         authenticate=AuthenticateAgentRequest(
-            AuthenticateAgent(factory, clock, keyring, rejections), rejections
+            AuthenticateAgent(factory, clock, keyring, rejections), rejections, counter.unavailable
         ),
-        record_rejection=RecordRejection(factory, clock, ids),
+        record_rejection=RecordRejection(factory, clock, ids, counter.record_failures),
     )
     app = create_app(
         Settings(environment="test"),
