@@ -86,6 +86,9 @@ class Settings(BaseSettings):
     # Readiness must answer fast; a dependency slower than this is treated as unreachable.
     readiness_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
 
+    # Largest request body the API accepts, in bytes (API_SPEC §1.3, DATA_MODEL §13).
+    max_request_body_bytes: int = Field(default=65_536, ge=1)
+
     # Agent credential hash peppers (DATA_MODEL §5.4, §13). No defaults: a process that issues
     # or verifies credentials builds its keyring with
     # agentpay.infrastructure.credential_keyring.credential_keyring_from_settings, which refuses

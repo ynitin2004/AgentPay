@@ -21,6 +21,7 @@ class ProblemCode(StrEnum):
     HTTP_ERROR = "http_error"
     INTERNAL_ERROR = "internal_error"
     SERVICE_NOT_READY = "service_not_ready"
+    PAYLOAD_TOO_LARGE = "payload_too_large"
 
 
 _TITLES: dict[ProblemCode, str] = {
@@ -30,6 +31,7 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.HTTP_ERROR: "HTTP error",
     ProblemCode.INTERNAL_ERROR: "Internal server error",
     ProblemCode.SERVICE_NOT_READY: "Service not ready",
+    ProblemCode.PAYLOAD_TOO_LARGE: "Payload too large",
 }
 
 
