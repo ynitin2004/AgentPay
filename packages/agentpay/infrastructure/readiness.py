@@ -1,15 +1,19 @@
 """Readiness checks for the dependencies a process needs before it can serve traffic.
 
-M0 checks plain TCP reachability. It proves the dependency is listening without adding a
-database, Redis, or Kafka client before any feature uses one.
+PostgreSQL is checked by logging in as the application role (M1-12, M0 QA D8): an open port
+says nothing about whether the API's own credentials work. Redis and Redpanda are still
+checked for TCP reachability only; no feature uses a client for them yet.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+
+import psycopg
 
 from agentpay.infrastructure.settings import Settings
 
@@ -55,9 +59,42 @@ async def tcp_connect_any(addresses: Sequence[tuple[str, int]]) -> None:
     raise last_error if last_error is not None else OSError("no addresses configured")
 
 
-def tcp_readiness_checks(settings: Settings) -> list[ReadinessCheck]:
+# libpq reads connect_timeout in whole seconds and treats anything below 2 as 2.
+_MIN_LIBPQ_CONNECT_TIMEOUT = 2
+
+
+def _log_in_as_application_role(settings: Settings) -> None:
+    # A fresh connection on every probe, never a pooled one: a pooled session would keep
+    # reporting ready after the application role's password was changed or the role removed.
+    # Raises MissingDatabaseCredentialError when no application password is configured.
+    arguments = settings.app_database_url().translate_connect_args(
+        username="user", database="dbname"
+    )
+    timeout = max(_MIN_LIBPQ_CONNECT_TIMEOUT, math.ceil(settings.readiness_timeout_seconds))
+    with psycopg.connect(
+        **arguments,
+        connect_timeout=timeout,
+        application_name="agentpay-readiness",
+        autocommit=True,
+    ):
+        pass
+
+
+def postgres_login_check(settings: Settings) -> ReadinessCheck:
+    """``postgres`` is ready only if the application role can log in to the configured database.
+
+    psycopg is synchronous here (ADR-066), so the login runs in a worker thread. libpq's own
+    connect timeout bounds that thread after ``check_readiness`` has stopped waiting for it.
+    """
+
     async def postgres() -> None:
-        await tcp_connect(settings.postgres_host, settings.postgres_port)
+        await asyncio.to_thread(_log_in_as_application_role, settings)
+
+    return ReadinessCheck("postgres", postgres)
+
+
+def dependency_readiness_checks(settings: Settings) -> list[ReadinessCheck]:
+    """The checks ``/readyz`` runs by default: PostgreSQL login, Redis and Redpanda TCP."""
 
     async def redis() -> None:
         await tcp_connect(settings.redis_host, settings.redis_port)
@@ -66,7 +103,7 @@ def tcp_readiness_checks(settings: Settings) -> list[ReadinessCheck]:
         await tcp_connect_any(settings.redpanda_brokers)
 
     return [
-        ReadinessCheck("postgres", postgres),
+        postgres_login_check(settings),
         ReadinessCheck("redis", redis),
         ReadinessCheck("redpanda", redpanda),
     ]

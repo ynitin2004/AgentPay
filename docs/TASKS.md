@@ -51,7 +51,7 @@ MVP is M0–M6 and ends with tag `v0.1.0`. M7–M9 start only after that.
 | [ ] M1-07 | QA | Security suite: expired, revoked, rotated, wrong scope, missing header, malformed, body-supplied `tenant_id`, cross-tenant read/write for every endpoint | All rejected; audit rows present |
 | [ ] M1-08 | QA | Log-capture test: no raw credential in logs or DB after a full flow | Passes |
 | [ ] M1-09 | QA | Rotation/revocation race test | One consistent outcome; no window where both old and new fail open |
-| [ ] M1-11 | DEV | Request-size limit on the API (G13) | Oversized payload returns 413 problem+json |
+| [x] M1-11 | DEV | Request-size limit on the API (G13) | Oversized payload returns 413 problem+json |
 | [ ] M1-12 | DEV | `/readyz` checks a real login as the application role and the migration head, not only TCP (M0 QA D8) | Wrong app password or unmigrated DB → 503 |
 | [x] M1-13 | DEV | Secrets cannot reach logs by construction: a `Secret` value type in `domain` (str/repr/format/JSON → `[REDACTED]`, explicit `reveal()`) used for raw credentials, grants, peppers and DB passwords; the formatter redacts any `Secret` at any depth, scrubs free-text patterns (libpq `password=`, `Authorization: Bearer`, `access_token=`, URL fragments) in values, messages and exception text; segment rules accept digit suffixes and common abbreviations (M0 QA D9; M1 QA N1–N4) | The 19 strict xfails in `tests/security/test_log_redaction.py` pass and are unmarked; log-capture test with a secret inside an exception |
 | [x] M1-14 | DEV | Baseline revokes PUBLIC EXECUTE on functions in schema `agentpay` by default (M0 QA D10) | Integration test: app role cannot execute a migrator function unless granted |

@@ -140,10 +140,11 @@ writing); set it locally when you are running a gate:
 | A database created after bootstrap gets PUBLIC's defaults (CONNECT, TEMPORARY) until bootstrap is re-run, which removes them | `test_db_roles.py::test_a_database_created_after_bootstrap_is_closed_by_re_running_it` |
 | Bootstrap is idempotent and refuses to run without passwords | `test_harness.py` |
 | `/readyz`: a live PostgreSQL is reachable; closed ports give 503 problem+json naming exactly them, without addresses or credentials | `test_readiness.py` |
+| `/readyz` logs in as `agentpay_app` (M1-12): a wrong, missing, or migrator password, or a database the role may not connect to, gives 503 naming `postgres`; the failure log line holds neither password nor driver message. Open (strict xfail): an unmigrated database still reports ready, because the migration-head check is not built. QA additions (role changed under a running API, no session left open): see "M1 request-size limit (M1-11) and readiness login (M1-12)" below | `test_readiness.py::test_a_wrong_application_password_makes_readyz_503`, `...::test_a_database_the_application_role_may_not_connect_to_makes_readyz_503`, `...::test_a_failed_login_logs_neither_password_nor_driver_message`, `...::test_an_unmigrated_database_makes_readyz_503` (xfail), `test_readiness_qa.py` |
 
-Redis and Redpanda containers are not started: readiness is TCP-only in M0, so a real
-listening PostgreSQL and a closed port cover both outcomes of every check. They join the
-harness when a feature uses a real client (rate limits in M6, outbox publishing in M6).
+Redis and Redpanda containers are not started: their readiness is TCP-only, so a closed port
+covers the failure outcome. They join the harness when a feature uses a real client (rate
+limits in M6, outbox publishing in M6).
 
 When the role tests were written (M0-12) they were run once against a deliberately broken
 database (bootstrap without the PUBLIC revoke; `agentpay_app` given CREATE on the schema,
@@ -453,6 +454,43 @@ taken before the first mutation:
 | C1: `AuthenticateHuman` adds `approver` whatever the row says | none of `U`/`UH` | `SQ::test_platform_admin_has_no_tenant_authority_and_tenant_admin_no_platform_authority` |
 | C2: `platform_admin = row.platform_admin or row.tenant_admin` | `UH::test_roles_and_tenant_come_from_the_membership_row` | `SQ::test_platform_admin_has_no_tenant_authority_*` |
 | C3 (repository, Docker): `tenant_admin = has_membership` (any member is admin) | not run against `I` | `IQ::test_a_role_change_applies_on_the_next_request` |
+
+### M1 request-size limit (M1-11) and readiness login (M1-12)
+
+`U` = `tests/unit/test_request_size_limit.py` (developer); `SO` =
+`tests/security/test_oversized_payload.py` (QA, ASGI level and a real uvicorn `h11` server on
+loopback, no Docker); `SR` = `tests/security/test_readiness_login_bounds.py` (QA, a loopback
+listener that accepts and never answers, no Docker); `R` = `tests/integration/test_readiness.py`
+(developer); `RQ` = `tests/integration/test_readiness_qa.py` (QA, Docker).
+
+| Guarantee | Test |
+| --- | --- |
+| Acceptance (M1-11): a body over the limit is `413 payload_too_large`, problem+json, `max_bytes` an integer, `Cache-Control: no-store`, `Connection: close`, correlation ID in body and header (a supplied one is echoed) | `U::test_a_declared_body_over_the_limit_*`, `SO::test_the_413_is_problem_json_no_store_close_with_the_correlation_id`, `SO::test_wire_declared_oversize_is_answered_before_the_body_is_sent` |
+| Exactly the limit passes intact, one byte more is refused, declared or streamed; a 256-byte limit counts 1-byte chunks | `U::test_a_body_of_exactly_the_limit_*`, `SO::test_exactly_the_limit_is_accepted_and_one_byte_more_is_refused`, `SO::test_many_one_byte_chunks_are_counted` |
+| A declared oversize (including 2^64, 10^30, 5,000 digits, leading zeros) is refused before one body message is read; over the wire the 413 arrives before the client sends the body | `SO::test_a_declared_oversize_is_refused_without_reading_any_body`, `SO::test_an_absurd_declared_length_is_413_without_reading` (4), `SO::test_wire_declared_oversize_*` |
+| A malformed, negative, signed, hex, exponent, empty, or full-width-digit `Content-Length`, a duplicated one (either order) or a comma list falls back to the bytes received; over the wire uvicorn answers duplicated and negative lengths with 400 and never serves them | `SO::test_a_malformed_declared_length_*` (8), `SO::test_duplicated_content_length_*` (3), `SO::test_wire_duplicated_*`, `SO::test_wire_negative_*` |
+| An understated length, a chunked body, and a trickled chunked body with no terminator are refused once the limit is crossed; reading stops at the first chunk past it (66 of 10,240 offered), and traced memory for a 16 MiB stream stays under 1 MiB | `U::test_a_content_length_that_understates_*`, `SO::test_an_understated_length_*`, `SO::test_reading_stops_at_the_first_chunk_past_the_limit`, `SO::test_memory_held_for_one_request_is_bounded_by_the_limit`, `SO::test_wire_chunked_oversize_is_413`, `SO::test_wire_trickled_oversize_*` |
+| Order (API_SPEC §1.6): unknown route → 404, wrong method → 405 (also `DELETE /readyz`), both without reading the body; oversize → 413 before authentication (the dependency never runs); a GET with an oversized body is 413 and runs no readiness probe | `U::test_an_unknown_route_*`, `U::test_a_wrong_method_*`, `U::test_the_size_check_runs_before_authentication`, `SO::test_unknown_route_and_wrong_method_win_over_size_and_read_nothing`, `SO::test_an_oversized_body_never_reaches_authentication`, `SO::test_a_get_with_an_oversized_body_*` |
+| After a 413 (and after a 404 with an unread body) the server closes; an unread body made of valid requests is never parsed as further requests; a keep-alive request of exactly the limit is followed by a second one on the same connection | `SO::test_wire_unread_body_is_not_parsed_as_a_second_request`, `SO::test_wire_404_with_an_oversized_body_*`, `SO::test_wire_keep_alive_survives_a_request_within_the_limit` |
+| Acceptance (M1-12, login part): a wrong, missing, or migrator password, a database the role may not connect to, a password changed under a ready API, `NOLOGIN`, and a revoked `CONNECT` each give 503 naming only `postgres`; restoring the role gives 200 again | `R::test_a_wrong_application_password_*`, `R::test_a_missing_*`, `R::test_the_migration_password_*`, `R::test_a_database_the_application_role_*`, `RQ::test_a_password_changed_under_a_ready_api_*`, `RQ::test_a_role_that_loses_login_*`, `RQ::test_a_role_that_loses_connect_*` |
+| A fresh login per probe: no `agentpay-readiness` session remains in `pg_stat_activity` after 25 sequential or 60 concurrent probes | `RQ::test_the_probe_holds_no_session_between_probes`, `RQ::test_many_concurrent_probes_leave_no_session_behind` |
+| A database that accepts TCP and never answers, and an unroutable host (192.0.2.1), give 503 within the probe timeout + 1 s; 20 repeated probes never hold 20 logins at once and none is left open 5 s later (libpq's 2 s floor ends them) | `SR::test_a_database_that_never_answers_*`, `SR::test_an_unroutable_host_*`, `SR::test_repeated_probes_against_a_hung_database_do_not_pile_up_logins` |
+| No password, driver message, address, or port in the response or any log record | `R::test_a_failed_login_logs_neither_*`, `R::test_readiness_failure_body_leaks_*`, `SR::test_a_failed_login_puts_no_password_or_address_*` |
+| Unmigrated database → 503 | **Not met**: `R::test_an_unmigrated_database_makes_readyz_503` (strict xfail; migration-head check awaits an architect decision, `alembic_version` is not readable by `agentpay_app`) |
+
+Mutation proof (M1-11/M1-12 QA, 2026-12-17, uncommitted tree on `4fd0797`). Each file was
+copied first, mutated with the editor, restored with the editor, and compared with the copy
+(SHA-256 and `cmp`):
+
+| Mutation | Failed (developer tests) | Failed (QA tests) |
+| --- | --- | --- |
+| A: declared length `>` → `>=` | `U` (2) | `SO` (2) |
+| B: bytes received `> max` → `> max + 1` | `U` (1) | `SO` (13) |
+| C: route match `is Match.FULL` → `is not Match.NONE` (405 loses to 413) | `U::test_a_wrong_method_*` | `SO::test_unknown_route_and_wrong_method_*` |
+| D: route check removed (404 and 405 lose to 413) | `U` (2) | `SO` (1) |
+| E: whole body buffered, size checked only at the end | none | `SO` (4): stop-reading, 1-byte chunks, memory bound, wire trickle |
+| F: libpq `connect_timeout` × 30 | none | `SR::test_repeated_probes_*` (20 logins open at once) |
+| G: one held connection reused across probes (a pool of one) | `R` not run against it | `RQ` (5) |
 
 ### Known defects held as strict xfails
 

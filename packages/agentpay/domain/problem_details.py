@@ -28,6 +28,7 @@ class ProblemCode(StrEnum):
     CREDENTIAL_REVOKED = "credential_revoked"
     AUTHENTICATION_UNAVAILABLE = "authentication_unavailable"
     INSUFFICIENT_SCOPE = "insufficient_scope"
+    PAYLOAD_TOO_LARGE = "payload_too_large"
 
 
 _TITLES: dict[ProblemCode, str] = {
@@ -43,6 +44,7 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.CREDENTIAL_REVOKED: "Credential revoked",
     ProblemCode.AUTHENTICATION_UNAVAILABLE: "Authentication unavailable",
     ProblemCode.INSUFFICIENT_SCOPE: "Insufficient scope",
+    ProblemCode.PAYLOAD_TOO_LARGE: "Payload too large",
 }
 
 
