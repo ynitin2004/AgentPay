@@ -3,7 +3,9 @@
 Order of checks, each failing closed to one ``HumanTokenRejectionReason``:
 
 1. Shape, before any parsing: ASCII text, at most 8,192 bytes, three base64url segments
-   (header and payload non-empty).
+   (header and payload non-empty). Header and payload JSON nested deeper than
+   ``MAX_JSON_NESTING`` is malformed, checked before any JSON parse (the header before PyJWT
+   sees the token).
 2. Header, unverified but used only to refuse: a JSON object whose ``alg`` is exactly
    ``ES256``, with no ``crit`` or ``b64`` (no token this API accepts uses either; refusing
    them keeps PyJWT's unencoded-payload path unreachable).
@@ -58,6 +60,9 @@ MAX_LEEWAY_SECONDS = 60
 REQUIRED_CLAIMS = ("exp", "iss", "aud", "sub")
 _TIME_CLAIMS = ("exp", "nbf", "iat")
 _UNSUPPORTED_HEADERS = frozenset({"crit", "b64"})
+# Header and claims of any token this API accepts are flat or one level deep; 16 leaves room
+# while keeping the check independent of the interpreter's recursion limit (API_SPEC §3.5 R9).
+MAX_JSON_NESTING = 16
 # The signature segment may be empty so that an unsigned ``alg: none`` token is reported as
 # ``jwt_algorithm``, which says what was attempted; an empty ES256 signature never verifies.
 _COMPACT_JWS = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*", re.ASCII)
@@ -79,12 +84,50 @@ class _Rejected(Exception):
         self.reason = reason
 
 
+def _exceeds_nesting(text: bytes) -> bool:
+    """True when ``[``/``{`` nesting outside JSON strings goes beyond ``MAX_JSON_NESTING``.
+
+    Checked before ``json.loads`` because whether CPython raises ``RecursionError`` on deep
+    nesting depends on the platform's stack, which would make the rejection reason (or
+    acceptance) platform-dependent. Unbalanced text is left for ``json.loads`` to refuse.
+    """
+    depth = 0
+    in_string = False
+    escaped = False
+    for byte in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif byte == 0x5C:  # backslash
+                escaped = True
+            elif byte == 0x22:  # quote
+                in_string = False
+        elif byte == 0x22:
+            in_string = True
+        elif byte in (0x5B, 0x7B):  # [ {
+            depth += 1
+            if depth > MAX_JSON_NESTING:
+                return True
+        elif byte in (0x5D, 0x7D):  # ] }
+            depth -= 1
+    return False
+
+
+def _loads_bounded(text: bytes) -> Any:
+    if _exceeds_nesting(text):
+        raise _Rejected(R.MALFORMED)
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        raise _Rejected(R.MALFORMED) from None
+
+
 def _b64url_json(segment: str) -> Any:
     try:
         raw = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
-        return json.loads(raw)
-    except (binascii.Error, ValueError, RecursionError):
+    except (binascii.Error, ValueError):
         raise _Rejected(R.MALFORMED) from None
+    return _loads_bounded(raw)
 
 
 def _is_numeric_date(value: object) -> bool:
@@ -165,10 +208,7 @@ class Es256TokenVerifier:
             # is logged: an exception message could quote part of the token.
             logger.error("human_jwt.verification_error", extra={"error_type": type(error).__name__})
             raise _Rejected(R.MALFORMED) from None
-        try:
-            claims = json.loads(decoded["payload"])
-        except (ValueError, RecursionError):
-            raise _Rejected(R.MALFORMED) from None
+        claims = _loads_bounded(decoded["payload"])
         if not isinstance(claims, dict):
             raise _Rejected(R.MALFORMED)
         return claims

@@ -129,8 +129,13 @@ def test_repeated_probes_against_a_hung_database_do_not_pile_up_logins(
 
         # Each abandoned login ends at libpq's connect timeout, so at most about
         # (connect timeout / probe interval) are in flight at once, never one per probe forever.
-        deadline = time.monotonic() + LIBPQ_FLOOR_SECONDS + 3
-        while black_hole.open_count() and time.monotonic() < deadline:
+        # Abandoned logins run in the event loop's bounded thread pool, so on a small machine
+        # some start only after earlier ones time out: wait for every probe's login to arrive,
+        # not just for the open count to touch zero between waves.
+        deadline = time.monotonic() + LIBPQ_FLOOR_SECONDS * 5 + 3
+        while (
+            black_hole.open_count() or black_hole.accepted < probes
+        ) and time.monotonic() < deadline:
             time.sleep(0.1)
         # Checked while the client (and its event loop's executor) is still alive: closing the
         # client waits for abandoned threads, which would hide a login that never times out.

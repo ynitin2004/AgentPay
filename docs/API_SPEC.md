@@ -313,6 +313,9 @@ in the URL path is replaced by `[REDACTED]` in the stored request path (ADR-072,
 | R17 | Resource ID that does not exist in the caller's tenant (other tenant's or nonexistent) | 404 | `not_found` | `audit_events` of the caller's tenant (`resource.not_found`, requested ID) |
 | R18 | Server-owned field in body or query (§1.4) | 422 | `forbidden_field` | `audit_events` of the caller's tenant (`request.rejected`, field names only), or `security_events` (`forbidden_field`, no field names) if the human has none (ADR-073, accepted 2026-12-17) |
 
+A JWT whose header or payload JSON nests arrays/objects more than 16 levels deep is refused as
+`jwt_malformed` (R9) before it is parsed, on every platform.
+
 Every `security_events` write also increments a counter metric labelled by reason (M1-18).
 
 ### 3.6 Cross-tenant access: 404, not 403

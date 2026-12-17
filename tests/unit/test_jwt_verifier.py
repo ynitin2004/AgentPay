@@ -37,6 +37,7 @@ from agentpay.identity.human_tokens import (
 )
 from agentpay.identity.principals import HumanPrincipal, Role
 from agentpay.infrastructure.jwt_verifier import (
+    MAX_JSON_NESTING,
     Es256TokenVerifier,
     HumanJwtConfigurationError,
     UnconfiguredTokenVerifier,
@@ -256,6 +257,85 @@ def test_a_payload_that_is_not_a_json_object_is_malformed(
 ) -> None:
     token = _es256_over(signing_key, {"alg": "ES256", "typ": "JWT"}, "[1, 2, 3]")
     assert _reason(verifier, token) is R.MALFORMED
+
+
+def _es256_raw(key: ec.EllipticCurvePrivateKey, header_json: str, payload_json: str) -> str:
+    """Sign exact header and payload texts, so nesting in either is under the test's control."""
+    from jwt.algorithms import ECAlgorithm
+
+    signing_input = _b64(header_json.encode("utf-8")) + "." + _b64(payload_json.encode("utf-8"))
+    signature = ECAlgorithm(ECAlgorithm.SHA256).sign(signing_input.encode("ascii"), key)
+    return signing_input + "." + _b64(signature)
+
+
+_HEADER = '{"alg": "ES256", "typ": "JWT"'
+
+
+def _with_extra(base_json: str, extra_json: str) -> str:
+    """Add ``"x": <extra_json>`` to a JSON object text whose closing brace is not yet written."""
+    return base_json + ', "x": ' + extra_json + "}"
+
+
+def _lists(depth: int) -> str:
+    """``depth`` nested arrays; inside an object member this nests ``depth + 1`` deep."""
+    return "[" * depth + "]" * depth
+
+
+_CLAIMS = json.dumps(_claims())[:-1]
+_LIMIT = MAX_JSON_NESTING
+_TEXT_ONLY = [
+    pytest.param(json.dumps("[" * 100 + "{" * 100), id="brackets-in-a-string"),
+    pytest.param(json.dumps('\\" ' + "[" * 100), id="escaped-quote-then-brackets"),
+    pytest.param(json.dumps("\\" + "[" * 100), id="escaped-backslash-then-brackets"),
+]
+
+
+def test_header_nesting_at_the_limit_is_accepted_and_one_more_is_malformed(
+    verifier: Es256TokenVerifier, signing_key: ec.EllipticCurvePrivateKey
+) -> None:
+    payload = json.dumps(_claims())
+    at_limit = _es256_raw(signing_key, _with_extra(_HEADER, _lists(_LIMIT - 1)), payload)
+    assert isinstance(_verify(verifier, at_limit), VerifiedHumanToken)
+    over = _es256_raw(signing_key, _with_extra(_HEADER, _lists(_LIMIT)), payload)
+    assert _reason(verifier, over) is R.MALFORMED
+
+
+def test_payload_nesting_at_the_limit_is_accepted_and_one_more_is_malformed(
+    verifier: Es256TokenVerifier, signing_key: ec.EllipticCurvePrivateKey
+) -> None:
+    header = _HEADER + "}"
+    at_limit = _es256_raw(signing_key, header, _with_extra(_CLAIMS, _lists(_LIMIT - 1)))
+    assert isinstance(_verify(verifier, at_limit), VerifiedHumanToken)
+    over = _es256_raw(signing_key, header, _with_extra(_CLAIMS, _lists(_LIMIT)))
+    assert _reason(verifier, over) is R.MALFORMED
+
+
+@pytest.mark.parametrize("text", _TEXT_ONLY)
+def test_brackets_inside_header_strings_do_not_count(
+    verifier: Es256TokenVerifier, signing_key: ec.EllipticCurvePrivateKey, text: str
+) -> None:
+    token = _es256_raw(signing_key, _with_extra(_HEADER, text), json.dumps(_claims()))
+    assert isinstance(_verify(verifier, token), VerifiedHumanToken)
+
+
+@pytest.mark.parametrize("text", _TEXT_ONLY)
+def test_brackets_inside_payload_strings_do_not_count(
+    verifier: Es256TokenVerifier, signing_key: ec.EllipticCurvePrivateKey, text: str
+) -> None:
+    token = _es256_raw(signing_key, _HEADER + "}", _with_extra(_CLAIMS, text))
+    assert isinstance(_verify(verifier, token), VerifiedHumanToken)
+
+
+def test_an_escaped_quote_does_not_end_the_string_for_the_depth_scan(
+    verifier: Es256TokenVerifier, signing_key: ec.EllipticCurvePrivateKey
+) -> None:
+    # If ``\"`` ended the string, the scan would see the real nesting that follows as being
+    # inside a string and miss it; the over-limit arrays must still be refused.
+    extra = '["\\"", ' + _lists(_LIMIT) + "]"
+    header = _es256_raw(signing_key, _with_extra(_HEADER, extra), json.dumps(_claims()))
+    assert _reason(verifier, header) is R.MALFORMED
+    payload = _es256_raw(signing_key, _HEADER + "}", _with_extra(_CLAIMS, extra))
+    assert _reason(verifier, payload) is R.MALFORMED
 
 
 def test_a_token_over_the_size_limit_is_refused_before_parsing(
