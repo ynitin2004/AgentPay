@@ -199,18 +199,11 @@ the defect is fixed, so the marker must then be removed. Current list:
 
 | Test | Defect |
 | --- | --- |
-| `tests/security/test_secret_and_text_scrubbing.py::test_scrub_text_handles_long_chains_of_pairs` | `scrub_text` recurses once per `name=value` pair whose value contains `=`; about 400 pairs (`a=a=a=...`, ~800 characters) raise `RecursionError`, which `StreamHandler.emit` re-raises out of the log call |
-| `tests/security/test_secret_and_text_scrubbing.py::test_a_crafted_path_is_answered_and_logged` | the same through the API: an unauthenticated `GET /a=a=a=...` (500 pairs) makes the access-log call raise; the exception escapes the app after the 404 and the request is not logged |
-| `tests/security/test_secret_and_text_scrubbing.py::test_scrub_text_is_fast_on_a_long_token_like_string` | the URL-userinfo pattern is unanchored, so scrubbing is quadratic in a long alphanumeric run (50,000 letters 2.3 s, 200,000 letters 33 s), on the synchronous logging path |
-| `tests/security/test_secret_and_text_scrubbing.py::test_secret_getstate_does_not_expose_the_value` | `Secret(raw).__getstate__()` returns `(None, {'_value': raw})` (Python 3.11+ `object.__getstate__` reads slots) |
-| `tests/security/test_secret_and_text_scrubbing.py::test_command_line_password_flags_are_scrubbed` | `--password S` and `--password=S` (a logged argv) keep the secret |
-| `tests/security/test_secret_and_text_scrubbing.py::test_header_and_yaml_style_lines_are_scrubbed` | unquoted `Name: value` lines (`password: S`, `X-Api-Key: S`) and cookie headers (`Cookie: sid=S`, `Set-Cookie: sid=S`) keep the secret |
-| `tests/security/test_secret_and_text_scrubbing.py::test_basic_credentials_outside_a_header_are_scrubbed` | `Basic <base64>` is scrubbed only after an `Authorization` header name |
+| `tests/security/test_secret_and_text_scrubbing.py::test_a_quoted_value_cut_by_the_cap_is_not_logged` | M1-21 QA: when the 100,000-character cap falls inside a quoted value with spaces (`password='aa S bb…'`), only the first word is redacted and the rest of the value up to the cut is logged |
+| `tests/security/test_secret_and_text_scrubbing.py::test_escaped_json_pairs_are_scrubbed` | M1-21 QA: escaped JSON (`{\"password\": \"S\"}`, `{\'password\': \'S\'}`), e.g. a response body quoted inside an error string, keeps the secret |
+| `tests/security/test_secret_and_text_scrubbing.py::test_header_style_pairs_inside_quoted_strings_are_scrubbed` | M1-21 QA: a `Name: value` pair inside a quoted string (`{"note": "password: S"}`) keeps the secret; rule 5i refuses a name preceded by a quote |
+| `tests/security/test_secret_and_text_scrubbing.py::test_percent_encoded_nested_query_secrets_are_scrubbed` | M1-21 QA: a percent-encoded query inside a query value (`?next=%2Fcb%3Ftoken%3DS`) is not decoded, so the token is logged |
 | `tests/integration/test_identity_schema_qa.py::test_lifetime_check_rejects_infinite_timestamps` (`infinity`, `-infinity`) | QA-M1-03-1: `agent_credentials_lifetime` accepts `created_at = expires_at = 'infinity'` (a credential that never expires) and `'-infinity'`, because `±infinity + interval` is `±infinity` and both bounds hold |
-
-On 2026-12-17 (M1-03 QA run) the seven `test_secret_and_text_scrubbing.py` entries above
-reported XPASS(strict) against the developer's uncommitted `secret.py` / `logging.py` work. They
-stay listed until that work is verified by QA and the markers are removed.
 
 Fixed and now asserted normally:
 
@@ -225,6 +218,12 @@ Fixed and now asserted normally:
   `pass1`), abbreviations (`privKey`, `ssh_key`, `pem`, `conn_str`), non-URL free text
   (libpq conninfo, `Authorization: Bearer` line, bare `access_token=`, `#access_token=`
   fragment), and dataclass / set / bytes values.
+- M1-21 QA verification (QA R1, R2, S1, T1-T3 from M1-13): `scrub_text` no longer recurses
+  (`a=a=a=…` and `GET /a=a=a=…` are logged normally), runs in linear time on pathological
+  input (21 shapes at 100,000 characters, each well under 1 s), and caps one string at
+  100,000 characters without logging part of a cut word; a log call never raises (minimal
+  line); `Secret.__getstate__` / `__reduce__` raise; `--password S` flags, unquoted
+  `Name: value` and cookie header lines, and `Basic <base64>` outside a header are scrubbed.
 
 ## 5. Rules
 

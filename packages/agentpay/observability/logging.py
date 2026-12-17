@@ -85,34 +85,71 @@ What is redacted, and where:
    b. ``Authorization`` / ``Proxy-Authorization`` followed by ``:`` or ``=`` keeps the header
       name and an auth scheme (``Bearer``, ``Basic``, ``Digest``, ...) and loses the credential;
    c. ``Bearer <token>`` anywhere (not directly after ``=``, so ``token_type=bearer`` stays)
-      loses the token;
+      loses the token. ``Basic <token>`` anywhere loses the token if it is base64-shaped: at
+      least 8 characters before any ``=`` padding, and padded, or containing a digit, ``+`` or
+      ``/``, or a lower-case letter later followed by an upper-case one. So ``Basic
+      dXNlcjpwYXNz`` is scrubbed and ``Basic checks passed`` or ``Basic Authentication`` is not;
    d. the userinfo of a ``scheme://user:pass@host`` URL becomes ``scheme://[REDACTED]@host``;
    e. a URL query or fragment parameter (after ``?``, ``&``, ``;`` or ``#``) is decided by
-      rule 4 on its name: ``?access_token=[REDACTED]&page=2``, ``#access_token=[REDACTED]``;
+      rule 4 on its name: ``?access_token=[REDACTED]&page=2``, ``#access_token=[REDACTED]``.
+      A redacted value runs to the next ``&``, ``;``, ``#`` or whitespace;
    f. a quoted ``"name": value`` / ``'name': value`` pair (JSON, a Python ``dict`` repr) is
       decided by rule 4 on its name; a quoted value keeps its quotes;
    g. a bare ``name=value`` pair (libpq conninfo, ``key=value`` log text, keyword-argument
-      reprs), with optional spaces around ``=``, is decided by rule 4 on its name. A quoted
-      value (``password='a b\\'c'``) is redacted up to its closing quote; an unquoted value
-      runs to the next whitespace, so trailing punctuation is redacted with it.
+      reprs), with optional spaces around ``=``, is decided by rule 4 on its name;
+   h. a command-line flag ``-name value``, ``--name value`` or ``--name=value`` is decided by
+      rule 4 on its name (``--password S``, ``--api-key=S``). A sensitive flag loses the next
+      word even when the flag takes no value: over-redaction, accepted;
+   i. a header or YAML line ``Name: value`` (unquoted name, optional spaces around ``:``, not
+      ``://``) is decided by rule 4 on its name (``password: S``, ``X-Api-Key: S``). A name
+      containing ``cookie`` (``Cookie``, ``Set-Cookie``) loses the rest of its line whatever
+      the cookie names inside are, so ``Cookie: sid=S`` is scrubbed.
+
+   In e-i a quoted value (``password='a b\\'c'``) is redacted up to its closing quote, and an
+   unquoted value runs to the next whitespace (``,``, ``}`` or ``]`` too in f), so trailing
+   punctuation is redacted with it. A value already in redacted form (``[REDACTED]``,
+   ``Bearer [REDACTED]``) is left as it is.
+
+   **How e-i scan.** Each rule makes one left-to-right pass over the text and never calls
+   itself. A redacted value is consumed. A pair whose name is kept is *not* consumed: the pass
+   continues right after its ``=`` or ``:``, so a pair inside a kept value is still found
+   (``x=password=S``, ``note='token=S'``, ``?next=/cb?token=S``).
+
+   **Bounded work.** Every pattern runs in time linear in the length of the text (anchored
+   starts, possessive quantifiers, no nested scans of the same span). At most
+   ``MAX_SCRUBBED_CHARS`` (100,000) characters of one string are scrubbed. The rest is not
+   logged: it becomes ``[REDACTED] (N more characters not logged)``. If the cut falls inside a
+   word, that whole word goes with the rest, so a secret split by the cut is not logged in
+   part.
 
    Known limits of rule 5: a secret in prose with no name in front of it, a nested structure
    inside a ``repr`` under an innocent key, and an unquoted value that contains whitespace are
    not recognised. That is why rule 1 exists and why secrets must travel as ``Secret``.
 
+6. **A log call never raises.** If anything goes wrong while a record is formatted, the line
+   written is a minimal record: ``timestamp`` (the record's, or the current time if that is
+   unusable), ``level``, ``logger``, ``correlation_id`` (only if it has the shape of a
+   correlation ID) and ``message`` ``"[log record could not be formatted]"``. Nothing from the
+   record's message, arguments, fields or exception is written in that case. A message whose
+   arguments do not fit its template is logged as the template followed by
+   ``[log arguments could not be formatted]``.
+
 Over-redaction is accepted where a name is ambiguous; a leaked credential is not. Every
-spelling the rule decides, in both directions, is pinned by ``tests/unit/test_logging.py``.
+spelling the rule decides, in both directions, is pinned by ``tests/unit/test_logging.py`` and
+``tests/unit/test_log_scrubbing_robustness.py``.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import enum
+import functools
 import json
 import logging
 import re
 import sys
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
@@ -120,6 +157,7 @@ from agentpay.domain.secret import REDACTED, Secret
 from agentpay.observability.correlation import current_correlation_id
 
 __all__ = [
+    "MAX_SCRUBBED_CHARS",
     "REDACTED",
     "JsonFormatter",
     "configure_logging",
@@ -128,6 +166,10 @@ __all__ = [
     "redact",
     "scrub_text",
 ]
+
+# Rule 5, bounded work. Large enough for a long traceback; a string longer than this in a log
+# line is a bug or an attack, and its tail is dropped rather than scanned or written raw.
+MAX_SCRUBBED_CHARS = 100_000
 
 # Rule 3a: matched anywhere in the compact (underscore-free) key.
 _SENSITIVE_FRAGMENTS = (
@@ -201,16 +243,20 @@ _SAFE_LAST_SEGMENTS = frozenset({"status", "at", "count", "decision", "provider"
 _URL_LAST_SEGMENTS = frozenset({"url", "uri"})
 _DIGITS = "0123456789"
 _MAX_DEPTH = 32
+# Names longer than this are decided without the cache, so the cache stays small.
+_MAX_CACHED_NAME = 64
 
 _CANONICAL_UUID = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
     r"|[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}"
 )
-_PLURAL_ACRONYM = re.compile(r"([A-Z]{2,})s(?![a-z])")
+# The look-behind makes each upper-case run one attempt, so a long run is not quadratic.
+_PLURAL_ACRONYM = re.compile(r"(?<![A-Z])([A-Z]{2,}+)s(?![a-z])")
 _UPPER_THEN_WORD = re.compile(r"(.)([A-Z][a-z]+)")
 _LOWER_THEN_UPPER = re.compile(r"([a-z0-9])([A-Z])")
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
-_URL_SHAPED = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.\-]*://|/)\S*")
+_URL_SHAPED = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.\-]*+://|/)\S*+")
+_URL_START = re.compile(r"/|[A-Za-z][A-Za-z0-9+.\-]*+://")
 
 # Rule 5a. The possessive `++` and the look-ahead keep an already-scrubbed credential as it is.
 _AGENT_CREDENTIAL = re.compile(r"agp_(?P<rest>[A-Za-z0-9_-]++)(?!\[REDACTED\])", re.IGNORECASE)
@@ -219,30 +265,57 @@ _AGENT_CREDENTIAL_PREFIX = re.compile(
 )
 # Rule 5b. The scheme is possessive so "Bearer" is never taken for the credential itself.
 _AUTHORIZATION_HEADER = re.compile(
-    r"\b(?P<head>(?:proxy[-_ ])?authorization[ \t]*[:=][ \t]*"
-    r"(?:(?:bearer|basic|digest|negotiate|ntlm|token|apikey)[ \t]+)?+)"
-    r"(?!agp_)[^\s,;\"']+",
+    r"\b(?P<head>(?:proxy[-_ ])?authorization[ \t]*+[:=][ \t]*+"
+    r"(?:(?:bearer|basic|digest|negotiate|ntlm|token|apikey)[ \t]++)?+)"
+    r"(?!agp_)[^\s,;\"']++",
     re.IGNORECASE,
 )
-# Rule 5c: RFC 6750 token68 characters.
+# Rule 5c: RFC 6750 / RFC 7235 token68 characters.
 _BEARER_TOKEN = re.compile(
-    r"(?<![=\w])(?P<head>bearer[ \t]+)(?!agp_)[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE
+    r"(?<![=\w])(?P<head>bearer[ \t]++)(?!agp_)[A-Za-z0-9\-._~+/]++=*+", re.IGNORECASE
 )
-# Rule 5d.
-_URL_USERINFO = re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)[^\s/?#]+@")
-# Rule 5e.
-_QUERY_PARAM = re.compile(r"([?&;#])([^=&;#?\s]+)=([^&;#\s]*)")
-# Rule 5f.
-_QUOTED_PAIR = re.compile(
-    r"(?P<head>(?P<kq>[\"'])(?P<name>[A-Za-z_][\w.\-]*)(?P=kq)[ \t]*:[ \t]*)"
-    r"(?:[bB]?(?P<vq>[\"'])(?P<qv>(?:\\.|(?!(?P=vq))[^\\])*)(?P=vq)"
-    r"|(?P<uv>(?![\[{(])[^\s,}\]]+))"
+_BASIC_CREDENTIAL = re.compile(
+    r"(?<![=\w])(?P<head>basic[ \t]++)(?P<token>[A-Za-z0-9\-._~+/]++)(?P<pad>=*+)",
+    re.IGNORECASE,
 )
-# Rule 5g. Names right after ?, &, ; or # are query parameters, handled by rule 5e.
-_BARE_PAIR = re.compile(
-    r"(?<![\w.\-?&;#])(?P<head>(?P<name>[A-Za-z_][\w.\-]*)[ \t]*=[ \t]*)"
-    r"(?:(?P<q>[\"'])(?P<qv>(?:\\.|(?!(?P=q))[^\\])*)(?P=q)|(?P<uv>\S+))"
+_BASE64_ONLY_CHARACTER = re.compile(r"[0-9+/]")
+_LOWER_CASE = re.compile(r"[a-z]")
+_UPPER_CASE = re.compile(r"[A-Z]")
+_MIN_BASIC_TOKEN = 8
+# Rule 5d. Anchored on the start of a run of scheme characters, so a long run is tried once
+# rather than from each of its letters; the authority runs to the next '/', '?', '#' or space.
+_URL_USERINFO = re.compile(
+    r"(?<![A-Za-z0-9+.\-])(?P<scheme>[A-Za-z0-9+.\-]*+)://(?P<authority>[^\s/?#]*+)"
 )
+_ASCII_LETTER = re.compile(r"[A-Za-z]")
+
+# Rules 5e-5i match only the head (separator, name, '=' or ':'); the value is read afterwards,
+# and only when the name needs it, so a kept pair's value is scanned once, by the same pass.
+_QUERY_HEAD = re.compile(r"[?&;#](?P<name>[^=&;#?\s]++)=")
+_QUOTED_HEAD = re.compile(r"(?P<kq>[\"'])(?P<name>[A-Za-z_][\w.\-]*+)(?P=kq)[ \t]*+:[ \t]*+")
+# Names right after ?, &, ; or # are query parameters (5e); after '-' they are flags (5h).
+_BARE_HEAD = re.compile(r"(?<![\w.\-?&;#])(?P<name>[A-Za-z_][\w.\-]*+)[ \t]*+=[ \t]*+")
+_FLAG_HEAD = re.compile(r"(?<![\w.\-])--?+(?P<name>[A-Za-z_][\w.\-]*+)(?:[ \t]*+=[ \t]*+|[ \t]++)")
+_HEADER_HEAD = re.compile(r"(?<![\w.\-\"'])(?P<name>[A-Za-z_][\w.\-]*+)[ \t]*+:(?!//)[ \t]*+")
+
+_SINGLE_QUOTED = re.compile(r"'(?:[^'\\]|\\.)*+'")
+_DOUBLE_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*+"')
+_UNQUOTED_VALUE = re.compile(r"\S++")
+_QUERY_VALUE = re.compile(r"[^&;#\s]*+")
+_JSON_UNQUOTED_VALUE = re.compile(r"(?![\[{(])[^\s,}\]]++")
+_REST_OF_LINE = re.compile(r"[^\r\n]++")
+_NON_SPACE_RUN = re.compile(r"\S*+")
+# What rules 5a-5c and earlier passes leave behind; a later pass does not redact it again.
+_ALREADY_REDACTED = re.compile(
+    r"(?:(?:bearer|basic|digest|negotiate|ntlm|token|apikey)[ \t]++(?:agp_[A-Za-z0-9_-]*+)?)?"
+    r"\[REDACTED\](?![^\s,;\"'&#)\]}])",
+    re.IGNORECASE,
+)
+
+_UNFORMATTABLE_RECORD = "[log record could not be formatted]"
+_LAST_RESORT_LINE = json.dumps({"message": _UNFORMATTABLE_RECORD})
+# Logger names, level names and correlation IDs written on the minimal line must look like one.
+_SAFE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 # Attributes every LogRecord carries; anything else on a record came from `extra=`.
 # uvicorn adds `color_message`, an ANSI-coloured duplicate of `message`.
@@ -251,6 +324,16 @@ _RECORD_ATTRIBUTES = frozenset(vars(logging.makeLogRecord({}))) | {
     "asctime",
     "color_message",
 }
+
+
+class _Verdict(enum.Enum):
+    """What rule 4 does with the value under a name."""
+
+    KEEP = enum.auto()  # keep it, redacting inside it
+    REDACT = enum.auto()
+    UUID = enum.auto()  # keep only a canonical UUID
+    UUID_LIST = enum.auto()  # keep only a list or tuple of canonical UUIDs
+    URL = enum.auto()  # keep only a URL-shaped string
 
 
 def normalise_key(key: str) -> str:
@@ -294,6 +377,32 @@ def _identifier_kind(segments: list[str]) -> str | None:
     return {"id": "one", "ids": "many"}.get(segments[-1])
 
 
+def _decide(key: str) -> _Verdict:
+    normalised = normalise_key(key)
+    if normalised in _TOKEN_COUNT_KEYS:
+        return _Verdict.KEEP
+    segments = normalised.split("_")
+    kind = _identifier_kind(segments)
+    if kind == "one":
+        return _Verdict.UUID
+    if kind == "many":
+        return _Verdict.UUID_LIST
+    if _is_sensitive_name(normalised):
+        if segments[-1].rstrip(_DIGITS) in _SAFE_LAST_SEGMENTS:
+            return _Verdict.KEEP
+        return _Verdict.REDACT
+    if segments[-1] in _URL_LAST_SEGMENTS:
+        return _Verdict.URL
+    return _Verdict.KEEP
+
+
+_decide_cached = functools.lru_cache(maxsize=2048)(_decide)
+
+
+def _verdict(key: str) -> _Verdict:
+    return _decide_cached(key) if len(key) <= _MAX_CACHED_NAME else _decide(key)
+
+
 def _is_secret_type(value: Any) -> bool:
     # pydantic SecretStr / SecretBytes are recognised by their accessor, so this module does
     # not import pydantic.
@@ -307,12 +416,7 @@ def _safe_str(value: Any) -> str:
         return f"<{type(value).__name__}: str() failed>"
 
 
-def _decide_text_pair(name: str, value: str) -> str | None:
-    """Replacement for a ``name``/``value`` pair found in text, or None to keep it (rule 4)."""
-    decided = _redact_entry(name, value, 0)
-    if decided == value:
-        return None
-    return decided if isinstance(decided, str) else REDACTED
+# ---- rule 5: free text ---------------------------------------------------------------------------
 
 
 def _scrub_agent_credential(match: re.Match[str]) -> str:
@@ -320,61 +424,148 @@ def _scrub_agent_credential(match: re.Match[str]) -> str:
     return f"agp_{prefix.group() if prefix else ''}{REDACTED}"
 
 
-def _scrub_query_param(match: re.Match[str]) -> str:
-    separator, name, value = match.groups()
-    replacement = _decide_text_pair(name, value)
-    return match.group(0) if replacement is None else f"{separator}{name}={replacement}"
-
-
-def _scrub_quoted_pair(match: re.Match[str]) -> str:
-    quote = match["vq"]
-    value = match["qv"] if quote is not None else match["uv"]
-    replacement = _decide_text_pair(match["name"], value)
-    if replacement is None:
+def _scrub_basic_credential(match: re.Match[str]) -> str:
+    token = match["token"]
+    if len(token) < _MIN_BASIC_TOKEN:
         return match.group(0)
-    if quote is not None:
-        return f"{match['head']}{quote}{replacement}{quote}"
-    return f"{match['head']}{replacement}"
+    lower = _LOWER_CASE.search(token)
+    base64_shaped = (
+        bool(match["pad"])
+        or _BASE64_ONLY_CHARACTER.search(token) is not None
+        or (lower is not None and _UPPER_CASE.search(token, lower.end()) is not None)
+    )
+    return match["head"] + REDACTED if base64_shaped else match.group(0)
 
 
-def _scrub_bare_pair(match: re.Match[str]) -> str:
-    value = match["qv"] if match["q"] is not None else match["uv"]
-    replacement = _decide_text_pair(match["name"], value)
-    return match.group(0) if replacement is None else f"{match['head']}{replacement}"
+def _scrub_userinfo(match: re.Match[str]) -> str:
+    authority = match["authority"]
+    at = authority.rfind("@")
+    if at <= 0 or _ASCII_LETTER.search(match["scheme"]) is None:
+        return match.group(0)
+    return f"{match['scheme']}://{REDACTED}{authority[at:]}"
+
+
+# A value reader gets the text, the position right after a head, and the head; it returns
+# (end of the value, start of its content, end of its content), or None if there is no value.
+_Span = tuple[int, int, int]
+_ValueReader = Callable[[str, int, re.Match[str]], _Span | None]
+
+
+def _read_quoted(text: str, pos: int) -> _Span | None:
+    quote = text[pos : pos + 1]
+    pattern = _SINGLE_QUOTED if quote == "'" else _DOUBLE_QUOTED if quote == '"' else None
+    match = pattern.match(text, pos) if pattern is not None else None
+    return None if match is None else (match.end(), pos + 1, match.end() - 1)
+
+
+def _read_word(text: str, pos: int, pattern: re.Pattern[str] = _UNQUOTED_VALUE) -> _Span | None:
+    match = pattern.match(text, pos)
+    return None if match is None else (match.end(), pos, match.end())
+
+
+def _read_bare_value(text: str, pos: int, head: re.Match[str]) -> _Span | None:
+    return _read_quoted(text, pos) or _read_word(text, pos)
+
+
+def _read_query_value(text: str, pos: int, head: re.Match[str]) -> _Span | None:
+    return _read_word(text, pos, _QUERY_VALUE)
+
+
+def _read_json_value(text: str, pos: int, head: re.Match[str]) -> _Span | None:
+    if text[pos : pos + 1] in ("b", "B") and (quoted := _read_quoted(text, pos + 1)):
+        return quoted
+    return _read_quoted(text, pos) or _read_word(text, pos, _JSON_UNQUOTED_VALUE)
+
+
+def _read_header_value(text: str, pos: int, head: re.Match[str]) -> _Span | None:
+    if "cookie" in head["name"].lower():
+        return _read_word(text, pos, _REST_OF_LINE)
+    return _read_quoted(text, pos) or _read_word(text, pos)
+
+
+def _scrub_pairs(
+    text: str, head_pattern: re.Pattern[str], read: _ValueReader, *, keep_quotes: bool = False
+) -> str:
+    """One pass of rules 5e-5i: never recursive, linear in ``len(text)``.
+
+    A redacted value is consumed (heads inside it are skipped). A kept value is not: the
+    pattern continues right after the head, so pairs inside the value are decided in turn.
+    """
+    parts: list[str] = []
+    copied_to = 0
+    for head in head_pattern.finditer(text):
+        if head.start() < copied_to:
+            continue
+        verdict = _verdict(head["name"])
+        start = head.end()
+        if verdict is _Verdict.KEEP or _ALREADY_REDACTED.match(text, start):
+            continue
+        # An unquoted value never contains whitespace, so a URL start makes it URL-shaped.
+        if verdict is _Verdict.URL and _URL_START.match(text, start):
+            continue
+        span = read(text, start, head)
+        if span is None:
+            continue
+        end, value_start, value_end = span
+        if verdict is _Verdict.UUID and _CANONICAL_UUID.fullmatch(text, value_start, value_end):
+            continue
+        if verdict is _Verdict.URL and _URL_SHAPED.fullmatch(text, value_start, value_end):
+            continue
+        parts.append(text[copied_to:start])
+        if keep_quotes and value_start > start:
+            quote = text[value_start - 1]
+            parts.append(f"{quote}{REDACTED}{quote}")
+        else:
+            parts.append(REDACTED)
+        copied_to = end
+    if not parts:
+        return text
+    parts.append(text[copied_to:])
+    return "".join(parts)
+
+
+def _scrub(text: str) -> str:
+    text = _AGENT_CREDENTIAL.sub(_scrub_agent_credential, text)
+    text = _AUTHORIZATION_HEADER.sub(lambda m: m["head"] + REDACTED, text)
+    text = _BEARER_TOKEN.sub(lambda m: m["head"] + REDACTED, text)
+    text = _BASIC_CREDENTIAL.sub(_scrub_basic_credential, text)
+    text = _URL_USERINFO.sub(_scrub_userinfo, text)
+    text = _scrub_pairs(text, _QUERY_HEAD, _read_query_value)
+    text = _scrub_pairs(text, _QUOTED_HEAD, _read_json_value, keep_quotes=True)
+    text = _scrub_pairs(text, _BARE_HEAD, _read_bare_value)
+    text = _scrub_pairs(text, _FLAG_HEAD, _read_bare_value)
+    return _scrub_pairs(text, _HEADER_HEAD, _read_header_value)
 
 
 def scrub_text(text: str) -> str:
     """Return ``text`` with the free-text secrets of rule 5 replaced by ``[REDACTED]``."""
-    text = _AGENT_CREDENTIAL.sub(_scrub_agent_credential, text)
-    text = _AUTHORIZATION_HEADER.sub(lambda m: m["head"] + REDACTED, text)
-    text = _BEARER_TOKEN.sub(lambda m: m["head"] + REDACTED, text)
-    text = _URL_USERINFO.sub(rf"\1{REDACTED}@", text)
-    text = _QUERY_PARAM.sub(_scrub_query_param, text)
-    text = _QUOTED_PAIR.sub(_scrub_quoted_pair, text)
-    return _BARE_PAIR.sub(_scrub_bare_pair, text)
+    if len(text) <= MAX_SCRUBBED_CHARS:
+        return _scrub(text)
+    cut = MAX_SCRUBBED_CHARS
+    if not text[cut].isspace():
+        # The cut is inside a word: drop the whole word, so no part of a secret is logged.
+        partial = _NON_SPACE_RUN.match(text[cut - 1 :: -1])
+        cut -= partial.end() if partial is not None else 0
+    omitted = len(text) - cut
+    return f"{_scrub(text[:cut])}{REDACTED} ({omitted} more characters not logged)"
+
+
+# ---- rules 1-4: structured values ----------------------------------------------------------------
 
 
 def _redact_entry(key: str, value: Any, depth: int) -> Any:
-    normalised = normalise_key(key)
-    segments = normalised.split("_")
-    if normalised in _TOKEN_COUNT_KEYS:
+    verdict = _verdict(key)
+    if verdict is _Verdict.KEEP:
         return _redact(value, depth)
-    kind = _identifier_kind(segments)
-    if kind == "one":
+    if verdict is _Verdict.UUID:
         return value if _is_canonical_uuid(value) else REDACTED
-    if kind == "many":
+    if verdict is _Verdict.UUID_LIST:
         if isinstance(value, list | tuple) and all(_is_canonical_uuid(v) for v in value):
             return value
         return REDACTED
-    if _is_sensitive_name(normalised):
-        if segments[-1].rstrip(_DIGITS) in _SAFE_LAST_SEGMENTS:
-            return _redact(value, depth)
-        return REDACTED
-    if segments[-1] in _URL_LAST_SEGMENTS:
-        if isinstance(value, str) and _URL_SHAPED.fullmatch(value):
-            return scrub_text(value)
-        return REDACTED
-    return _redact(value, depth)
+    if verdict is _Verdict.URL and isinstance(value, str) and _URL_SHAPED.fullmatch(value):
+        return scrub_text(value)
+    return REDACTED
 
 
 def _redact(value: Any, depth: int) -> Any:
@@ -404,6 +595,9 @@ def redact(value: Any) -> Any:
     return _redact(value, 0)
 
 
+# ---- rule 6: the formatter -----------------------------------------------------------------------
+
+
 def _json_default(value: Any) -> str:
     # After redact() only values JSON cannot encode natively (uuid.UUID) reach here.
     return REDACTED if _is_secret_type(value) else scrub_text(_safe_str(value))
@@ -412,14 +606,51 @@ def _json_default(value: Any) -> str:
 def _message(record: logging.LogRecord) -> str:
     try:
         return record.getMessage()
-    except (TypeError, ValueError):
+    except Exception:
         # The stdlib fallback (Handler.handleError) prints the raw arguments to stderr, which
         # is the leak this formatter exists to prevent. Log the template without them instead.
         return f"{_safe_str(record.msg)} [log arguments could not be formatted]"
 
 
+def _label(value: object) -> str | None:
+    return value if isinstance(value, str) and _SAFE_LABEL.fullmatch(value) else None
+
+
+def _timestamp(record: logging.LogRecord) -> str:
+    try:
+        return datetime.fromtimestamp(record.created, tz=UTC).isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return datetime.now(UTC).isoformat()
+
+
+def _minimal_line(record: logging.LogRecord) -> str:
+    """Rule 6: the line written when a record cannot be formatted. Built from nothing that can
+    carry a secret, and it cannot raise."""
+    try:
+        entry = {
+            "timestamp": _timestamp(record),
+            "level": _label(getattr(record, "levelname", None)) or "[unavailable]",
+            "logger": _label(getattr(record, "name", None)) or "[unavailable]",
+            "message": _UNFORMATTABLE_RECORD,
+        }
+        correlation_id = _label(getattr(record, "correlation_id", None) or current_correlation_id())
+        if correlation_id is not None:
+            entry["correlation_id"] = correlation_id
+        return json.dumps(entry)
+    except Exception:
+        return _LAST_RESORT_LINE
+
+
 class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
+        # Handler.handleError would print the raw arguments, and StreamHandler.emit re-raises
+        # RecursionError into the caller; neither may happen because of a log line.
+        try:
+            return self._format(record)
+        except Exception:
+            return _minimal_line(record)
+
+    def _format(self, record: logging.LogRecord) -> str:
         entry: dict[str, Any] = {
             "timestamp": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
             "level": record.levelname,

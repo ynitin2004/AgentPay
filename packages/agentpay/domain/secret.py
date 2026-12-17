@@ -16,9 +16,10 @@ Decisions:
 - **Hashing.** A ``Secret`` is unhashable, so it cannot become a dict key or set member.
   Nothing needs to look secrets up by value; credentials are looked up by their ID and
   verified with a keyed hash elsewhere.
-- **Serialisation.** ``pickle`` raises. ``json.dumps`` raises ``TypeError`` as for any unknown
-  object; with ``default=str`` it writes ``"[REDACTED]"``. ``copy`` and ``deepcopy`` return
-  the same object (it is immutable), so ``dataclasses.asdict`` works.
+- **Serialisation.** ``pickle`` raises, and so does a direct ``__getstate__()`` call.
+  ``json.dumps`` raises ``TypeError`` as for any unknown object; with ``default=str`` it
+  writes ``"[REDACTED]"``. ``copy`` and ``deepcopy`` return the same object (it is
+  immutable), so ``dataclasses.asdict`` works.
 - **No length or iteration.** ``len()`` and iteration are not defined, so the size or the
   characters of the value cannot be read without ``reveal()``.
 
@@ -82,6 +83,11 @@ class Secret:
         raise AttributeError("Secret is immutable")
 
     def __reduce_ex__(self, protocol: Any) -> NoReturn:
+        raise TypeError("Secret values cannot be pickled")
+
+    # On Python 3.11+ object.__getstate__ returns slot values, i.e. (None, {"_value": raw}),
+    # to any serialiser or cache that calls it directly.
+    def __getstate__(self) -> NoReturn:
         raise TypeError("Secret values cannot be pickled")
 
     def __copy__(self) -> Secret:

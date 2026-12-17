@@ -29,7 +29,7 @@ from pydantic import SecretStr
 from agentpay.domain.secret import REDACTED, Secret
 from agentpay.infrastructure.readiness import ReadinessCheck
 from agentpay.infrastructure.settings import Settings
-from agentpay.observability.logging import JsonFormatter, scrub_text
+from agentpay.observability.logging import MAX_SCRUBBED_CHARS, JsonFormatter, scrub_text
 from apps.api.app import create_app
 
 RAW = secrets.token_urlsafe(24)
@@ -134,21 +134,16 @@ def test_secret_matches_in_constant_time_semantics_and_reveals_only_on_request()
         Secret(123)  # type: ignore[arg-type]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (M1-13 QA): Secret defines __slots__ and overrides __reduce_ex__, but on "
-        "Python 3.11+ object.__getstate__() still returns the slot values, so "
-        "Secret(raw).__getstate__() == (None, {'_value': raw}). Any serializer or cache that "
-        "uses __getstate__ copies the raw value out."
-    ),
-)
-def test_secret_getstate_does_not_expose_the_value() -> None:
-    try:
-        state = Secret(RAW).__getstate__()
-    except TypeError:
-        return
-    assert RAW not in repr(state)
+def test_secret_getstate_and_reduce_do_not_expose_the_value() -> None:
+    """Formerly M1-13 QA defect S1 (fixed in M1-21)."""
+    secret = Secret(RAW)
+
+    with pytest.raises(TypeError):
+        secret.__getstate__()
+    with pytest.raises(TypeError):
+        secret.__reduce__()
+    with pytest.raises(TypeError):
+        secret.__reduce_ex__(2)
 
 
 # ---- the formatter redacts secret-typed values everywhere --------------------------------------
@@ -270,23 +265,15 @@ def test_scrub_text_keeps_ordinary_debug_text(text: str) -> None:
     assert scrub_text(text) == text
 
 
-# ---- scrub_text and the formatter: open defects ------------------------------------------------
+# ---- formerly open M1-13 QA defects, fixed in M1-21 ---------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=RecursionError,
-    reason=(
-        "DEFECT (M1-13 QA): scrub_text recurses once per 'name=value' pair whose value itself "
-        "contains '=' (_scrub_bare_pair -> _redact_entry -> _redact -> scrub_text). About 400 "
-        "pairs ('a=a=a=...', ~800 characters) exceed the recursion limit; "
-        "logging.StreamHandler.emit re-raises RecursionError, so the log call itself raises."
-    ),
-)
 def test_scrub_text_handles_long_chains_of_pairs() -> None:
-    text = "a=" * 1000
+    """Formerly R1: one recursion per chained pair."""
+    text = "a=" * 50_000
 
-    assert scrub_text(text).startswith("a=")
+    assert scrub_text(text) == text
+    assert RAW not in scrub_text("a=" * 5_000 + f"password={RAW}")
 
 
 @pytest.fixture
@@ -322,17 +309,9 @@ def test_an_ordinary_request_is_answered_and_logged(access_log: io.StringIO) -> 
     assert RAW not in access_log.getvalue()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=RecursionError,
-    reason=(
-        "DEFECT (M1-13 QA): an unauthenticated GET to '/' + 'a=' * 500 makes the access-log "
-        "call in RequestContextMiddleware (its finally block) raise RecursionError inside "
-        "scrub_text on the 'path' field. StreamHandler.emit re-raises RecursionError, so the "
-        "exception escapes the app after the 404 is sent, and the request is never logged."
-    ),
-)
 def test_a_crafted_path_is_answered_and_logged(access_log: io.StringIO) -> None:
+    """Formerly R1 through the API: GET /a=a=a=... broke the access log."""
+
     async def reachable() -> None:
         return None
 
@@ -347,17 +326,9 @@ def test_a_crafted_path_is_answered_and_logged(access_log: io.StringIO) -> None:
     assert "request.completed" in access_log.getvalue()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (M1-13 QA): _URL_USERINFO ('[A-Za-z][A-Za-z0-9+.\\-]*://') is unanchored, so "
-        "it is retried from every letter of a long alphanumeric run: quadratic time. "
-        "Measured: 50,000 letters 2.3 s, 200,000 letters 33 s, on the synchronous logging "
-        "path inside the async request handler."
-    ),
-)
 def test_scrub_text_is_fast_on_a_long_token_like_string() -> None:
-    text = "a" * 100_000
+    """Formerly R2: quadratic on long letter runs (200,000 letters took 33 s)."""
+    text = "a" * 200_000
 
     started = time.perf_counter()
     scrub_text(text)
@@ -365,42 +336,291 @@ def test_scrub_text_is_fast_on_a_long_token_like_string() -> None:
     assert time.perf_counter() - started < 2.0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (M1-13 QA): rule 5g only matches a pair whose name is not preceded by '-', so "
-        "command-line flags such as '--password S' and '--password=S' (a logged subprocess "
-        "argv) keep the secret."
-    ),
+@pytest.mark.parametrize(
+    "template",
+    ["psql --password {s}", "psql --password={s}", "run --password = {s}", "x --api-key={s}"],
 )
-@pytest.mark.parametrize("template", ["psql --password {s}", "psql --password={s}"])
 def test_command_line_password_flags_are_scrubbed(template: str) -> None:
+    """Formerly T1."""
     assert RAW not in scrub_text(template.format(s=RAW))
 
 
+@pytest.mark.parametrize(
+    "template",
+    [
+        "password: {s}",
+        "X-Api-Key: {s}",
+        "X-Api-Key:{s}",
+        "x-api-key\t:\t{s}",
+        "Set-Cookie: sid={s}; Path=/",
+        "Set-Cookie: id={s}; HttpOnly",
+        "Cookie: sid={s}",
+        "Cookie: a=1; sid={s}",
+        "cookie: {s}",
+        "[db]\npassword = {s}",
+        'password = "{s}"',
+    ],
+)
+def test_header_and_yaml_style_lines_are_scrubbed(template: str) -> None:
+    """Formerly T2."""
+    assert RAW not in scrub_text(template.format(s=RAW))
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "upstream rejected Basic {s}== for merchant sim",
+        "Basic {s}",
+        "Proxy-Authorization: Basic {s}",
+    ],
+)
+def test_basic_credentials_outside_a_header_are_scrubbed(template: str) -> None:
+    """Formerly T3."""
+    assert RAW not in scrub_text(template.format(s=RAW))
+
+
+@pytest.mark.parametrize("text", ["Basic checks passed", "Basic Authentication is disabled"])
+def test_basic_in_prose_is_kept(text: str) -> None:
+    assert scrub_text(text) == text
+
+
+# ---- M1-21: bounded work -------------------------------------------------------------------------
+
+_LENGTH = 100_000
+
+
+@pytest.mark.parametrize(
+    "make_text",
+    [
+        lambda: "a" * _LENGTH + "://x",
+        lambda: ":" * _LENGTH,
+        lambda: "=" * _LENGTH,
+        lambda: "password=" * (_LENGTH // 9),
+        lambda: "--password " * (_LENGTH // 11),
+        lambda: "password: " * (_LENGTH // 10),
+        lambda: "Cookie: a=b\n" * (_LENGTH // 12),
+        lambda: "'" + "a" * _LENGTH,
+        lambda: "'a':" * (_LENGTH // 4),
+        lambda: "password='x " * (_LENGTH // 12),
+        lambda: "password='\\" * (_LENGTH // 11),
+        lambda: "agp_" * (_LENGTH // 4),
+        lambda: "bearer " * (_LENGTH // 7),
+        lambda: "basic AAAAAAAA1 " * (_LENGTH // 16),
+        lambda: "authorization: " * (_LENGTH // 15),
+        lambda: "a://" + "@" * _LENGTH,
+        lambda: "?password=1&" * (_LENGTH // 12),
+        lambda: "A" * _LENGTH + "=1",
+        lambda: "aB" * (_LENGTH // 2) + "=1",
+        lambda: "Bearer [REDACTED] " * (_LENGTH // 18),
+        lambda: "\u00a0" * _LENGTH,
+    ],
+    ids=[
+        "scheme-run",
+        "colons",
+        "equals",
+        "redacted-pairs",
+        "flags",
+        "headers",
+        "cookie-lines",
+        "open-quote",
+        "quoted-heads",
+        "unclosed-quoted-values",
+        "backslashes",
+        "agp",
+        "bearer",
+        "basic",
+        "authorization",
+        "at-signs",
+        "query",
+        "long-name",
+        "camel-long-name",
+        "already-redacted",
+        "nbsp",
+    ],
+)
+def test_scrubbing_stays_fast_on_pathological_text(make_text: object) -> None:
+    text = make_text()  # type: ignore[operator]
+
+    started = time.perf_counter()
+    scrub_text(text)
+
+    # Measured at about 0.04 s per case for the M1-21 implementation; quadratic behaviour on
+    # 100,000 characters takes seconds to minutes.
+    assert time.perf_counter() - started < 1.0
+
+
+def test_text_beyond_the_cap_is_not_logged() -> None:
+    text = "x " * (MAX_SCRUBBED_CHARS // 2) + f"password={RAW} and {RAW}"
+
+    out = scrub_text(text)
+
+    assert RAW not in out
+    assert out.endswith("more characters not logged)")
+    assert len(out) < MAX_SCRUBBED_CHARS + 100
+
+
+@pytest.mark.parametrize("offset", [1, 5, 9, 15])
+def test_a_secret_cut_by_the_cap_is_not_logged_in_part(offset: int) -> None:
+    prefix = "x" * (MAX_SCRUBBED_CHARS - offset - 1) + " "
+    text = prefix + RAW + " tail"
+
+    out = scrub_text(text)
+
+    for size in range(4, len(RAW) + 1):
+        assert RAW[:size] not in out
+
+
+@pytest.mark.parametrize("filler", ["é", "😀", "\u0301"])
+def test_the_cap_handles_multi_byte_and_combining_characters(filler: str) -> None:
+    text = filler * (MAX_SCRUBBED_CHARS - 3) + f" password={RAW}"
+
+    out = scrub_text(text)
+
+    assert RAW not in out
+    out.encode("utf-8")  # no lone surrogate was produced by the cut
+
+
+def test_the_cap_cannot_hide_a_secret_before_it() -> None:
+    text = f"password={RAW} " + "y" * (MAX_SCRUBBED_CHARS * 2)
+
+    out = scrub_text(text)
+
+    assert RAW not in out
+    assert out.startswith("password=[REDACTED] ")
+
+
+# ---- M1-21: a log call never raises ----------------------------------------------------------
+
+
+class _Unprintable:
+    def __str__(self) -> str:
+        raise RuntimeError(f"password={RAW}")
+
+    __repr__ = __str__
+
+
+def _raw_record(**attributes: object) -> logging.LogRecord:
+    record = logging.makeLogRecord(
+        {"name": "agentpay.test", "levelname": "ERROR", "levelno": logging.ERROR, "msg": "event"}
+    )
+    for key, value in attributes.items():
+        setattr(record, key, value)
+    return record
+
+
+def test_an_unformattable_record_gives_a_minimal_line_without_record_content() -> None:
+    record = _raw_record(
+        msg=f"login with password=%s {RAW}",
+        args=(RAW,),
+        created="not a timestamp",
+        correlation_id="req-12345",
+        token=RAW,
+    )
+
+    line = JsonFormatter().format(record)
+
+    entry = json.loads(line)
+    assert RAW not in line
+    assert entry["message"] == "[log record could not be formatted]"
+    assert entry["correlation_id"] == "req-12345"
+    assert (entry["level"], entry["logger"]) == ("ERROR", "agentpay.test")
+
+
+def test_the_minimal_line_drops_a_correlation_id_that_is_not_id_shaped() -> None:
+    record = _raw_record(created="bad", correlation_id=f"password={RAW}")
+
+    line = JsonFormatter().format(record)
+
+    assert RAW not in line
+    assert "correlation_id" not in json.loads(line)
+
+
+def test_values_whose_str_raises_do_not_break_the_line() -> None:
+    line = JsonFormatter().format(_raw_record(msg=_Unprintable(), detail=_Unprintable()))
+
+    assert RAW not in line
+    json.loads(line)
+
+
+def test_a_log_call_through_a_handler_never_raises_at_the_recursion_limit() -> None:
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(JsonFormatter())
+    logger = logging.getLogger("agentpay.test.recursion")
+    logger.addHandler(handler)
+    logger.propagate = False
+
+    def deep(n: int) -> None:
+        if n:
+            deep(n - 1)
+        else:
+            logger.error("deep %s", "a=" * 2000, extra={"token": RAW})
+
+    try:
+        deep(sys.getrecursionlimit() - 80)
+    finally:
+        logger.removeHandler(handler)
+        logger.propagate = True
+
+    assert RAW not in stream.getvalue()
+    assert stream.getvalue().count("\n") == 1
+
+
+# ---- M1-21 QA: open defects ------------------------------------------------------------------
+
+
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "DEFECT (M1-13 QA): an unquoted 'Name: value' line (an HTTP header other than "
-        "Authorization, YAML) is not a recognised pair, and a cookie header's own pairs are "
-        "judged by cookie name ('sid' is not sensitive), so these keep the secret."
+        "DEFECT (M1-21 QA): the cap cuts inside a quoted value that contains whitespace. The "
+        "head 'password=' stays before the cut, the quoted value has no closing quote there, so "
+        "only its first word is redacted and the rest of the value up to the cut is logged."
+    ),
+)
+@pytest.mark.parametrize("quote", ["'", '"'])
+def test_a_quoted_value_cut_by_the_cap_is_not_logged(quote: str) -> None:
+    head = f" password={quote}aa {RAW} "
+    text = "x" * (MAX_SCRUBBED_CHARS - len(head) - 5) + head + "b" * 60 + quote
+
+    assert RAW not in scrub_text(text)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "DEFECT (M1-21 QA): escaped JSON (a JSON document inside a JSON or Python string, "
+        "e.g. a response body quoted in an error) is not recognised: rule 5f needs an "
+        "unescaped quote right after the name, and 5i refuses a name preceded by a quote."
     ),
 )
 @pytest.mark.parametrize(
     "template",
-    ["password: {s}", "X-Api-Key: {s}", "Set-Cookie: sid={s}; Path=/", "Cookie: sid={s}"],
+    ['{{\\"password\\": \\"{s}\\"}}', "{{\\'password\\': \\'{s}\\'}}"],
+    ids=["escaped-double", "escaped-single"],
 )
-def test_header_and_yaml_style_lines_are_scrubbed(template: str) -> None:
+def test_escaped_json_pairs_are_scrubbed(template: str) -> None:
     assert RAW not in scrub_text(template.format(s=RAW))
 
 
 @pytest.mark.xfail(
     strict=True,
     reason=(
-        "DEFECT (M1-13 QA): 'Bearer <token>' is scrubbed anywhere, but 'Basic <base64>' only "
-        "after an Authorization header name, so upstream Basic credentials quoted in an error "
-        "message are logged."
+        "DEFECT (M1-21 QA): a 'Name: value' pair inside a quoted string is not scrubbed, "
+        "because rule 5i refuses a name preceded by a quote (to skip JSON keys), while the "
+        "'name=value' form in the same place is scrubbed."
     ),
 )
-def test_basic_credentials_outside_a_header_are_scrubbed() -> None:
-    assert RAW not in scrub_text(f"upstream rejected Basic {RAW}== for merchant sim")
+@pytest.mark.parametrize("template", ['{{"note": "password: {s}"}}', "note='X-Api-Key: {s}'"])
+def test_header_style_pairs_inside_quoted_strings_are_scrubbed(template: str) -> None:
+    assert RAW not in scrub_text(template.format(s=RAW))
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "DEFECT (M1-21 QA): a percent-encoded query inside a query value (an OAuth or login "
+        "'next' / 'redirect' parameter) is not decoded, so '%3Ftoken%3D<secret>' is logged."
+    ),
+)
+def test_percent_encoded_nested_query_secrets_are_scrubbed() -> None:
+    assert RAW not in scrub_text(f"https://h/login?next=%2Fcb%3Ftoken%3D{RAW}")

@@ -92,6 +92,12 @@ def test_a_secret_cannot_be_pickled() -> None:
         pickle.dumps(Secret(RAW))
 
 
+def test_getstate_refuses_instead_of_returning_the_slot_value() -> None:
+    # object.__getstate__ (Python 3.11+) would return (None, {"_value": raw}) for a slotted class.
+    with pytest.raises(TypeError, match="pickle"):
+        Secret(RAW).__getstate__()
+
+
 def test_json_refuses_a_secret_and_a_str_default_yields_the_marker() -> None:
     with pytest.raises(TypeError):
         json.dumps({"k": Secret(RAW)})
