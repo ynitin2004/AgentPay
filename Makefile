@@ -12,7 +12,7 @@ export AGENTPAY_POSTGRES_APP_PASSWORD ?= agentpay-local-only
 export AGENTPAY_CREDENTIAL_PEPPER ?= agentpay-local-only
 export AGENTPAY_CREDENTIAL_PEPPER_ID ?= local
 
-.PHONY: up down ps logs migrate migrate-check verify-db-roles test check ci-local
+.PHONY: up down ps logs migrate migrate-check verify-db-roles test test-integration test-concurrency check ci-local
 
 up:
 	docker compose up -d --build --wait
@@ -44,6 +44,14 @@ verify-db-roles:
 
 test:
 	uv run pytest tests
+
+# Per-tier targets matching the CI "integration" job. Each is its own pytest process, so only
+# one Testcontainers PostgreSQL runs at a time (docs/TESTING.md §3).
+test-integration:
+	uv run pytest tests/integration tests/security
+
+test-concurrency:
+	uv run pytest tests/concurrency
 
 check:
 	uv run ruff check .

@@ -8,8 +8,8 @@ Owner: `qa`. Rules come from `AGENTS.md` (Testing), `STANDARDS.md` §4–§6, an
 | Tier | Directory | Needs | Make target | Without make | When |
 | --- | --- | --- | --- | --- | --- |
 | 1. Fast | `tests/unit` (`tests/property` from M1) | Nothing | `make check` | the five lines of the `check` recipe (§2) | Every commit (G1) |
-| 2. Integration | `tests/integration` (`tests/contract` from M2) | Docker | — (planned `make test-integration`) | `uv run pytest tests/integration` | Every PR (G2) |
-| 3. Concurrency + security | `tests/concurrency`, `tests/security` | Docker (concurrency); nothing (current security tests) | — (planned `make test-concurrency`, `make test-security`) | `uv run pytest tests/concurrency` / `uv run pytest tests/security` | Every PR touching spending, grants, idempotency, auth, approvals, or the identity schema |
+| 2. Integration | `tests/integration` (`tests/contract` from M2) | Docker | `make test-integration` (also runs `tests/security`) | `uv run pytest tests/integration tests/security` | Every PR (G2); CI job `integration`, step "Integration and security tests" |
+| 3. Concurrency + security | `tests/concurrency`, `tests/security` | Docker (concurrency); nothing (current security tests) | `make test-concurrency`; security runs under `make test-integration` | `uv run pytest tests/concurrency` / `uv run pytest tests/security` | Every PR touching spending, grants, idempotency, auth, approvals, or the identity schema. CI runs both on every PR (M1-24): job `integration`, steps "Integration and security tests" and "Concurrency tests" |
 | 4. Failure injection | `tests/failure` | Compose stack | planned `make test-failure` | — | End of M5 and M6, then every milestone |
 | 5. Load | `load/` (k6) | Compose stack | planned `make bench` | — | End of M3, M5, M6, M9 |
 | All | `tests/` | Docker | `make test` | `uv run pytest tests` | Milestone gate (G3) |
@@ -24,7 +24,8 @@ Run everything from the repository root after `uv sync`.
 | What | With make | Without make (PowerShell or POSIX shell) |
 | --- | --- | --- |
 | Commit gate (G1) | `make check` | `uv run ruff check .` · `uv run ruff format --check .` · `uv run mypy packages apps` · `uv run lint-imports` · `uv run pytest tests/unit` |
-| Integration tier | — | `uv run pytest tests/integration` |
+| Integration tier (as CI runs it) | `make test-integration` | `uv run pytest tests/integration tests/security` |
+| Concurrency tier (as CI runs it) | `make test-concurrency` | `uv run pytest tests/concurrency` |
 | Everything | `make test` | `uv run pytest tests` |
 | Only integration-marked tests | — | `uv run pytest -m integration` |
 | Everything except Docker tests | — | `uv run pytest -m "not integration"` |
@@ -107,8 +108,8 @@ The integration tests are **skipped, not passed**, with the reason in the `-ra` 
 reported with its skip count (§5); it does not demonstrate the integration tier.
 
 Set `AGENTPAY_TEST_REQUIRE_DOCKER=1` to make a missing Docker an error instead. The CI
-integration job must set it (not yet done in `.github/workflows/ci.yml` at the time of
-writing); set it locally when you are running a gate:
+`integration` job sets it at job level, so it covers both of its pytest steps
+(`.github/workflows/ci.yml`); set it locally when you are running a gate:
 
 - PowerShell: `$env:AGENTPAY_TEST_REQUIRE_DOCKER = "1"; uv run pytest tests`
 - POSIX shell: `AGENTPAY_TEST_REQUIRE_DOCKER=1 uv run pytest tests`
