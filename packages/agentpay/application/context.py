@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from agentpay.audit.records import Actor
 from agentpay.domain.principals import ActorType
+from agentpay.identity.principals import HumanPrincipal
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,13 +45,20 @@ class PlatformAdminContext:
 
     The flag gives no tenant (API_SPEC §3.1). ``tenant_id`` is the human's own membership
     tenant if it has one, used only to record a rejection of this caller's request (R18);
-    it grants nothing there.
+    it grants nothing there. ``principal`` is the verified human, whose issuer and subject name
+    it in a ``security_events`` row when it has no tenant (R18, ADR-073).
     """
 
     actor: Actor
     correlation_id: str
     tenant_id: uuid.UUID | None
+    principal: HumanPrincipal
 
     def __post_init__(self) -> None:
         if self.actor.actor_type is not ActorType.HUMAN:
             raise ValueError("a platform admin is a human principal")
+        if (
+            self.actor.actor_id != self.principal.human_principal_id
+            or self.tenant_id != self.principal.tenant_id
+        ):
+            raise ValueError("a platform admin context describes its own principal")

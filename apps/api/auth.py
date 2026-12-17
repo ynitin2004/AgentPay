@@ -194,6 +194,7 @@ class HumanAccess:
             actor=Actor.human(human.human_principal_id),
             correlation_id=origin.correlation_id,
             tenant_id=human.tenant_id,
+            principal=human,
         )
 
     def _human(

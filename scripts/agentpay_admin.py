@@ -136,15 +136,23 @@ def execute(
         # Both messages are fixed text that never echoes the input.
         return _fail(err, f"refused: {error}; nothing was changed")
     except SQLAlchemyError as error:
-        # The driver's text can name the host and role, so it goes only to the scrubbed log.
-        logger.exception("admin_cli.database_error", extra={"correlation_id": correlation_id})
+        # Only the type is logged: the driver's text and traceback can quote the bound issuer
+        # and subject, the host, and the role (QA-M1-17-1).
+        logger.error(
+            "admin_cli.database_error",
+            extra={"correlation_id": correlation_id, "error_type": type(error).__name__},
+        )
         return _fail(
             err,
             f"database error ({type(error).__name__}); the command did not complete and can "
             f"be re-run. correlation_id={correlation_id}",
         )
     except Exception as error:
-        logger.exception("admin_cli.failed", extra={"correlation_id": correlation_id})
+        # As above: an unexpected error's message may quote the input.
+        logger.error(
+            "admin_cli.failed",
+            extra={"correlation_id": correlation_id, "error_type": type(error).__name__},
+        )
         return _fail(
             err,
             f"failed ({type(error).__name__}); the command did not complete and can be "

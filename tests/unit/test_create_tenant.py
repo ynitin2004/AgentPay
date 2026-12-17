@@ -14,6 +14,7 @@ from agentpay.application.errors import TenantNameConflictError
 from agentpay.audit.actions import AuditAction, ResourceType
 from agentpay.audit.records import Actor
 from agentpay.identity.names import InvalidNameError
+from agentpay.identity.principals import HumanPrincipal
 from agentpay.identity.tenants import TenantStatus
 
 NOW = datetime(2026, 12, 17, 9, 30, tzinfo=UTC)
@@ -34,8 +35,20 @@ def _create(store: IdentityStore) -> CreateTenant:
     return CreateTenant(store.factory, FixedClock(), RandomIds())
 
 
+ADMIN_PRINCIPAL = HumanPrincipal(
+    issuer="https://issuer.example",
+    subject="platform-admin",
+    human_principal_id=ADMIN.actor_id,
+    tenant_id=None,
+    roles=frozenset(),
+    platform_admin=True,
+)
+
+
 def _context() -> PlatformAdminContext:
-    return PlatformAdminContext(actor=ADMIN, correlation_id="req-create-tenant", tenant_id=None)
+    return PlatformAdminContext(
+        actor=ADMIN, correlation_id="req-create-tenant", tenant_id=None, principal=ADMIN_PRINCIPAL
+    )
 
 
 def test_creates_an_active_tenant_and_its_audit_row_together() -> None:
@@ -94,4 +107,14 @@ def test_an_invalid_name_is_refused_before_any_database_work(name: str) -> None:
 
 def test_a_platform_admin_context_has_an_actor_with_an_id() -> None:
     with pytest.raises(ValueError, match="human"):
-        PlatformAdminContext(actor=Actor.operator(), correlation_id="req", tenant_id=None)
+        PlatformAdminContext(
+            actor=Actor.operator(), correlation_id="req", tenant_id=None, principal=ADMIN_PRINCIPAL
+        )
+
+
+def test_a_platform_admin_context_describes_its_own_principal() -> None:
+    other = Actor.human(uuid.UUID("22222222-2222-7222-8222-222222222222"))
+    with pytest.raises(ValueError, match="its own principal"):
+        PlatformAdminContext(
+            actor=other, correlation_id="req", tenant_id=None, principal=ADMIN_PRINCIPAL
+        )

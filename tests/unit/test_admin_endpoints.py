@@ -299,12 +299,23 @@ def test_create_tenant_refuses_server_owned_fields(env: Env, field: str) -> None
     assert row.metadata["path"] == "/v1/tenants"
 
 
-def test_create_tenant_forbidden_field_from_a_tenantless_platform_admin_is_not_audited(
+def test_create_tenant_forbidden_field_from_a_tenantless_platform_admin_is_a_security_event(
     env: Env,
 ) -> None:
     _problem(env.client.post(TENANTS, json={"name": "X", "tenant_id": "t"}), 422, "forbidden_field")
 
+    assert env.store.state.tenants == {}
     assert env.store.state.audit == []
+    (event,) = env.store.state.security_events
+    assert event.reason is SecurityEventReason.FORBIDDEN_FIELD
+    assert event.principal_type is ActorType.HUMAN
+    assert event.human_issuer is not None and event.human_subject is not None
+    assert event.credential_id is None
+    assert (event.request_method, event.request_path) == ("POST", "/v1/tenants")
+    counted = env.metrics.registry.get_sample_value(
+        "agentpay_security_events_total", {"reason": "forbidden_field"}
+    )
+    assert counted == 1.0
 
 
 @pytest.mark.parametrize("name", ["", " padded", "x" * 101, "a‮b"])

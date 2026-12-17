@@ -279,16 +279,6 @@ def test_a_server_owned_field_is_refused_on_every_route_and_recorded_in_the_call
     assert _tenant_counts(app, other["tenant_id"]) == other_counts
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT QA-M1-23-1 (Medium): a platform admin with no tenant who sends a server-owned "
-        "field to POST /v1/tenants gets 422 forbidden_field but nothing is recorded; "
-        "apps/api/request_input.py::_record_forbidden only logs 'request.rejected.no_tenant'. "
-        "ADR-073, API_SPEC §3.5 R18 and DATA_MODEL §9.8 require a security_events row with "
-        "reason forbidden_field naming the human, and the counter"
-    ),
-)
 def test_a_tenantless_platform_admin_sending_tenant_id_writes_a_forbidden_field_event(
     client: TestClient, caller: Caller, app: psycopg.Connection
 ) -> None:

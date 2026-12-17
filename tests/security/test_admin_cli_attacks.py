@@ -295,13 +295,6 @@ def _driver_errors() -> list[BaseException]:
     ]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "QA-M1-17-1: a driver error's text, which holds the bound issuer and subject, is "
-        "written to the JSON log on stderr by logger.exception"
-    ),
-)
 @pytest.mark.parametrize("error", _driver_errors(), ids=lambda e: type(e).__name__)
 def test_a_database_error_never_logs_the_issuer_or_subject(error: BaseException) -> None:
     out, err = io.StringIO(), io.StringIO()

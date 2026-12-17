@@ -261,6 +261,15 @@ def test_concurrent_set_and_revoke_record_exactly_the_changes(
     engine: sa.Engine, app: psycopg.Connection, touched: list[str]
 ) -> None:
     subject = _subject(touched)
+    # A revoke for a human with no principal row is refused (ADR-074), so the principal
+    # exists, without the flag and so with no event, before the race starts.
+    principal = uuid.uuid4()
+    app.execute(
+        "INSERT INTO agentpay.human_principals"
+        " (id, issuer, subject, platform_admin, created_at, updated_at)"
+        " VALUES (%s, %s, %s, false, now(), now())",
+        (principal, ISSUER, subject),
+    )
     counter = CountingCounter()
     set_admin = _set_platform_admin(engine, counter)
     wanted = [True, False] * (THREADS // 2)
@@ -280,7 +289,7 @@ def test_concurrent_set_and_revoke_record_exactly_the_changes(
 
     assert errors == []
     changes: list[PlatformAdminChange] = results
-    assert len({c.human_principal_id for c in changes}) == 1
+    assert {c.human_principal_id for c in changes} == {principal}
     changed = [c for c in changes if c.changed]
     events = app.execute(
         "SELECT reason, correlation_id FROM agentpay.security_events WHERE human_subject = %s",

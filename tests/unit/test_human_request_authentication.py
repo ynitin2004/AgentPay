@@ -390,8 +390,12 @@ def test_r13_a_human_with_a_tenant_is_denied_in_that_tenant() -> None:
             lambda r, h: r.insufficient_role(h, HumanAuthority.PLATFORM_ADMIN, ORIGIN),
             "insufficient_role",
         ),
+        (
+            lambda r, h: r.forbidden_fields_without_tenant(h, ORIGIN),
+            "forbidden_field",
+        ),
     ],
-    ids=["r13", "r14", "r15"],
+    ids=["r13", "r14", "r15", "r18"],
 )
 def test_a_human_without_a_tenant_is_a_security_event_naming_the_human(
     call: Any, reason: str

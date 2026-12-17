@@ -199,6 +199,15 @@ class RecordRejection:
             ),
         )
 
+    def forbidden_fields_without_tenant(
+        self, principal: HumanPrincipal, origin: RequestOrigin
+    ) -> None:
+        """R18 for a human with no tenant (a platform admin with no membership): a
+        ``security_events`` row with reason ``forbidden_field`` naming the human, counted
+        first (ADR-073). The field names are not stored; the row has no column for them.
+        Never raises."""
+        self._write_security_event(SecurityEventReason.FORBIDDEN_FIELD, principal, origin)
+
     def _access_denied(
         self, principal: AgentPrincipal, reason: str, required: list[str], origin: RequestOrigin
     ) -> AuditRecord:

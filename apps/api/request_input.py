@@ -10,7 +10,8 @@ order of checks:
 1. ``415 unsupported_media_type`` for a body that is not ``application/json`` (UTF-8);
 2. ``400 idempotency_not_supported`` for any ``Idempotency-Key`` on a mutating endpoint;
 3. ``422 forbidden_field`` for a server-owned name in the body or the query string, recorded
-   as ``request.rejected`` in the caller's tenant (R18);
+   as ``request.rejected`` in the caller's tenant, or as a ``security_events`` row with reason
+   ``forbidden_field`` for a platform admin with no tenant (R18, ADR-073);
 4. ``422 validation_error`` for malformed JSON, a body that is not an object, a duplicate key,
    ``null``, unknown query parameters, or a body on an endpoint that takes none.
 
@@ -35,7 +36,7 @@ from typing import Annotated, Any, NoReturn, Protocol
 from fastapi import Depends, Request
 from pydantic import BaseModel, ValidationError
 
-from agentpay.application.context import RequestOrigin
+from agentpay.application.context import PlatformAdminContext, RequestOrigin
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.audit.actions import SERVER_OWNED_FIELDS
 from agentpay.audit.records import Actor
@@ -309,10 +310,16 @@ def _record_forbidden(
     origin: RequestOrigin,
     record: RecordRejection | None,
 ) -> None:
-    tenant_id = caller.tenant_id
-    if record is None or tenant_id is None:
-        # A platform admin with no membership has no tenant audit to write to, and no
-        # security_events reason covers R18 (open question for design, reported with M1-06).
-        logger.warning("request.rejected.no_tenant", extra={"fields": fields})
+    if record is None:
+        # Not reachable with a real caller: without identity wiring the access dependency
+        # has already failed closed.
+        logger.warning("request.rejected.not_recorded", extra={"fields": fields})
         return
-    record.forbidden_fields(tenant_id, caller.actor, fields, origin)
+    tenant_id = caller.tenant_id
+    if tenant_id is not None:
+        record.forbidden_fields(tenant_id, caller.actor, fields, origin)
+    elif isinstance(caller, PlatformAdminContext):
+        # A platform admin with no membership has no tenant audit (ADR-073).
+        record.forbidden_fields_without_tenant(caller.principal, origin)
+    else:
+        raise RuntimeError("a caller with no tenant is a platform admin")
