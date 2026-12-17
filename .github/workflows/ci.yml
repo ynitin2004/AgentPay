@@ -1,0 +1,173 @@
+# CI for AgentPay Gateway: the G2 gate in STANDARDS.md §5. Any red job blocks merge.
+#
+# Actions and container images are pinned to a full commit SHA or image digest; the comment
+# beside each pin names the version. Nothing here pushes, publishes, or deploys.
+#
+# The PostgreSQL passwords below are the fixed local-only value from ADR-053/054. They protect
+# a throwaway service container that exists only for the life of the job, so they are not
+# GitHub secrets. The secret scanner allowlists exactly this literal (.gitleaks.toml).
+
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.11.29"
+  # postgres:16.14-alpine, the same image compose.yaml uses.
+  POSTGRES_IMAGE: postgres:16.14-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
+  # gitleaks v8.30.1
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+  # actionlint 1.7.12
+  ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
+jobs:
+  checks:
+    name: Lint, types, boundaries, unit tests, bandit, pip-audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      # uv reads the Python version from .python-version.
+      - run: uv sync --frozen
+      - name: ruff check
+        run: uv run ruff check .
+      - name: ruff format --check
+        run: uv run ruff format --check .
+      - name: mypy
+        run: uv run mypy packages apps
+      - name: import-linter
+        run: uv run lint-imports
+      - name: Unit tests
+        run: uv run pytest tests/unit
+      - name: bandit
+        run: uv run bandit -r packages apps -q
+      # Audit every package pinned in uv.lock (all groups, all platforms), not the project
+      # itself, which is not published on PyPI.
+      - name: pip-audit
+        run: |
+          uv export --frozen --all-groups --no-emit-project --format requirements-txt \
+            -o "$RUNNER_TEMP/requirements.txt"
+          uv run pip-audit --disable-pip --require-hashes -r "$RUNNER_TEMP/requirements.txt"
+
+  migrations:
+    name: Migrations (upgrade, downgrade, upgrade) and role checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16.14-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: agentpay-local-only
+          POSTGRES_DB: agentpay
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d agentpay"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      # Local-only values (ADR-053/054), not secrets.
+      POSTGRES_PASSWORD: agentpay-local-only
+      MIGRATION_PASSWORD: agentpay-local-only
+      APP_PASSWORD: agentpay-local-only
+      # Read by Alembic (migrations/env.py) and scripts/verify_db_roles.py.
+      AGENTPAY_POSTGRES_HOST: localhost
+      AGENTPAY_POSTGRES_PORT: "5432"
+      AGENTPAY_POSTGRES_DB: agentpay
+      AGENTPAY_POSTGRES_MIGRATION_PASSWORD: agentpay-local-only
+      AGENTPAY_POSTGRES_APP_PASSWORD: agentpay-local-only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --frozen
+      # bootstrap-roles.sh needs psql 15+ for \getenv. The ubuntu-24.04 image ships the
+      # PostgreSQL 16 client; fail loudly if a future image drops below 15.
+      - name: Check psql version
+        run: |
+          psql --version
+          major="$(psql --version | sed -E 's/^psql \(PostgreSQL\) ([0-9]+).*/\1/')"
+          test "$major" -ge 15 || { echo "psql $major is older than 15"; exit 1; }
+      # Exactly the standalone invocation documented in the script's header.
+      - name: Bootstrap roles
+        run: |
+          PGHOST=localhost PGPORT=5432 PGUSER=postgres PGPASSWORD="$POSTGRES_PASSWORD" \
+          PGDATABASE=agentpay \
+          AGENTPAY_POSTGRES_MIGRATION_PASSWORD="$MIGRATION_PASSWORD" \
+          AGENTPAY_POSTGRES_APP_PASSWORD="$APP_PASSWORD" \
+          sh infra/postgres/bootstrap-roles.sh
+      - name: alembic upgrade head
+        run: uv run alembic upgrade head
+      - name: alembic downgrade base
+        run: uv run alembic downgrade base
+      - name: alembic upgrade head (again)
+        run: uv run alembic upgrade head
+      - name: Verify database roles
+        run: uv run python scripts/verify_db_roles.py
+
+  integration:
+    name: Integration tests (Testcontainers)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --frozen
+      # Testcontainers uses the runner's Docker daemon. REQUIRE_DOCKER turns a
+      # missing daemon into errors, so this job can never pass with every test skipped.
+      - name: Integration and security tests
+        env:
+          AGENTPAY_TEST_REQUIRE_DOCKER: "1"
+        run: uv run pytest tests/integration tests/security
+
+  secrets:
+    name: Secret scan (gitleaks, full history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The gitleaks binary from its pinned image; gitleaks-action is not used because it
+      # needs a license key for organization repositories and calls a licensing service.
+      # Scans every commit on every fetched ref, including the commit under test.
+      - name: gitleaks (git history)
+        run: >-
+          docker run --rm -v "$GITHUB_WORKSPACE:/repo" "$GITLEAKS_IMAGE"
+          git /repo --config /repo/.gitleaks.toml --redact --verbose --exit-code 1
+
+  workflow-lint:
+    name: Workflow lint (actionlint)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" -w /repo "$ACTIONLINT_IMAGE" -color

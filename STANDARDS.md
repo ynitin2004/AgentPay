@@ -47,7 +47,7 @@ approval is submitted. Checked with axe in CI plus one manual keyboard pass per 
 | Check | Tool | Pass condition |
 | --- | --- | --- |
 | Format + lint | ruff† | No findings |
-| Types | mypy† strict on `packages/agentpay`; standard on `apps/` | No errors |
+| Types | mypy† strict on `packages/agentpay` and `apps/` | No errors |
 | Layer boundaries | import-linter† | No contract broken |
 | Unit + property tests | pytest, Hypothesis | All pass |
 | Integration tests | pytest + Testcontainers | All pass |

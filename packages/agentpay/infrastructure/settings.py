@@ -1,0 +1,120 @@
+"""Process configuration read from environment variables prefixed with ``AGENTPAY_``.
+
+Values may also come from a ``.env`` file in the current working directory (see
+``.env.example``); a variable set in the environment takes precedence over the file.
+"""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy import URL
+
+ENV_PREFIX = "AGENTPAY_"
+
+# Fixed PostgreSQL role names. They must match infra/postgres/bootstrap-roles.sh and the
+# Alembic baseline revision, which grants privileges to them by name.
+MIGRATION_ROLE = "agentpay_migrator"
+"""Owns the schema and every table; the only role Alembic connects as."""
+APP_ROLE = "agentpay_app"
+"""Runtime role for the API and workers: DML on granted tables, no DDL."""
+
+DATABASE_DRIVER = "postgresql+psycopg"
+
+Environment = Literal["local", "test", "hosted"]
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+
+def parse_broker_list(value: str) -> tuple[tuple[str, int], ...]:
+    """Parse a Kafka-style ``host:port[,host:port...]`` bootstrap list.
+
+    IPv6 hosts are written in brackets, e.g. ``[::1]:9092``.
+    """
+    brokers: list[tuple[str, int]] = []
+    for raw in value.split(","):
+        entry = raw.strip()
+        host, sep, port_text = entry.rpartition(":")
+        host = host.removeprefix("[").removesuffix("]")
+        if not sep or not host or not port_text.isdigit():
+            raise ValueError("each broker must be written as host:port")
+        port = int(port_text)
+        if not 1 <= port <= 65535:
+            raise ValueError("broker port must be between 1 and 65535")
+        brokers.append((host, port))
+    return tuple(brokers)
+
+
+class MissingDatabaseCredentialError(RuntimeError):
+    """A database URL was requested but the role's password is not configured."""
+
+
+class Settings(BaseSettings):
+    """Settings shared by AgentPay processes.
+
+    Credentials are never given defaults here. Local-only defaults live in ``compose.yaml``,
+    the ``Makefile``, and ``.env.example`` (ADR-053), so a missing secret fails loudly outside
+    local development.
+    """
+
+    # Environment variables win over the optional `.env` file in the working directory, which
+    # wins over the defaults below. Unprefixed lines in `.env` (Compose variables) are ignored.
+    model_config = SettingsConfigDict(
+        env_prefix=ENV_PREFIX,
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+    )
+
+    environment: Environment = "local"
+    log_level: LogLevel = "INFO"
+
+    api_host: str = "127.0.0.1"
+    api_port: int = Field(default=8000, ge=1, le=65535)
+
+    postgres_host: str = "localhost"
+    postgres_port: int = Field(default=5432, ge=1, le=65535)
+    postgres_db: str = Field(default="agentpay", min_length=1)
+    postgres_app_password: SecretStr | None = None
+    postgres_migration_password: SecretStr | None = None
+    redis_host: str = "localhost"
+    redis_port: int = Field(default=6379, ge=1, le=65535)
+    redpanda_bootstrap_servers: str = "localhost:9092"
+
+    # Readiness must answer fast; a dependency slower than this is treated as unreachable.
+    readiness_timeout_seconds: float = Field(default=1.0, gt=0, le=10)
+
+    @field_validator("redpanda_bootstrap_servers")
+    @classmethod
+    def _validate_brokers(cls, value: str) -> str:
+        parse_broker_list(value)
+        return value
+
+    @property
+    def redpanda_brokers(self) -> tuple[tuple[str, int], ...]:
+        return parse_broker_list(self.redpanda_bootstrap_servers)
+
+    def app_database_url(self) -> URL:
+        """Runtime connection: the application role, which cannot run DDL."""
+        return self._database_url(APP_ROLE, self.postgres_app_password, "postgres_app_password")
+
+    def migration_database_url(self) -> URL:
+        """Alembic's connection: the migration role, which owns the schema."""
+        return self._database_url(
+            MIGRATION_ROLE, self.postgres_migration_password, "postgres_migration_password"
+        )
+
+    def _database_url(self, role: str, password: SecretStr | None, field_name: str) -> URL:
+        if password is None:
+            variable = ENV_PREFIX + field_name.upper()
+            raise MissingDatabaseCredentialError(f"{variable} is not set")
+        return URL.create(
+            DATABASE_DRIVER,
+            username=role,
+            password=password.get_secret_value(),
+            host=self.postgres_host,
+            port=self.postgres_port,
+            database=self.postgres_db,
+        )

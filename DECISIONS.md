@@ -70,6 +70,9 @@ confirmed against the existing repository in M0; the repository was empty, so no
 | 041 | One `DECISIONS.md` at the root replaces the plan's `docs/DECISIONS.md`. The other plan documents stay under `docs/`. | Two decision logs would drift. | Accepted |
 | 042 | Five agent roles — Design, Architecture, Development, QA, Deployment — are Claude Code subagents in `.claude/agents/`, coordinated by the main session. Handoffs are files, and QA never receives the developer's conclusion. | See `AGENT_ROLES.md`. | Accepted |
 | 043 | The local working copy lives in a folder named `reconpilot`; the canonical repository is `ynitin2004/AgentPay` on GitHub (ADR-048). | Chosen by the user on 2026-12-16. The folder was empty; its name comes from another portfolio project and carries no meaning here. | Accepted |
+| 053 | Local Compose gives PostgreSQL a password default marked local-only (`${POSTGRES_PASSWORD:-agentpay-local-only}`), so a clean clone starts with one command. Hosted environments must set it from the secret manager; the secret scanner allowlists only this literal. | One-command start is an M0 gate; the value protects nothing outside the developer's loopback-bound container. | Accepted 2026-12-17 (coordinator; user may override) |
+| 054 | Database layout and roles (M0-10): business tables live in schema `agentpay`, owned by role `agentpay_migrator`; `alembic_version` stays in `public`. The application role `agentpay_app` gets USAGE plus SELECT/INSERT/UPDATE/DELETE through default privileges — no DDL, no TEMP, no TRUNCATE. PUBLIC loses CONNECT and TEMP on the database. Both roles are LOGIN, NOSUPERUSER, NOCREATEDB, NOCREATEROLE, NOINHERIT, NOBYPASSRLS. Role names are fixed constants (revisit for managed Postgres in M9). Roles are created by `infra/postgres/bootstrap-roles.sh` (init script and standalone; needs psql 15+). Migrations use `lock_timeout = 5s`. Local-only role passwords follow ADR-053. | Plan §9 requires a privileged migration role and an application role that cannot alter schema; append-only audit (M1) builds on this by revoking UPDATE/DELETE on that table. | Accepted 2026-12-17 (coordinator; user may override) |
+| 055 | CI (M0-11): GitHub Actions on `ubuntu-24.04`, actions and images pinned to SHA/digest. gitleaks runs from its pinned Docker image, not `gitleaks-action` (which needs a licence key for organisation repos and calls a licensing service); `.gitleaks.toml` allowlists only the literal `agentpay-local-only`. pip-audit in CI audits the exported `uv.lock` (all groups, project excluded). mypy is strict on both `packages/` and `apps/`. | Reproducible, least-privilege CI with no third-party account or token. | Accepted 2026-12-17 (coordinator) |
 | 046 | Quality tooling: ruff (lint + format), mypy strict on `packages/agentpay`, import-linter for layer boundaries, bandit, pip-audit, gitleaks. | Needed to make the gates in `STANDARDS.md` executable. The plan names test tools but not these. | Accepted 2026-12-16 |
 
 ## Tooling and hosting
@@ -83,10 +86,66 @@ Accepted by the user on 2026-12-16 ("go with your recommendations").
 | 047 | Python pinning: default `python` is 3.14. | Commit `.python-version` with `3.12` and set `requires-python = ">=3.12,<3.13"`; uv will select the installed 3.12.10. **Accepted and done.** |
 | 048 | Git hosting and CI provider are not stated in the plan. | GitHub + GitHub Actions. Repository: `https://github.com/ynitin2004/AgentPay.git` (remote `origin`, branch `main`). `gh` is optional and not installed. **Accepted.** |
 
+## Architecture (drafted in M0-05 / M0-07)
+
+Drafted by `architect`; accepted by the user on 2026-12-17. Detail and diagrams: `docs/ARCHITECTURE.md`.
+
+| ADR | Decision | Reason | Status |
+| --- | --- | --- | --- |
+| 049 | Layering inside `packages/agentpay`: `domain` (stdlib only) ← feature rule modules `identity`, `policy`, `spending`, `approvals`, `authorization`, `execution`, `audit`, `events` (import only `domain`, not each other; no I/O) ← `application` (all use cases, Unit of Work and repository protocols) ← `infrastructure` (all I/O, including the broker consumer base and the SQL audit writer). `agent_runtime` reaches the core over HTTP only. Enforced by the import-linter contracts in `docs/ARCHITECTURE.md` §4. | Plan §4 places use cases in both `application` and feature modules, and puts I/O parts (consumer base, audit writer) beside pure modules. One orchestration layer keeps transaction boundaries in one place and makes the M0-11 contracts checkable. | Accepted 2026-12-17 |
+| 050 | Global row-lock order within a transaction: idempotency record → purchase request → grant → execution attempt → reservation → budget bucket (at most one bucket). Every mutation of an existing purchase starts by locking its purchase-request row; janitor batches lock in primary-key order with `SKIP LOCKED`. | Approval, expiry, execute claim, and settlement all touch the same reservation and bucket; a fixed order prevents deadlocks and serializes those races. The plan states no order. | Accepted 2026-12-17 |
+| 051 | Execution dispatch and recovery are driven from PostgreSQL. The `execution_attempts` row is the durable command. The worker claims it in its own transaction with a lease, calls the simulator with no transaction open, then settles in a second transaction fenced on attempt state and `attempt_count`. A janitor sweep makes attempts with expired leases dispatchable again with the same `execution_id`. In M5 the worker polls with `FOR UPDATE SKIP LOCKED`; from M6 the `execution.requested` event wakes the worker and the poll stays as the recovery path. Adds lease and next-attempt columns to `execution_attempts` (designed in M5-02). | The plan's inbox pattern applies effects in the consumer's DB transaction; the execution worker's effect is a network call, so a committed inbox row followed by a crash would lose the work. Also settles `docs/TASKS.md` M6-05 (M5 has no broker). Builds on ADR-031 and ADR-038; supersedes neither. | Accepted 2026-12-17 |
+| 052 | A simulator timeout or missing response is an ambiguous outcome, never a terminal failure. Retry with the same `execution_id`; if the retry bound is reached without a definitive answer, mark the attempt as needing reconciliation, keep the reservation `HELD`, and raise an alert. Only a definitive failure answer for that `execution_id` releases the reservation. | ADR-032 says terminal failure releases. Releasing after a timeout could free budget for a purchase the simulator did complete, breaking INV-1 accounting. This narrows what counts as terminal; ADR-032 stays in force. | Accepted 2026-12-17 |
+
+## Open questions
+
+Raised in M0 by `design` (Q, `docs/PRD.md` §10) and `architect` (G, `docs/ARCHITECTURE.md` §13).
+None blocks M0. Each must become an ADR before the milestone in the second column starts.
+
+| ID | Needed by | Question |
+| --- | --- | --- |
+| Q1 / G9 | M1 | Who is the tenant admin (agents, policies) and how do they authenticate before human auth arrives in M4? May one person be both tenant admin and approver? |
+| Q2 | M1 | How does the platform admin authenticate for `POST /v1/tenants` and internal endpoints? |
+| G12 | M1 | Audit rows for failed authentication with an unknown credential have no tenant. |
+| Q4 / G8 | M2 | Which state does an `AUTHORIZE` decision produce (`APPROVED` vs `AUTHORIZED`), and which does grant issuance produce? |
+| Q5 | M2 | Are threshold and maximum comparisons inclusive? The plan's laptop sentence and its §5 policy disagree on which number is the threshold. |
+| Q9 | M2 | `CANCELLED` exists but no cancel endpoint does. Who cancels, and how? |
+| Q11 | M2 | Is INR the only MVP currency, and where is the supported-currency list configured? |
+| Q12 / G11 | M3 | A mid-day policy change to the daily limit: what happens to that day's bucket `limit_minor`? How do request expiry, reservation expiry, and the retry window relate? |
+| Q13 / G15 | M4 | Idempotency scope for human approve/deny keys: `approvals.idempotency_key` or `idempotency_records`? |
+| Q3 | M5 | Who calls `POST /v1/purchase-requests/{id}/authorization`? Plan §8 has the execution adapter obtain the grant; ADR-035 says agents cannot issue grants. |
+| Q6 / G16 | M5 | Policy revalidation at execution (ADR-027) has no M5 task; is it also done at grant issuance? |
+| G7 | M5 | Lost grant-issuance response: only the hash is stored and one grant per purchase is allowed, so the adapter cannot recover. |
+| G10 | M5 | The simulator needs its own durable store to deduplicate on `execution_id`. |
+| Q7 | M8 | Plan §3 puts the agent tool adapter in the MVP; §12 puts it in M8. |
+| Q8 | M6 | `GET /v1/audit-events` has no delivering task before M7 needs it. |
+| Q10 | M8 | `list_agent_allowed_merchants` needs a merchant read endpoint and registry that the plan does not define. |
+| G13 | M6 | No task builds request-size limits or the outbox-backlog alert. Tasks added: M1-11, M6-12. |
+| G14 | M2 | The janitor arrives in M2-11 but the worker process enters Compose only at M5-10. Resolved: M2-11 now includes adding the worker to Compose. |
+
 ## Iteration log
 
 Newest first. One entry per working session that changed direction, found something
 unexpected, or closed a milestone. Routine progress belongs in `docs/TASKS.md`.
+
+### 2026-12-17 — M0 closed locally
+
+- `developer` built the Alembic baseline and two DB roles (ADR-054) and fixed the layering issues the
+  architect found; `deploy` wrote CI (ADR-055); `qa` built the Testcontainers harness and reviewed M0
+  independently, finding ten defects. D1, D3, D4, D5, D7 were fixed and re-verified by QA; D2 is partly
+  fixed (follow-ups D2a/D2b → M1-15); D6, D8, D9, D10 became tasks M9-08, M1-12, M1-13, M1-14.
+- QA proved its role tests can fail by running them against a deliberately weakened database (9 failed).
+- Lesson: the independent QA pass found real issues in code that had passed every developer gate,
+  including a cluster-wide TEMP privilege and an allow-list redactor. Keep QA briefs free of the developer's conclusions.
+
+### 2026-12-17 — M0 docs, API skeleton, Compose stack
+
+- `design` wrote `docs/PRD.md`; `architect` wrote `docs/ARCHITECTURE.md`, `docs/FAILURE_MATRIX.md`, `docs/SECURITY.md`
+  and drafted ADR-049 to 052, which the user accepted. Their open questions are in "Open questions" above.
+- `developer` built the API skeleton (health, readiness, problem+json, JSON logs). G1 re-run by the coordinator: 50 passed.
+- `deploy` built the Compose stack; `/readyz` 200 with all three dependencies up, 503 naming Redis when it was stopped.
+  Host ports: API 8080 and Redis 6380, because 8000 and 6379 were already taken on the development machine.
+- The HLD image differs from plan §4 in nine places (`docs/ARCHITECTURE.md` §12); the plan was followed in each.
 
 ### 2026-12-16 — Decisions accepted, repository initialised
 

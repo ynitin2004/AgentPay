@@ -1,0 +1,21 @@
+# Allow-list: the API image needs only the project metadata, the lock file, and the source.
+*
+!pyproject.toml
+!uv.lock
+!.python-version
+!README.md
+!packages/
+!apps/
+
+# Never send these to the build context, even under an allowed directory.
+**/.venv
+**/.git
+**/__pycache__
+**/*.py[cod]
+**/.mypy_cache
+**/.ruff_cache
+**/.pytest_cache
+**/.hypothesis
+**/.env
+**/.env.*
+**/node_modules
