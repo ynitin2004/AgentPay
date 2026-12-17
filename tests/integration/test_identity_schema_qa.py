@@ -22,12 +22,14 @@ from typing import Any
 
 import psycopg
 import pytest
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from psycopg import errors, sql
 
 from agentpay.identity.names import normalize_name
 from agentpay.infrastructure.settings import APP_ROLE, MIGRATION_ROLE
 
-from .conftest import SCHEMA, PostgresInstance
+from .conftest import REPO_ROOT, SCHEMA, PostgresInstance
 
 pytestmark = pytest.mark.integration
 
@@ -504,12 +506,48 @@ def _snapshot(conn: psycopg.Connection, tables: tuple[str, ...]) -> dict[str, li
     }
 
 
-def test_the_migration_graph_has_one_head_and_hardening_is_it(
+# The fragment each M1-22 CHECK gained over 18bb3aa4fb5a, as pg_get_constraintdef renders it.
+_HARDENING_FRAGMENTS = {
+    ("tenants", "tenants_name_chars"): "NFC NORMALIZED",
+    ("agents", "agents_name_chars"): "NFC NORMALIZED",
+    ("agent_credentials", "agent_credentials_scopes_valid"): "array_lower(scopes, 1) = 1",
+    ("agent_credentials", "agent_credentials_lifetime"): "isfinite(expires_at)",
+    ("audit_events", "audit_events_correlation_id_format"): "!~* 'agp_'",
+    ("security_events", "security_events_correlation_id_format"): "!~* 'agp_'",
+}
+
+
+def test_the_migration_graph_has_one_head_and_hardening_is_in_force_at_it(
     postgres: PostgresInstance, fresh_database: str
 ) -> None:
+    # One head, the hardening revision is on its chain, and after `upgrade head` its six CHECKs
+    # still carry the M1-22 rules: a later revision may follow it, but may not undo it.
     heads = postgres.alembic("heads", database=fresh_database)
     assert heads.returncode == 0, heads.stderr
-    assert [line.split()[0] for line in heads.stdout.splitlines() if line.strip()] == [HARDENING]
+    head_ids = [line.split()[0] for line in heads.stdout.splitlines() if line.strip()]
+    assert len(head_ids) == 1, head_ids
+    config = Config(str(REPO_ROOT / "alembic.ini"))
+    config.attributes["configure_logger"] = False
+    chain = {
+        rev.revision
+        for rev in ScriptDirectory.from_config(config).iterate_revisions(head_ids[0], "base")
+    }
+    assert HARDENING in chain
+
+    _alembic_ok(postgres, fresh_database, "upgrade", "head")
+    with postgres.connect_migrator(fresh_database) as conn:
+        rows = conn.execute(
+            "SELECT c.relname, k.conname, pg_get_constraintdef(k.oid)"
+            " FROM pg_catalog.pg_constraint k"
+            " JOIN pg_catalog.pg_class c ON c.oid = k.conrelid"
+            " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+            " WHERE n.nspname = %s AND k.contype = 'c' AND k.convalidated",
+            (SCHEMA,),
+        ).fetchall()
+    definitions = {(str(t), str(c)): str(d) for t, c, d in rows}
+    for key, fragment in _HARDENING_FRAGMENTS.items():
+        assert key in definitions, key
+        assert fragment in definitions[key], (key, definitions[key])
 
 
 # ---- M1-22: correlation IDs never carry agp_ (ADR-069) -----------------------------------------

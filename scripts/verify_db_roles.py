@@ -4,8 +4,8 @@ Run after ``alembic upgrade head`` (``make verify-db-roles``). Connects with the
 ``AGENTPAY_POSTGRES_*`` settings as the API and Alembic, and checks that:
 
 - neither role is a superuser or can create roles or databases;
-- the application role cannot create anything (table, temporary table, schema) and cannot
-  touch Alembic's version table;
+- the application role cannot create anything (table, temporary table, schema) and can read
+  but not change Alembic's version table (ADR-071);
 - the application role has TEMPORARY on no database in the cluster and CONNECT on none but
   the AgentPay database (catalog check; a database created after the bootstrap fails this
   until ``infra/postgres/bootstrap-roles.sh`` is re-run);
@@ -141,6 +141,12 @@ def main() -> int:
                     app,
                     f"{APP_ROLE} updates public.alembic_version",
                     sql.SQL("UPDATE public.alembic_version SET version_num = version_num"),
+                )
+                # ADR-071: /readyz reads the stored revision as the application role.
+                checks.allowed(
+                    app,
+                    f"{APP_ROLE} reads public.alembic_version",
+                    sql.SQL("SELECT version_num FROM public.alembic_version"),
                 )
 
                 row_id = uuid.uuid4()

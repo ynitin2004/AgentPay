@@ -478,6 +478,8 @@ to existing databases and is not edited):
   It is the global form, without `IN SCHEMA agentpay`, because per-schema default privileges
   can only add to the global defaults, never remove from them; the per-schema `REVOKE` would
   be a silent no-op and every new function would still be executable by PUBLIC.
+- The application role's SELECT on `public.alembic_version` (ADR-071) is in revision
+  `343bce3dc788`, after `4f0ffc4a5b5a`; see §4.1.
 
 ```sql
 -- No M1 use case deletes; no use case updates a tenant.
@@ -522,14 +524,14 @@ baseline and `da22c6d2308c` set them (downgrading `da22c6d2308c` restores Postgr
 built-in function-EXECUTE default). The migration role keeps full rights as owner; append-only protects
 against the running application, not against a migration.
 
-### 4.1 `public.alembic_version` and the readiness schema check (ADR-071, M1-12)
+### 4.1 `public.alembic_version` and the readiness schema check (ADR-071, M1-12, built in M1-25)
 
 `alembic_version` stays in schema `public`, owned by `agentpay_migrator` (ADR-054). The
 baseline default privileges cover schema `agentpay` only, so until M1-12 the application role
 has no privilege on it. `/readyz` needs to read it, and only to read it.
 
-Revision (new, M1-12; `down_revision = "4f0ffc4a5b5a"`, the M1-22 schema hardening; file
-`migrations/versions/20261217_<rev>_readiness_reads_schema_revision.py`):
+Revision `343bce3dc788` (M1-25; `down_revision = "4f0ffc4a5b5a"`, the M1-22 schema hardening;
+file `migrations/versions/20261217_343bce3dc788_readiness_reads_schema_revision.py`):
 
 ```sql
 -- upgrade

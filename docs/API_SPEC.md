@@ -391,6 +391,7 @@ are rejected. Scopes are case-sensitive.
 | `200` | `{"status": "ready", "dependencies": {"postgres": "reachable", "redis": "reachable", "redpanda": "reachable"}}`, `Cache-Control: no-store` |
 | `503` | Problem `service_not_ready`, `detail` names the unreachable dependencies, extension `unavailable_dependencies` (for example `["redis"]`), `Cache-Control: no-store` |
 | M1-12 change | The `postgres` check becomes a real login as the application role plus a migration-head check. A wrong application password or an unmigrated database reports `postgres` unavailable (`503`). The response shape does not change. |
+| Schema revision (ADR-071, M1-25) | A database **behind** this code (an earlier known revision, or not migrated) is `503`. A database **ahead** of it (a revision this code does not know, as during a migrate-then-deploy rollout) reports `postgres` as `reachable` and the API as ready; the only signal is the WARNING log `readiness.schema_revision_unrecognised`. Detail in DATA_MODEL §4.1. |
 
 ### 6.3 `POST /v1/tenants` — create tenant (plan §7)
 

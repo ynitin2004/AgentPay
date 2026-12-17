@@ -1,0 +1,49 @@
+"""The schema revision this code was written against, and how readiness reads the stored one.
+
+ADR-071, DATA_MODEL §4.1. The API image does not contain ``migrations/``, so the expected
+revision is a constant here rather than an Alembic script parse at runtime. This module imports
+nothing, so the readiness check stays independent of Alembic. ``tests/unit/test_schema_revision.py``
+fails unless ``KNOWN_SCHEMA_REVISIONS`` equals the script chain base → head with one head:
+every new revision appends its ID here in the same change.
+"""
+
+KNOWN_SCHEMA_REVISIONS: tuple[str, ...] = (
+    "cc84b7d51d61",  # baseline: schema agentpay, default privileges (ADR-054)
+    "da22c6d2308c",  # functions not executable by PUBLIC (M1-14)
+    "18bb3aa4fb5a",  # M1 identity tables
+    "4f0ffc4a5b5a",  # M1-22 schema hardening
+    "343bce3dc788",  # agentpay_app may SELECT public.alembic_version (ADR-071)
+)
+"""Every revision of the linear chain, base first."""
+
+EXPECTED_SCHEMA_REVISION: str = KNOWN_SCHEMA_REVISIONS[-1]
+
+
+class SchemaRevisionStatus:
+    """What the rows of ``SELECT version_num FROM public.alembic_version`` say."""
+
+    CURRENT = "current"
+    """One row, equal to the last known revision: ready."""
+    BEHIND = "behind"
+    """One row naming an earlier known revision; a revision this code needs is missing."""
+    UNKNOWN = "unknown"
+    """One row naming a revision this code does not know: the database is ahead (a
+    migrate-then-deploy rollout) or diverged. Ready, but logged (ADR-071)."""
+    INVALID = "invalid"
+    """Zero rows, several rows, or a row that is not a single string."""
+
+
+def schema_revision_status(
+    rows: list[tuple[object, ...]], known: tuple[str, ...] = KNOWN_SCHEMA_REVISIONS
+) -> str:
+    """Map the version table's rows to a ``SchemaRevisionStatus`` value."""
+    if len(rows) != 1 or len(rows[0]) != 1:
+        return SchemaRevisionStatus.INVALID
+    (revision,) = rows[0]
+    if not isinstance(revision, str):
+        return SchemaRevisionStatus.INVALID
+    if revision == known[-1]:
+        return SchemaRevisionStatus.CURRENT
+    if revision in known:
+        return SchemaRevisionStatus.BEHIND
+    return SchemaRevisionStatus.UNKNOWN
