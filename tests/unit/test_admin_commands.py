@@ -66,7 +66,8 @@ class CountingCounter:
 @pytest.fixture
 def store() -> IdentityStore:
     store = IdentityStore()
-    store.state.tenants.update({TENANT_A, TENANT_B})
+    store.state.seed_tenant(TENANT_A)
+    store.state.seed_tenant(TENANT_B)
     return store
 
 

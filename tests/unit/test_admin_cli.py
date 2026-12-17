@@ -77,7 +77,7 @@ def _restore_root_logger() -> Iterator[None]:
 @pytest.fixture
 def store() -> IdentityStore:
     store = IdentityStore()
-    store.state.tenants.add(TENANT)
+    store.state.seed_tenant(TENANT)
     return store
 
 
@@ -299,7 +299,7 @@ def test_set_platform_admin_and_revoke_print_the_new_state(store: IdentityStore)
 
 def test_a_second_tenant_is_refused_with_exit_1_and_no_change(store: IdentityStore) -> None:
     other = uuid.UUID("01930000-0000-7000-8000-00000000000b")
-    store.state.tenants.add(other)
+    store.state.seed_tenant(other)
     _run(store, *GRANT, "--role", "tenant_admin")
     before = store.state.copy()
 

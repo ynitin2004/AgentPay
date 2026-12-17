@@ -28,6 +28,17 @@ class ProblemCode(StrEnum):
     CREDENTIAL_REVOKED = "credential_revoked"
     AUTHENTICATION_UNAVAILABLE = "authentication_unavailable"
     INSUFFICIENT_SCOPE = "insufficient_scope"
+    INSUFFICIENT_ROLE = "insufficient_role"
+    PRINCIPAL_TYPE_NOT_ALLOWED = "principal_type_not_allowed"
+    # M1 tenant and agent endpoints (API_SPEC §2.2, §6.3-§6.9).
+    FORBIDDEN_FIELD = "forbidden_field"
+    UNSUPPORTED_MEDIA_TYPE = "unsupported_media_type"
+    INVALID_CURSOR = "invalid_cursor"
+    IDEMPOTENCY_NOT_SUPPORTED = "idempotency_not_supported"
+    TENANT_NAME_CONFLICT = "tenant_name_conflict"
+    AGENT_NAME_CONFLICT = "agent_name_conflict"
+    AGENT_REVOKED = "agent_revoked"
+    CREDENTIAL_ROTATION_CONFLICT = "credential_rotation_conflict"
     PAYLOAD_TOO_LARGE = "payload_too_large"
 
 
@@ -44,6 +55,16 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.CREDENTIAL_REVOKED: "Credential revoked",
     ProblemCode.AUTHENTICATION_UNAVAILABLE: "Authentication unavailable",
     ProblemCode.INSUFFICIENT_SCOPE: "Insufficient scope",
+    ProblemCode.INSUFFICIENT_ROLE: "Insufficient role",
+    ProblemCode.PRINCIPAL_TYPE_NOT_ALLOWED: "Principal type not allowed",
+    ProblemCode.FORBIDDEN_FIELD: "Field cannot be set",
+    ProblemCode.UNSUPPORTED_MEDIA_TYPE: "Unsupported media type",
+    ProblemCode.INVALID_CURSOR: "Invalid cursor",
+    ProblemCode.IDEMPOTENCY_NOT_SUPPORTED: "Idempotency key not supported",
+    ProblemCode.TENANT_NAME_CONFLICT: "Tenant name already in use",
+    ProblemCode.AGENT_NAME_CONFLICT: "Agent name already in use",
+    ProblemCode.AGENT_REVOKED: "Agent revoked",
+    ProblemCode.CREDENTIAL_ROTATION_CONFLICT: "Credential rotation conflict",
     ProblemCode.PAYLOAD_TOO_LARGE: "Payload too large",
 }
 

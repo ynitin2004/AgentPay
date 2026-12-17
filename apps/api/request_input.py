@@ -1,0 +1,318 @@
+"""Request input for the human-only endpoints, read only after the caller is authorised
+(API_SPEC §1.4, §1.6, §5; DATA_MODEL §9.8, §14).
+
+FastAPI would parse a declared body parameter before any dependency runs, so an
+unauthenticated caller could learn how its body was parsed (API_SPEC §1.6 note). Instead no
+route declares a body or query parameter: ``admin_input`` builds a dependency that depends on
+the access dependency, then reads the body and the query string and applies step 6 of the
+order of checks:
+
+1. ``415 unsupported_media_type`` for a body that is not ``application/json`` (UTF-8);
+2. ``400 idempotency_not_supported`` for any ``Idempotency-Key`` on a mutating endpoint;
+3. ``422 forbidden_field`` for a server-owned name in the body or the query string, recorded
+   as ``request.rejected`` in the caller's tenant (R18);
+4. ``422 validation_error`` for malformed JSON, a body that is not an object, a duplicate key,
+   ``null``, unknown query parameters, or a body on an endpoint that takes none.
+
+Field-level validation (types, unknown fields) is done by the route with the endpoint's
+transport model, and the business rules by the use case; both answer ``422
+validation_error``. No caller value is echoed in a problem; a location names a field of the
+endpoint, or only ``query`` for a parameter the endpoint does not have.
+
+No ``from __future__ import annotations``: FastAPI reads the ``Depends`` inside ``Annotated``
+of the dependencies built in ``admin_input`` at definition time.
+"""
+
+import decimal
+import json
+import logging
+import uuid
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from enum import Enum
+from typing import Annotated, Any, NoReturn, Protocol
+
+from fastapi import Depends, Request
+from pydantic import BaseModel, ValidationError
+
+from agentpay.application.context import RequestOrigin
+from agentpay.application.record_rejection import RecordRejection
+from agentpay.audit.actions import SERVER_OWNED_FIELDS
+from agentpay.audit.records import Actor
+from agentpay.domain.problem_details import ProblemCode, ProblemDetails
+from apps.api.auth import request_origin
+from apps.api.errors import ProblemError
+
+logger = logging.getLogger(__name__)
+
+IDEMPOTENCY_KEY_HEADER = "idempotency-key"
+_JSON_MEDIA_TYPE = "application/json"
+
+
+class AuthorisedCaller(Protocol):
+    """What the access dependency yields: ``AdminContext`` or ``PlatformAdminContext``."""
+
+    @property
+    def tenant_id(self) -> uuid.UUID | None: ...
+
+    @property
+    def actor(self) -> Actor: ...
+
+    @property
+    def correlation_id(self) -> str: ...
+
+
+class BodyRule(Enum):
+    JSON_OBJECT = "json_object"
+    """POST/PATCH with fields: a JSON object is required."""
+    EMPTY = "empty"
+    """POST that takes no input (revoke): any non-empty body is refused."""
+    IGNORED = "ignored"
+    """GET: the body has no meaning and is not read."""
+
+
+@dataclass(frozen=True, slots=True)
+class InputRules:
+    body: BodyRule
+    allowed_owned_fields: frozenset[str] = frozenset()
+    """Server-owned names this endpoint accepts (``scopes`` on register, ``status`` on PATCH)."""
+    query_fields: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
+class AdminRequest[C]:
+    caller: C
+    origin: RequestOrigin
+    body: Mapping[str, Any]
+    """The decoded JSON object; empty when the endpoint takes no body."""
+    query: Mapping[str, str]
+
+
+def problem(
+    code: ProblemCode, status: int, detail: str, origin: RequestOrigin, **extensions: Any
+) -> ProblemError:
+    return ProblemError(
+        ProblemDetails(
+            code=code,
+            status=status,
+            detail=detail,
+            correlation_id=origin.correlation_id,
+            extensions=extensions,
+        )
+    )
+
+
+def error_item(location: Iterable[str], message: str, kind: str) -> dict[str, Any]:
+    """One entry of the ``errors`` extension (API_SPEC §2.2): never the offending value."""
+    return {"location": list(location), "message": message, "type": kind}
+
+
+def validation_error(origin: RequestOrigin, errors: list[dict[str, Any]]) -> ProblemError:
+    return problem(
+        ProblemCode.VALIDATION_ERROR,
+        422,
+        f"The request has {len(errors)} invalid field(s).",
+        origin,
+        errors=errors,
+    )
+
+
+def validate_body[ModelT: BaseModel](
+    model: type[ModelT], body: Mapping[str, Any], origin: RequestOrigin
+) -> ModelT:
+    """``body`` as the endpoint's transport model, or ``422 validation_error``."""
+    try:
+        return model.model_validate(dict(body))
+    except ValidationError as error:
+        # `input` and `ctx` are dropped: they echo caller data, which may be a secret.
+        raise validation_error(
+            origin,
+            [
+                error_item(
+                    ["body", *(str(part) for part in item.get("loc", ()))],
+                    str(item.get("msg", "")),
+                    str(item.get("type", "")),
+                )
+                for item in error.errors()
+            ],
+        ) from None
+
+
+def admin_input[C: AuthorisedCaller](
+    access: Callable[..., C], rules: InputRules, record: RecordRejection | None
+) -> Callable[..., AdminRequest[C]]:
+    """The dependency a human-only route takes instead of body and query parameters.
+
+    ``record`` writes R18; ``None`` only in an application built without identity wiring,
+    where ``access`` already fails closed before any input is read.
+    """
+
+    async def body_after_access(
+        request: Request, caller: Annotated[Any, Depends(access)]
+    ) -> tuple[Any, bytes]:
+        # The access dependency has run (and passed) before a byte of the body is read.
+        if rules.body is BodyRule.IGNORED:
+            return caller, b""
+        return caller, await request.body()
+
+    def checked_input(
+        request: Request, received: Annotated[tuple[Any, bytes], Depends(body_after_access)]
+    ) -> AdminRequest[Any]:
+        caller, raw = received
+        origin = request_origin(request)
+        body = _check(request, raw, rules, caller, origin, record)
+        return AdminRequest(
+            caller=caller, origin=origin, body=body, query=dict(request.query_params)
+        )
+
+    return checked_input
+
+
+def _check(
+    request: Request,
+    raw: bytes,
+    rules: InputRules,
+    caller: AuthorisedCaller,
+    origin: RequestOrigin,
+    record: RecordRejection | None,
+) -> Mapping[str, Any]:
+    mutating = rules.body is not BodyRule.IGNORED
+    if mutating and raw:
+        _require_json_media_type(request, origin)
+    if mutating and IDEMPOTENCY_KEY_HEADER in request.headers:
+        raise problem(
+            ProblemCode.IDEMPOTENCY_NOT_SUPPORTED,
+            400,
+            "This endpoint does not accept an Idempotency-Key.",
+            origin,
+        )
+    query = request.query_params.multi_items()
+    decoded: Any = None
+    body_error: dict[str, Any] | None = None
+    if mutating and (raw or rules.body is BodyRule.JSON_OBJECT):
+        decoded, body_error = _decode(raw)
+    body_names = list(decoded) if isinstance(decoded, dict) else []
+    forbidden = [
+        (location, name)
+        for location, names in (("body", body_names), ("query", [k for k, _ in query]))
+        for name in names
+        if name in SERVER_OWNED_FIELDS
+        and not (location == "body" and name in rules.allowed_owned_fields)
+        and not (location == "query" and name in rules.query_fields)
+    ]
+    if forbidden:
+        _record_forbidden(caller, sorted({name for _, name in forbidden}), origin, record)
+        raise problem(
+            ProblemCode.FORBIDDEN_FIELD,
+            422,
+            f"The request sets {len(forbidden)} field(s) that only the server sets.",
+            origin,
+            errors=[
+                error_item([location, name], "This field is set by the server.", "forbidden_field")
+                for location, name in forbidden
+            ],
+        )
+    errors = _query_errors(query, rules)
+    if body_error is not None:
+        errors.insert(0, body_error)
+    elif rules.body is BodyRule.EMPTY and raw:
+        errors.insert(0, error_item(["body"], "This endpoint takes no body.", "body_not_allowed"))
+    elif isinstance(decoded, dict):
+        errors[:0] = [
+            error_item(["body", name], "Must not be null.", "null_not_allowed")
+            for name, value in decoded.items()
+            if value is None
+        ]
+    if errors:
+        raise validation_error(origin, errors)
+    return decoded if rules.body is BodyRule.JSON_OBJECT else {}
+
+
+def _require_json_media_type(request: Request, origin: RequestOrigin) -> None:
+    values = request.headers.getlist("content-type")
+    if len(values) != 1 or not _is_json_utf8(values[0]):
+        raise problem(
+            ProblemCode.UNSUPPORTED_MEDIA_TYPE,
+            415,
+            "The request body must be application/json (UTF-8).",
+            origin,
+        )
+
+
+def _is_json_utf8(value: str) -> bool:
+    media_type, *parameters = (part.strip() for part in value.split(";"))
+    if media_type.lower() != _JSON_MEDIA_TYPE:
+        return False
+    for parameter in parameters:
+        name, _, parameter_value = parameter.partition("=")
+        if name.strip().lower() != "charset":
+            return False
+        if parameter_value.strip().strip('"').lower() not in ("utf-8", "utf8"):
+            return False
+    return True
+
+
+class _DuplicateKeyError(ValueError):
+    pass
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateKeyError
+        result[key] = value
+    return result
+
+
+def _reject_constant(_: str) -> NoReturn:
+    raise ValueError("NaN and Infinity are not JSON")
+
+
+def _decode(raw: bytes) -> tuple[Any, dict[str, Any] | None]:
+    """The decoded body, or an error item. Numbers with a fraction or exponent become
+    ``Decimal``, never ``float`` (AGENTS.md "Money"); strict models then refuse them."""
+    try:
+        decoded = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_keys,
+            parse_float=decimal.Decimal,
+            parse_constant=_reject_constant,
+        )
+    except _DuplicateKeyError:
+        return None, error_item(["body"], "A field appears more than once.", "duplicate_key")
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, error_item(["body"], "The body is not valid UTF-8 JSON.", "json_invalid")
+    if not isinstance(decoded, dict):
+        return None, error_item(["body"], "The body must be a JSON object.", "object_type")
+    return decoded, None
+
+
+def _query_errors(query: list[tuple[str, str]], rules: InputRules) -> list[dict[str, Any]]:
+    errors: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for name, _ in query:
+        if name not in rules.query_fields:
+            # The name is caller input and is not echoed.
+            errors.append(error_item(["query"], "Unknown query parameter.", "extra_forbidden"))
+        elif name in seen:
+            errors.append(
+                error_item(["query", name], "The parameter appears more than once.", "duplicate")
+            )
+        seen.add(name)
+    return errors
+
+
+def _record_forbidden(
+    caller: AuthorisedCaller,
+    fields: list[str],
+    origin: RequestOrigin,
+    record: RecordRejection | None,
+) -> None:
+    tenant_id = caller.tenant_id
+    if record is None or tenant_id is None:
+        # A platform admin with no membership has no tenant audit to write to, and no
+        # security_events reason covers R18 (open question for design, reported with M1-06).
+        logger.warning("request.rejected.no_tenant", extra={"fields": fields})
+        return
+    record.forbidden_fields(tenant_id, caller.actor, fields, origin)

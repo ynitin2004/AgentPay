@@ -286,7 +286,7 @@ build the record the way M1-05 will, from an `AuthenticateAgent` rejection.
 | R5 on a real credential has no tenant and writes no audit row | `I::test_secret_mismatch_on_a_real_credential_stores_only_its_id` |
 | Each reason fills exactly the columns of DATA_MODEL §11.2 (required columns required, others refused, principal type fixed) and every reason round-trips through the schema checks | `U::test_a_column_the_reason_*`, `U::test_each_reason_*`, `I::test_every_reason_round_trips_through_the_database_checks`, `SQ::test_every_reason_has_a_column_rule_matching_its_principal` |
 | Tenant-less failures cannot be `auth.rejected` audit rows (every tenant-less `AuthFailureReason`, upper-case and padded spellings, non-text reasons); the `AuthFailureReason` enum itself is accepted | `U::test_a_tenantless_failure_cannot_become_an_audit_row`, `SQ::test_auth_rejected_*` |
-| Tenant-less failures cannot be audited under **any** action | **Not met**: `SQ::test_no_audit_action_accepts_a_tenantless_failure_reason` (strict xfail QA-M1-18-3) |
+| Tenant-less failures cannot be audited under **any** action | `SQ::test_no_audit_action_accepts_a_tenantless_failure_reason` (strict xfail QA-M1-18-3; XPASSes since M1-06 made `access.denied` accept only `principal_type_not_allowed`, `insufficient_role`, `insufficient_scope`; QA to retire the xfail) |
 | A `Secret` is refused by every text column and the human pair; a presented credential is refused as method and client address; human IDs over 255 characters are refused | `U::test_a_secret_cannot_be_put_in_a_text_column`, `SQ::test_a_secret_object_is_refused_*`, `SQ::test_a_presented_credential_is_refused_by_the_constrained_text_columns` |
 | No row carries a full credential through `correlation_id` (ADR-069 (2); fixed in M1-05, QA-M1-18-4) | `SQ::test_a_presented_credential_is_refused_as_a_correlation_id` (6 spellings, refused for the prefix, value not echoed), `SQ::test_an_audit_record_refuses_*`; control `SQ::test_the_correlation_pattern_admits_the_credential_shape_without_its_prefix` |
 | `id`, `credential_id`, `reason`, `principal_type` are type-checked, so a presented credential in `credential_id` never reaches the driver (fixed in M1-05, QA-M1-18-2); the app engine hides bound parameters from database errors | `SQ::test_identifier_and_reason_columns_are_type_checked` (8, `TypeError` naming the column), `IQ::test_a_presented_credential_in_credential_id_never_reaches_the_driver`, `IQ::test_the_app_engine_hides_bound_parameters_from_database_errors`; also `IQ::test_a_mistyped_credential_id_never_lands_in_a_row` |
@@ -421,7 +421,9 @@ Observations (no acceptance criterion broken):
 `tests/integration/test_human_authentication_qa.py` (QA). The layer beneath HTTP only: the
 `Authorization` routing (`agp_` or JWT), the `security_events` row per rejection, the
 `401`/`503` mapping, and calling `human_token_verifier_from_settings` at process start are
-wired after M1-05 and are not tested here.
+tested with the HTTP wiring (M1-16): `tests/unit/test_human_request_authentication.py`,
+`tests/unit/test_api_startup.py`, and the human-path tests in
+`tests/integration/test_admin_endpoints_http.py`.
 
 | Guarantee | Test |
 | --- | --- |
@@ -549,6 +551,26 @@ to before (`grant_role.py` `ddd3970d…3e406a83`, `set_platform_admin.py` `a2cf6
 | C: `GrantRole` other-tenant check removed | 3 | `CQ` 1 |
 | D: `SetPlatformAdmin` "already set" check disabled | 4 | `CQ` 2 |
 | E: `SetPlatformAdmin` security-event insert removed | 6 | `CQ` 2 failed + 1 reconciliation error |
+
+### M1 tenant and agent endpoints (M1-06) and failure counters (ADR-070)
+
+`UE` = `tests/unit/test_admin_endpoints.py` (the real app, in-memory fakes, callers signed in
+with real ES256 tokens for humans seeded in the fake store);
+`IE` = `tests/integration/test_admin_endpoints_http.py` (PostgreSQL as `agentpay_app`);
+`UP` = `tests/unit/test_post_authentication_rejections.py`; `UC` =
+`tests/unit/test_list_cursor.py`; `UT` = `tests/unit/test_create_tenant.py`; `UF` =
+`tests/unit/test_authentication_failure_counters.py`.
+
+| Guarantee | Test |
+| --- | --- |
+| Every route of API_SPEC §6.3–§6.9 succeeds with its status, body and `Location`, and writes its §9 audit action in the same transaction as the change (same `xmin`) | `UE`, `IE`, `UT` |
+| Check order: authentication, then 415, 400 `Idempotency-Key`, 422 `forbidden_field` (R18), 422 `validation_error` / 400 `invalid_cursor`, 404 (R17), 409 | `UE` |
+| Tenant comes from the principal only; another tenant's agent is a 404 identical to a missing one; non-canonical IDs are a 404 with `requested_id_valid: false` | `UE`, `IE` |
+| Human-only routes fail closed: no wiring → 503; a malformed JWT → 401 and a `jwt_malformed` row; an agent credential → 403 `principal_type_not_allowed` and an R12 `access.denied` row | `UE`, `IE` |
+| M1-16 wiring: R9/R10 rows with no issuer/subject; no key → 503 counted `human/verifier_unavailable`; principal read failure → 503 counted `human/error`; R13 on `/v1/agents/me`, R14/R15 → `access.denied` in the human's tenant or a `security_events` row naming the human; claims grant nothing; role changes apply on the next request; hosted start without a key refused | `tests/unit/test_human_request_authentication.py`, `tests/unit/test_api_startup.py`, `IE` |
+| Keyset cursor (DATA_MODEL §9.9, ADR-065): strict decoding, reuse with another filter → 400, paging returns every agent once | `UC`, `UE` |
+| QA-M1-18-3: `access.denied` accepts only `principal_type_not_allowed`, `insufficient_role`, `insufficient_scope`; `forbidden_field` and `resource.not_found` metadata are checked | `UP` |
+| ADR-070: `agentpay_authentication_unavailable` counts exactly once per 503 with the right labels (DB error → `agent/error`, missing pepper → `agent/key_unavailable`, JWT → `human/verifier_unavailable`); `agentpay_rejection_record_failures` counts a failed R1–R3 (`security_events`) or `record_rejection` (`audit_events`) write while the original status is kept; label sets are closed and pre-initialised; all three counters share one registry | `UF`, `UP` |
 
 ### Known defects held as strict xfails
 

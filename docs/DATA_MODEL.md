@@ -1022,7 +1022,7 @@ credential ID, tenant ID, or path is ever a label.
 
 | Metric (type) | Labels (closed set) | Incremented | Where |
 | --- | --- | --- | --- |
-| `agentpay_authentication_unavailable_total` (counter) | `principal_type` ∈ {`agent`, `human`} (bearer routing, as ADR-067); `cause` ∈ {`error`, `key_unavailable`, `verifier_unavailable`} | Once per `503 authentication_unavailable` (R11), after the failure, before the error leaves the application layer. `error`: any exception while verifying (§9.6, §9.7); `key_unavailable`: F-31; `verifier_unavailable`: F-32 and, until M1-16, every JWT | The outermost authentication use case: `AuthenticateAgentRequest` (agent endpoints), M1-16's human equivalent |
+| `agentpay_authentication_unavailable_total` (counter) | `principal_type` ∈ {`agent`, `human`} (bearer routing, as ADR-067); `cause` ∈ {`error`, `key_unavailable`, `verifier_unavailable`} | Once per `503 authentication_unavailable` (R11), after the failure, before the error leaves the application layer. `error`: any exception while verifying (§9.6, §9.7); `key_unavailable`: F-31; `verifier_unavailable`: F-32 (no human key material) | The outermost authentication use case: `AuthenticateAgentRequest`, which authenticates both bearer kinds on every endpoint (agent path and, since M1-16, the human path) |
 | `agentpay_rejection_record_failures_total` (counter) | `table` ∈ {`security_events`, `audit_events`} | Once per rejection record whose own-transaction write failed while the `4xx` was still returned; **after** the write has failed and rolled back, beside the ERROR log | R1–R3 (`AuthenticationRejections.record_without_read`), R9/R10 (§9.7), R12–R18 (`RecordRejection`, §9.8) |
 
 Not counted by `agentpay_rejection_record_failures_total`: a record lost inside the

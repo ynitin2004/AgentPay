@@ -1,11 +1,12 @@
 """In-memory Unit of Work and repositories for the identity use cases.
 
 They honour the protocols' contracts, including the error behaviour the SQL repositories get
-from database constraints (DATA_MODEL §12): a case-insensitive agent-name clash raises
-``AgentNameConflictError``; a second current credential or a reused ``replaces_credential_id``
-raises ``CredentialRotationConflictError``; a duplicate hash raises
-``CredentialHashCollisionError``. Work is applied to a copy and published only on ``commit``,
-so a use case that raises leaves the store unchanged, as a rolled-back transaction would.
+from database constraints (DATA_MODEL §12): a case-insensitive name clash raises
+``AgentNameConflictError`` or ``TenantNameConflictError``; a second current credential or a
+reused ``replaces_credential_id`` raises ``CredentialRotationConflictError``; a duplicate
+hash raises ``CredentialHashCollisionError``. Work is applied to a copy and published only on
+``commit``, so a use case that raises leaves the store unchanged, as a rolled-back transaction
+would.
 Row locks are not modelled: these tests are single-threaded, and the lock behaviour is proved
 against PostgreSQL in tests/integration/test_credentials.py.
 """
@@ -15,7 +16,7 @@ from __future__ import annotations
 import dataclasses
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Self
 
@@ -23,6 +24,7 @@ from agentpay.application.errors import (
     AgentNameConflictError,
     CredentialHashCollisionError,
     CredentialRotationConflictError,
+    TenantNameConflictError,
 )
 from agentpay.application.repositories import (
     AgentRow,
@@ -30,11 +32,13 @@ from agentpay.application.repositories import (
     HumanAuthorityRow,
     HumanPrincipalRow,
     TenantMembershipRow,
+    TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.principals import Role
+from agentpay.identity.tenants import TenantStatus
 
 
 def _is_current(row: CredentialRow) -> bool:
@@ -61,7 +65,17 @@ class IdentityState:
     security_events: list[SecurityEventRecord] = field(default_factory=list)
     human_principals: dict[uuid.UUID, HumanPrincipalRow] = field(default_factory=dict)
     memberships: dict[uuid.UUID, MembershipRow] = field(default_factory=dict)
-    tenants: set[uuid.UUID] = field(default_factory=set)
+    tenants: dict[uuid.UUID, TenantRow] = field(default_factory=dict)
+
+    def seed_tenant(self, tenant_id: uuid.UUID) -> None:
+        """Add an ``ACTIVE`` tenant with a name unique to its ID, for tests that need only
+        the row to exist."""
+        self.tenants[tenant_id] = TenantRow(
+            id=tenant_id,
+            name=f"tenant-{tenant_id}",
+            status=TenantStatus.ACTIVE,
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
 
     def copy(self) -> IdentityState:
         return IdentityState(
@@ -71,7 +85,7 @@ class IdentityState:
             list(self.security_events),
             dict(self.human_principals),
             dict(self.memberships),
-            set(self.tenants),
+            dict(self.tenants),
         )
 
 
@@ -85,6 +99,19 @@ class IdentityStore:
 
     def factory(self) -> FakeUnitOfWork:
         return FakeUnitOfWork(self)
+
+
+class FakeTenants:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, tenant: TenantRow) -> None:
+        if any(other.name.lower() == tenant.name.lower() for other in self._s.tenants.values()):
+            raise TenantNameConflictError()
+        self._s.tenants[tenant.id] = tenant
+
+    def exists(self, tenant_id: uuid.UUID) -> bool:
+        return tenant_id in self._s.tenants
 
 
 class FakeAgents:
@@ -347,14 +374,6 @@ class FakeHumanPrincipals:
         return True
 
 
-class FakeTenants:
-    def __init__(self, state: IdentityState) -> None:
-        self._s = state
-
-    def exists(self, tenant_id: uuid.UUID) -> bool:
-        return tenant_id in self._s.tenants
-
-
 def _membership_view(principal_id: uuid.UUID, row: MembershipRow) -> TenantMembershipRow:
     assert row.created_at is not None and row.updated_at is not None
     return TenantMembershipRow(
@@ -419,10 +438,10 @@ class FakeUnitOfWork:
     def __init__(self, store: IdentityStore) -> None:
         self._store = store
         self._work = store.state.copy()
+        self.tenants = FakeTenants(self._work)
         self.agents = FakeAgents(self._work)
         self.credentials = FakeCredentials(self._work, store.credential_writes)
         self.human_principals = FakeHumanPrincipals(self._work)
-        self.tenants = FakeTenants(self._work)
         self.tenant_memberships = FakeTenantMemberships(self._work)
         self.audit_events = FakeAuditEvents(self._work)
         self.security_events = FakeSecurityEvents(self._work)

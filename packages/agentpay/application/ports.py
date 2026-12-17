@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from enum import StrEnum
 from typing import Protocol
 
 from agentpay.audit.records import SecurityEventReason
+from agentpay.domain.principals import ActorType
 from agentpay.domain.secret import Secret
 from agentpay.identity.human_tokens import HumanTokenRejection, VerifiedHumanToken
 
@@ -58,4 +60,43 @@ class SecurityEventCounter(Protocol):
 
     def increment(self, reason: SecurityEventReason) -> None:
         """Count one security event. Called when the decision is made, before the insert."""
+        ...
+
+
+class AuthenticationUnavailableCause(StrEnum):
+    """Why a ``503 authentication_unavailable`` was returned (ADR-070, DATA_MODEL §11.2)."""
+
+    ERROR = "error"
+    """Any exception while verifying: a database error in practice, or a bug (§9.6)."""
+    KEY_UNAVAILABLE = "key_unavailable"
+    """The credential's ``hash_key_id`` pepper is not loaded (F-31)."""
+    VERIFIER_UNAVAILABLE = "verifier_unavailable"
+    """No human JWT key material (F-32; every JWT until M1-16)."""
+
+
+AUTHENTICATION_UNAVAILABLE_PRINCIPAL_TYPES = (ActorType.AGENT, ActorType.HUMAN)
+"""The ``principal_type`` label values: bearer routing decides one of these (ADR-067)."""
+
+
+class RejectionRecordTable(StrEnum):
+    """Where a lost rejection record was meant to go (ADR-070)."""
+
+    SECURITY_EVENTS = "security_events"
+    AUDIT_EVENTS = "audit_events"
+
+
+class AuthenticationUnavailableCounter(Protocol):
+    """``agentpay_authentication_unavailable_total{principal_type, cause}`` (ADR-070)."""
+
+    def increment(self, principal_type: ActorType, cause: AuthenticationUnavailableCause) -> None:
+        """Count one ``503``, once, in the outermost authentication use case."""
+        ...
+
+
+class RejectionRecordFailureCounter(Protocol):
+    """``agentpay_rejection_record_failures_total{table}`` (ADR-070)."""
+
+    def increment(self, table: RejectionRecordTable) -> None:
+        """Count one rejection record lost in its own transaction while the ``4xx`` stood;
+        called after the write has failed and rolled back."""
         ...

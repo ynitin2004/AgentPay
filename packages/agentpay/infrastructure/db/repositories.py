@@ -23,6 +23,7 @@ from agentpay.application.errors import (
     CredentialHashCollisionError,
     CredentialRotationConflictError,
     RevokedRowUpdateError,
+    TenantNameConflictError,
 )
 from agentpay.application.repositories import (
     AgentRow,
@@ -31,6 +32,7 @@ from agentpay.application.repositories import (
     HumanAuthorityRow,
     HumanPrincipalRow,
     TenantMembershipRow,
+    TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
@@ -54,6 +56,9 @@ from agentpay.infrastructure.db.tables import (
 
 logger = logging.getLogger(__name__)
 
+_TENANT_CONFLICTS: Mapping[str, type[ApplicationError]] = {
+    "tenants_name_ci_key": TenantNameConflictError,
+}
 _AGENT_CONFLICTS: Mapping[str, type[ApplicationError]] = {
     "agents_tenant_name_ci_key": AgentNameConflictError,
     "agents_revoked_is_terminal": RevokedRowUpdateError,
@@ -132,6 +137,33 @@ def _credential_row(row: sa.RowMapping, prefix: str = "") -> CredentialRow:
 
 def _agent_with_credential(row: sa.RowMapping) -> AgentWithCredential:
     return _agent_row(row, "a_"), _credential_row(row, "c_")
+
+
+class SqlTenantRepository:
+    """Implements ``agentpay.application.repositories.TenantRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, tenant: TenantRow) -> None:
+        try:
+            self._connection.execute(
+                sa.insert(tenants).values(
+                    id=tenant.id,
+                    name=tenant.name,
+                    status=tenant.status.value,
+                    created_at=tenant.created_at,
+                )
+            )
+        except IntegrityError as error:
+            _raise_mapped(error, _TENANT_CONFLICTS)
+            raise
+
+    def exists(self, tenant_id: uuid.UUID) -> bool:
+        row = self._connection.execute(
+            sa.select(tenants.c.id).where(tenants.c.id == tenant_id)
+        ).one_or_none()
+        return row is not None
 
 
 class SqlAgentRepository:
@@ -525,19 +557,6 @@ class SqlHumanPrincipalRepository:
             .values(platform_admin=platform_admin, updated_at=now)
         )
         return result.rowcount == 1
-
-
-class SqlTenantRepository:
-    """Implements ``agentpay.application.repositories.TenantRepository``."""
-
-    def __init__(self, connection: sa.Connection) -> None:
-        self._connection = connection
-
-    def exists(self, tenant_id: uuid.UUID) -> bool:
-        row = self._connection.execute(
-            sa.select(tenants.c.id).where(tenants.c.id == tenant_id)
-        ).one_or_none()
-        return row is not None
 
 
 _ROLE_COLUMNS = {Role.TENANT_ADMIN: _m.tenant_admin, Role.APPROVER: _m.approver}

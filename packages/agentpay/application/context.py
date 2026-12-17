@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass
 
 from agentpay.audit.records import Actor
+from agentpay.domain.principals import ActorType
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,3 +35,22 @@ class AdminContext:
     tenant_id: uuid.UUID
     actor: Actor
     correlation_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformAdminContext:
+    """A human holding the server-side ``platform_admin`` flag (ADR-057), its audit actor, and
+    the request's correlation ID.
+
+    The flag gives no tenant (API_SPEC §3.1). ``tenant_id`` is the human's own membership
+    tenant if it has one, used only to record a rejection of this caller's request (R18);
+    it grants nothing there.
+    """
+
+    actor: Actor
+    correlation_id: str
+    tenant_id: uuid.UUID | None
+
+    def __post_init__(self) -> None:
+        if self.actor.actor_type is not ActorType.HUMAN:
+            raise ValueError("a platform admin is a human principal")

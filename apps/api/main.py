@@ -7,14 +7,22 @@ import logging
 import uvicorn
 from fastapi import FastAPI
 
-from agentpay.audit.records import SecurityEventReason
+from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.credential_keyring import credential_keyring_from_settings
 from agentpay.infrastructure.db.engine import create_app_engine
 from agentpay.infrastructure.db.unit_of_work import sql_unit_of_work_factory
+from agentpay.infrastructure.jwt_verifier import (
+    UnconfiguredTokenVerifier,
+    human_token_verifier_from_settings,
+)
 from agentpay.infrastructure.settings import Settings
 from agentpay.observability.logging import configure_logging
-from agentpay.observability.metrics import SecurityEventMetrics
-from apps.api.app import agent_auth_services, create_app
+from apps.api.app import (
+    agent_auth_services,
+    authentication_metrics,
+    create_app,
+    identity_admin_services,
+)
 
 logger = logging.getLogger("agentpay.api.startup")
 
@@ -23,20 +31,36 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     """Build the API process's application, or refuse to start.
 
     Fails closed before serving anything: a missing or unsafe credential pepper raises
-    ``CredentialPepperConfigurationError`` (ADR-060, FAILURE_MATRIX F-30), and a missing
-    application-role password raises ``MissingDatabaseCredentialError``.
+    ``CredentialPepperConfigurationError`` (ADR-060, FAILURE_MATRIX F-30); unusable human-token
+    settings, or no key when hosted, raise ``HumanJwtConfigurationError`` (ADR-061,
+    DATA_MODEL §6); and a missing application-role password raises
+    ``MissingDatabaseCredentialError``. Without a key in ``local`` or ``test`` the process
+    starts, logs a WARNING, and answers every JWT ``503`` (DATA_MODEL §6, "Key missing").
     """
     settings = settings or Settings()
     configure_logging(settings.log_level)
     keyring = credential_keyring_from_settings(settings)
+    human_verifier = human_token_verifier_from_settings(settings, SystemClock())
+    if isinstance(human_verifier, UnconfiguredTokenVerifier):
+        # Agent authentication and /healthz are unaffected; operators look for this line.
+        logger.warning("startup.human_authentication_unavailable")
     engine = create_app_engine(settings)
-    counter = SecurityEventMetrics.with_private_registry(r.value for r in SecurityEventReason)
-    # Human tokens have no verifier until M1-16, so every JWT request is answered 503
-    # (DATA_MODEL §6, "Key missing"); agent authentication and /healthz are unaffected.
-    logger.warning("startup.human_authentication_unavailable")
+    uow_factory = sql_unit_of_work_factory(engine)
+    # One registry for the three authentication counters (ADR-070); /metrics is M6-07.
+    metrics = authentication_metrics()
     return create_app(
         settings,
-        agent_auth=agent_auth_services(sql_unit_of_work_factory(engine), keyring, counter),
+        agent_auth=agent_auth_services(
+            uow_factory,
+            keyring,
+            metrics.security_events,
+            unavailable=metrics.authentication_unavailable,
+            record_failures=metrics.rejection_record_failures,
+            human_verifier=human_verifier,
+        ),
+        identity_admin=identity_admin_services(
+            uow_factory, keyring, metrics.rejection_record_failures, metrics.security_events
+        ),
     )
 
 

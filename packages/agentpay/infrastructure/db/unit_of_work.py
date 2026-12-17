@@ -30,10 +30,10 @@ class SqlUnitOfWork:
     def __init__(self, engine: sa.Engine) -> None:
         self._engine = engine
         self._connection: sa.Connection | None = None
+        self._tenants: SqlTenantRepository | None = None
         self._agents: SqlAgentRepository | None = None
         self._credentials: SqlCredentialRepository | None = None
         self._human_principals: SqlHumanPrincipalRepository | None = None
-        self._tenants: SqlTenantRepository | None = None
         self._tenant_memberships: SqlTenantMembershipRepository | None = None
         self._audit_events: SqlAuditEventRepository | None = None
         self._security_events: SqlSecurityEventRepository | None = None
@@ -50,10 +50,10 @@ class SqlUnitOfWork:
             connection.close()
             raise
         self._connection = connection
+        self._tenants = SqlTenantRepository(connection)
         self._agents = SqlAgentRepository(connection)
         self._credentials = SqlCredentialRepository(connection)
         self._human_principals = SqlHumanPrincipalRepository(connection)
-        self._tenants = SqlTenantRepository(connection)
         self._tenant_memberships = SqlTenantMembershipRepository(connection)
         self._audit_events = SqlAuditEventRepository(connection)
         self._security_events = SqlSecurityEventRepository(connection)
@@ -84,6 +84,12 @@ class SqlUnitOfWork:
         return self._connection
 
     @property
+    def tenants(self) -> SqlTenantRepository:
+        if self._tenants is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._tenants
+
+    @property
     def agents(self) -> SqlAgentRepository:
         if self._agents is None:
             raise RuntimeError("the unit of work has not been entered")
@@ -100,12 +106,6 @@ class SqlUnitOfWork:
         if self._human_principals is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._human_principals
-
-    @property
-    def tenants(self) -> SqlTenantRepository:
-        if self._tenants is None:
-            raise RuntimeError("the unit of work has not been entered")
-        return self._tenants
 
     @property
     def tenant_memberships(self) -> SqlTenantMembershipRepository:

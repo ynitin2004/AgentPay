@@ -1,19 +1,40 @@
 """The API process refuses to start without safe credential peppers (QA-M1-04-1, ADR-060,
-FAILURE_MATRIX F-30) and runs uvicorn without proxy-header trust (ADR-068)."""
+FAILURE_MATRIX F-30) or with unusable human-token settings (ADR-061, DATA_MODEL §6, F-32), and
+runs uvicorn without proxy-header trust (ADR-068)."""
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
+import jwt
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
 from agentpay.infrastructure.credential_keyring import (
     LOCAL_ONLY_PEPPER,
     CredentialPepperConfigurationError,
 )
+from agentpay.infrastructure.jwt_verifier import HumanJwtConfigurationError
 from agentpay.infrastructure.settings import MissingDatabaseCredentialError, Settings
 from apps.api import main as api_main
+
+ISSUER = "https://issuer.agentpay.test"
+AUDIENCE = "agentpay-api"
+
+
+def _public_key_file(directory: Path) -> Path:
+    public = ec.generate_private_key(ec.SECP256R1()).public_key()
+    path = directory / "human-public.pem"
+    path.write_bytes(
+        public.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    return path
+
 
 LOCAL: dict[str, Any] = {
     "environment": "local",
@@ -31,6 +52,9 @@ def _no_identity_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "AGENTPAY_CREDENTIAL_PEPPERS_PREVIOUS",
         "AGENTPAY_POSTGRES_APP_PASSWORD",
         "AGENTPAY_ENVIRONMENT",
+        "AGENTPAY_HUMAN_JWT_PUBLIC_KEY_FILE",
+        "AGENTPAY_HUMAN_JWT_ISSUER",
+        "AGENTPAY_HUMAN_JWT_AUDIENCE",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -72,6 +96,64 @@ def test_a_missing_application_password_stops_startup() -> None:
     del values["postgres_app_password"]
     with pytest.raises(MissingDatabaseCredentialError):
         api_main.build_app(_settings(**values))
+
+
+HOSTED_PEPPER = "hosted-startup-test-pepper-" + "q" * 24
+
+
+def test_a_hosted_process_without_a_human_key_refuses_to_start() -> None:
+    """M1-16 carry-over: the hosted refusal of ``human_token_verifier_from_settings`` holds in
+    the process, not only at function level (DATA_MODEL §6, "Key missing")."""
+    values = LOCAL | {"environment": "hosted", "credential_pepper": HOSTED_PEPPER}
+    with pytest.raises(HumanJwtConfigurationError, match="AGENTPAY_HUMAN_JWT_PUBLIC_KEY_FILE"):
+        api_main.build_app(_settings(**values))
+
+
+def test_an_unusable_human_key_file_stops_startup_in_every_environment(tmp_path: Path) -> None:
+    not_a_key = tmp_path / "human.pem"
+    not_a_key.write_text("not a key", encoding="ascii")
+    values = LOCAL | {
+        "human_jwt_public_key_file": not_a_key,
+        "human_jwt_issuer": ISSUER,
+        "human_jwt_audience": AUDIENCE,
+    }
+    with pytest.raises(HumanJwtConfigurationError):
+        api_main.build_app(_settings(**values))
+
+
+def test_a_key_without_its_issuer_stops_startup(tmp_path: Path) -> None:
+    values = LOCAL | {"human_jwt_public_key_file": _public_key_file(tmp_path)}
+    with pytest.raises(HumanJwtConfigurationError, match="AGENTPAY_HUMAN_JWT_ISSUER"):
+        api_main.build_app(_settings(**values))
+
+
+def test_a_local_process_without_a_human_key_starts_and_answers_jwts_503(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app = api_main.build_app(_settings(**LOCAL))
+    with TestClient(app) as client:
+        response = client.get("/v1/agents", headers={"Authorization": "Bearer h.p.s"})
+    assert (response.status_code, response.json()["code"]) == (503, "authentication_unavailable")
+    # configure_logging writes JSON lines to stdout.
+    assert "startup.human_authentication_unavailable" in capsys.readouterr().out
+
+
+def test_the_process_verifies_tokens_with_the_configured_key(tmp_path: Path) -> None:
+    """A token signed by another key is refused by the verifier (401) before any database
+    work; the R9 row cannot be written here (no database), and the 401 stands."""
+    values = LOCAL | {
+        "human_jwt_public_key_file": _public_key_file(tmp_path),
+        "human_jwt_issuer": ISSUER,
+        "human_jwt_audience": AUDIENCE,
+    }
+    other = ec.generate_private_key(ec.SECP256R1())
+    forged = jwt.encode(
+        {"iss": ISSUER, "aud": AUDIENCE, "sub": "x", "exp": 4102444800}, other, algorithm="ES256"
+    )
+    app = api_main.build_app(_settings(**values))
+    with TestClient(app) as client:
+        response = client.get("/v1/agents", headers={"Authorization": f"Bearer {forged}"})
+    assert (response.status_code, response.json()["code"]) == (401, "invalid_credential")
 
 
 def test_uvicorn_runs_without_proxy_header_trust(monkeypatch: pytest.MonkeyPatch) -> None:

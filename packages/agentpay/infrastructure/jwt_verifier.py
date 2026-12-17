@@ -38,7 +38,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from agentpay.application.errors import AuthenticationUnavailableError
-from agentpay.application.ports import Clock, HumanTokenVerifier
+from agentpay.application.ports import AuthenticationUnavailableCause, Clock, HumanTokenVerifier
+from agentpay.domain.principals import ActorType
 from agentpay.domain.secret import Secret
 from agentpay.identity.human_tokens import (
     MAX_TOKEN_BYTES,
@@ -210,7 +211,10 @@ class UnconfiguredTokenVerifier:
     __slots__ = ()
 
     def verify(self, token: Secret) -> VerifiedHumanToken | HumanTokenRejection:
-        raise AuthenticationUnavailableError()
+        raise AuthenticationUnavailableError(
+            principal_type=ActorType.HUMAN,
+            cause=AuthenticationUnavailableCause.VERIFIER_UNAVAILABLE,
+        )
 
 
 def load_public_key(path: Path) -> ec.EllipticCurvePublicKey:

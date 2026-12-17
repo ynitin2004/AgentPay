@@ -24,9 +24,11 @@ from identity_fakes import IdentityStore
 from prometheus_client import CollectorRegistry
 
 from agentpay.application.authenticate_agent import AuthenticateAgent
+from agentpay.application.authenticate_human import AuthenticateHuman
 from agentpay.application.authenticate_request import AuthenticateAgentRequest
 from agentpay.application.authentication_rejections import AuthenticationRejections
 from agentpay.application.context import AdminContext
+from agentpay.application.ports import AuthenticationUnavailableCause, RejectionRecordTable
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.application.register_agent import RegisterAgent
 from agentpay.application.revoke_agent import RevokeAgent
@@ -42,10 +44,16 @@ from agentpay.identity.principals import AgentPrincipal
 from agentpay.identity.scopes import Scope
 from agentpay.infrastructure.credential_keyring import PepperKeyring
 from agentpay.infrastructure.ids import UuidV7Generator
+from agentpay.infrastructure.jwt_verifier import UnconfiguredTokenVerifier
 from agentpay.infrastructure.random_secrets import TokenSecretGenerator
 from agentpay.infrastructure.readiness import ReadinessCheck
 from agentpay.infrastructure.settings import Settings
-from agentpay.observability.metrics import SECURITY_EVENTS_METRIC, SecurityEventMetrics
+from agentpay.observability.metrics import (
+    SECURITY_EVENTS_METRIC,
+    AuthenticationUnavailableMetrics,
+    RejectionRecordFailureMetrics,
+    SecurityEventMetrics,
+)
 from apps.api.app import create_app
 from apps.api.auth import AgentAuthentication, AgentAuthServices
 
@@ -68,8 +76,16 @@ class FakeClock:
 
 
 class RecordingCounter:
+    """The security-event counter, with the two ADR-070 counters on the same registry (their
+    behaviour is tested in test_authentication_failure_counters.py)."""
+
     def __init__(self) -> None:
-        self.metrics = SecurityEventMetrics(CollectorRegistry(), list(SecurityEventReason))
+        registry = CollectorRegistry()
+        self.metrics = SecurityEventMetrics(registry, list(SecurityEventReason))
+        self.unavailable = AuthenticationUnavailableMetrics(
+            registry, ["agent", "human"], list(AuthenticationUnavailableCause)
+        )
+        self.record_failures = RejectionRecordFailureMetrics(registry, list(RejectionRecordTable))
 
     def increment(self, reason: SecurityEventReason) -> None:
         self.metrics.increment(reason)
@@ -147,12 +163,16 @@ def _build(
     keyring = keyring or PepperKeyring("k1", KEY_1, {})
     ids = UuidV7Generator(time_ms=lambda: int(clock.now().timestamp() * 1000))
     factory: Callable[[], UnitOfWork] = uow_factory or store.factory
-    rejections = AuthenticationRejections(factory, clock, ids, counter)
+    rejections = AuthenticationRejections(factory, clock, ids, counter, counter.record_failures)
+    # No human key material: human tokens are test_human_request_authentication.py's subject.
     services = AgentAuthServices(
         authenticate=AuthenticateAgentRequest(
-            AuthenticateAgent(factory, clock, keyring, rejections), rejections
+            AuthenticateAgent(factory, clock, keyring, rejections),
+            rejections,
+            counter.unavailable,
+            human=AuthenticateHuman(factory, UnconfiguredTokenVerifier()),
         ),
-        record_rejection=RecordRejection(factory, clock, ids),
+        record_rejection=RecordRejection(factory, clock, ids, counter.record_failures, counter),
     )
     app = create_app(
         Settings(environment="test"),
@@ -472,7 +492,7 @@ def test_r11_an_active_credential_whose_pepper_is_not_loaded_is_503() -> None:
     assert len(env.store.state.audit) == 1  # agent.created only
 
 
-def test_r11_a_bearer_value_for_the_human_verifier_is_503_until_it_exists(env: Env) -> None:
+def test_r11_a_bearer_value_for_the_human_verifier_is_503_without_key_material(env: Env) -> None:
     response = env.client.get(ME, headers=_bearer("eyJhbGciOiJFUzI1NiJ9.e30.c2ln"))
 
     _assert_problem(response, 503, "authentication_unavailable")
