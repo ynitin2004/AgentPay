@@ -11,6 +11,11 @@ so a name that passes here never trips a ``CHECK`` and becomes a 500:
   ``Zp``) or invisible format character (``Cf``: U+200B, U+FEFF, ...) at either end. The
   database does not check these (QA review of M1-03), so this rule is the only control.
   Inside a name they are allowed: an inner space, or a zero-width joiner in an emoji sequence.
+- Also rejected at either end (QA-M1-04-4): every Unicode ``Default_Ignorable_Code_Point``
+  character, which renders as nothing but is not always ``Cf`` (U+034F and the variation
+  selectors are ``Mn``; U+2065 and U+FFF0 are unassigned), and U+2800 BRAILLE PATTERN BLANK.
+  Because the first character must then render, every accepted name has at least one visible
+  character; a name made only of blank-rendering characters fails the edge rule.
 - Rejected anywhere: surrogates (``Cs``; JSON can carry a lone one as an escape, and it cannot
   be encoded as UTF-8, so it would fail at the driver as a 500); bidirectional controls, which
   reorder what a reviewer reads; and the Hangul fillers, which render blank but are letters, so
@@ -48,11 +53,36 @@ def normalize_name(value: str) -> str:
             "name must not contain surrogates, bidirectional controls, or Hangul fillers"
         )
     if _blank_at_edge(name[0]) or _blank_at_edge(name[-1]):
-        raise InvalidNameError("name must not start or end with whitespace")
+        raise InvalidNameError(
+            "name must not start or end with whitespace or an invisible character"
+        )
     return name
 
 
 _EDGE_CATEGORIES = frozenset({"Zs", "Zl", "Zp", "Cf"})
+
+# Default_Ignorable_Code_Point, DerivedCoreProperties.txt of Unicode 15.0 (the version Python
+# 3.12's unicodedata ships). The standard library exposes no lookup for this property.
+_DEFAULT_IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+_BRAILLE_PATTERN_BLANK = chr(0x2800)
 
 # Unicode Bidi_Control (PropList.txt): ALM, LRM, RLM, LRE..RLO, LRI..PDI.
 _BIDI_CONTROLS = frozenset(
@@ -63,5 +93,15 @@ _HANGUL_FILLERS = frozenset(chr(code_point) for code_point in (0x115F, 0x1160, 0
 _REJECTED_ANYWHERE = _BIDI_CONTROLS | _HANGUL_FILLERS
 
 
+def _is_default_ignorable(character: str) -> bool:
+    code_point = ord(character)
+    return any(first <= code_point <= last for first, last in _DEFAULT_IGNORABLE_RANGES)
+
+
 def _blank_at_edge(character: str) -> bool:
-    return character.isspace() or unicodedata.category(character) in _EDGE_CATEGORIES
+    return (
+        character.isspace()
+        or unicodedata.category(character) in _EDGE_CATEGORIES
+        or character == _BRAILLE_PATTERN_BLANK
+        or _is_default_ignorable(character)
+    )

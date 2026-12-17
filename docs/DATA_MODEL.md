@@ -26,7 +26,7 @@ hashing · 6 Human token verification · 7 Authentication-path writes · 8 State
 | Timestamps | `timestamptz`, written by the application from its `Clock` (one clock source per comparison; tests use a fake clock). Never `now()` defaults, so tests can control time. | AGENTS.md, ARCHITECTURE §11 |
 | Statuses | `text` with a `CHECK (status IN (...))`, not PostgreSQL enum types: adding a value is a reviewable one-line migration and needs no `ALTER TYPE` outside a transaction. | ADR-062 |
 | Derived state | A credential's `EXPIRED` state is derived from `expires_at`; nothing writes it. | API_SPEC §7.2 |
-| Names | Display names are normalised to Unicode NFC in `agentpay.identity` before validation and storage. Case-insensitive uniqueness is a unique **expression index on `lower(name)`**. The application does not pre-check uniqueness; it maps the unique violation to the `409` code (§12), which is also race-safe. | ADR-059 (8), ADR-062 |
+| Names | Display names are normalised to Unicode NFC in `agentpay.identity` before validation and storage; `*_name_chars` also requires `name IS NFC NORMALIZED` (M1-22), so a raw-SQL path cannot store a second, non-NFC spelling of an existing name. Case-insensitive uniqueness is a unique **expression index on `lower(name)`**. The application does not pre-check uniqueness; it maps the unique violation to the `409` code (§12), which is also race-safe. | ADR-059 (8), ADR-062 |
 | String checks | Every human-supplied `text` column repeats the API's rules as a `CHECK`: `char_length` bounds, no control characters (`!~ '[[:cntrl:]]'`), no leading or trailing whitespace (`!~ '^\s\|\s$'`, the regex alternation escaped here only for the table). The domain validates first; the database is the backstop. | API_SPEC §1.4 |
 | Isolation | `READ COMMITTED` everywhere in M1. Races are closed by row locks (`SELECT ... FOR UPDATE`) and conditional updates, never by isolation level. | ADR-022 style, ADR-050 |
 | Constraint names | Every constraint and index is named explicitly (names in §3). The infrastructure layer maps a constraint name to a domain error; it never parses error text. | §12 |
@@ -60,6 +60,10 @@ fail if it breaks is named in `docs/TASKS.md` (M1-03 constraint test, M1-07/09/1
 
 Seven tables. Column types are PostgreSQL types; `NOT NULL` unless the column says "null".
 The DDL sketches are the specification for M1-03; the migration may differ only in formatting.
+They show the schema at head: revision `18bb3aa4fb5a` (M1-03) creates the tables, and revision
+`4f0ffc4a5b5a` (M1-22) replaces six of their `CHECK`s with stricter ones under the same names
+(`tenants_name_chars`, `agents_name_chars`, `agent_credentials_scopes_valid`,
+`agent_credentials_lifetime`, and both `*_correlation_id_format`).
 
 ### 3.1 `tenants`
 
@@ -78,7 +82,8 @@ CREATE TABLE agentpay.tenants (
   created_at  timestamptz NOT NULL,
   CONSTRAINT tenants_pkey PRIMARY KEY (id),
   CONSTRAINT tenants_name_length CHECK (char_length(name) BETWEEN 1 AND 100),
-  CONSTRAINT tenants_name_chars  CHECK (name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$'),
+  CONSTRAINT tenants_name_chars  CHECK (name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$'
+      AND name IS NFC NORMALIZED),
   CONSTRAINT tenants_status_valid CHECK (status IN ('ACTIVE'))
 );
 CREATE UNIQUE INDEX tenants_name_ci_key ON agentpay.tenants (lower(name));
@@ -111,7 +116,8 @@ CREATE TABLE agentpay.agents (
   CONSTRAINT agents_tenant_fkey FOREIGN KEY (tenant_id)
       REFERENCES agentpay.tenants (id) ON DELETE RESTRICT,
   CONSTRAINT agents_name_length CHECK (char_length(name) BETWEEN 1 AND 100),
-  CONSTRAINT agents_name_chars  CHECK (name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$'),
+  CONSTRAINT agents_name_chars  CHECK (name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$'
+      AND name IS NFC NORMALIZED),
   CONSTRAINT agents_status_valid CHECK (status IN ('ACTIVE', 'SUSPENDED', 'REVOKED')),
   CONSTRAINT agents_revoked_at_matches_status CHECK ((status = 'REVOKED') = (revoked_at IS NOT NULL))
 );
@@ -167,12 +173,15 @@ CREATE TABLE agentpay.agent_credentials (
   CONSTRAINT agent_credentials_scopes_valid CHECK (
       cardinality(scopes) <= 16
       AND array_position(scopes, NULL) IS NULL
-      AND scopes <@ ARRAY['purchase:create', 'purchase:read']::text[]),   -- widened by the M5 migration
+      AND scopes <@ ARRAY['purchase:create', 'purchase:read']::text[]   -- widened by the M5 migration
+      AND array_lower(scopes, 1) = 1),   -- '[0:0]={...}' refused; null (passes) for an empty array
   CONSTRAINT agent_credentials_not_self_replacing CHECK (replaces_credential_id <> id),
   -- Fixed hours, not '1 day'/'365 days': timestamptz + a day interval follows the session
   -- TimeZone and is 23 h or 25 h across a DST change; an interval of hours never varies.
+  -- isfinite: 'infinity' + interval is 'infinity', which would satisfy both bounds.
   CONSTRAINT agent_credentials_lifetime CHECK (
-      expires_at >= created_at + interval '24 hours'
+      isfinite(created_at) AND isfinite(expires_at)
+      AND expires_at >= created_at + interval '24 hours'
       AND expires_at <= created_at + interval '8760 hours'),
   CONSTRAINT agent_credentials_revocation_reason_valid CHECK (
       revocation_reason IN ('ROTATED', 'AGENT_REVOKED')),
@@ -308,7 +317,7 @@ CREATE TABLE agentpay.audit_events (
   CONSTRAINT audit_events_resource_type_valid CHECK (
       resource_type IN ('tenant', 'agent', 'agent_credential', 'tenant_membership')),
   CONSTRAINT audit_events_correlation_id_format CHECK (correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
-      AND correlation_id !~* 'agp_'),  -- ADR-069; added by the M1-22 migration
+      AND correlation_id !~* 'agp_'),  -- ADR-069
   CONSTRAINT audit_events_metadata_object CHECK (jsonb_typeof(metadata) = 'object'),
   CONSTRAINT audit_events_metadata_size CHECK (octet_length(metadata::text) <= 8192)
 );
@@ -367,7 +376,7 @@ CREATE TABLE agentpay.security_events (
   CONSTRAINT security_events_method_format CHECK (request_method ~ '^[A-Z]{1,16}$'),
   CONSTRAINT security_events_path_length CHECK (char_length(request_path) <= 2048),
   CONSTRAINT security_events_correlation_id_format CHECK (correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
-      AND correlation_id !~* 'agp_')  -- ADR-069; added by the M1-22 migration
+      AND correlation_id !~* 'agp_')  -- ADR-069
 );
 ```
 

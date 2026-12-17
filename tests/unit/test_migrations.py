@@ -114,6 +114,24 @@ def test_functions_lose_public_execute_by_default_in_every_schema() -> None:
     assert "SECURITY DEFINER" not in sql
 
 
+def test_schema_hardening_renders_both_directions_offline() -> None:
+    # M1-22 (4f0ffc4a5b5a): each CHECK is swapped in one ALTER TABLE in both directions.
+    up = _offline_upgrade_sql("18bb3aa4fb5a:4f0ffc4a5b5a")
+    down = _offline_downgrade_sql("4f0ffc4a5b5a:18bb3aa4fb5a")
+
+    for fragment in (
+        "isfinite(created_at) AND isfinite(expires_at)",
+        "name IS NFC NORMALIZED",
+        "array_lower(scopes, 1) = 1",
+        "correlation_id !~* 'agp_'",
+    ):
+        assert fragment in up
+        assert fragment not in down
+    assert up.count("DROP CONSTRAINT") == down.count("DROP CONSTRAINT") == 6
+    assert up.count("ADD CONSTRAINT") == down.count("ADD CONSTRAINT") == 6
+    assert "NOT VALID" not in up
+
+
 def test_environment_renders_the_full_downgrade_offline() -> None:
     sql = _offline_downgrade_sql("head:base")
 

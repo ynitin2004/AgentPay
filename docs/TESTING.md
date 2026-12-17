@@ -162,7 +162,7 @@ unless it says otherwise.
 | `alembic check` is clean at head and reports FK, nullability, index, unique, default, and type drift (it cannot see CHECKs, partial predicates, triggers, functions, or privileges; the row above and the privilege rows cover those) | `I::test_alembic_check_finds_no_difference_...`, `Q::test_alembic_check_reports_column_key_index_and_default_drift` |
 | Every CHECK constraint rejects a violating row, by constraint name; every CHECK has a case | `I::test_check_constraint_rejects_a_violating_row`, `I::test_every_check_constraint_has_a_rejection_case` |
 | Exactly the DATA_MODEL §3 columns are nullable; every other column rejects an explicit NULL, even where it has a default | `Q::test_exactly_the_data_model_columns_are_nullable`, `Q::test_every_required_column_rejects_an_explicit_null` |
-| Credential lifetime is 24 h to 8760 h in any session TimeZone, across DST | `I::test_credential_lifetime_bounds_are_exact_hours_in_any_session_timezone` (infinite timestamps: strict xfail below) |
+| Credential lifetime is 24 h to 8760 h in any session TimeZone, across DST; infinite timestamps are refused (M1-22, see below) | `I::test_credential_lifetime_bounds_are_exact_hours_in_any_session_timezone`, `Q::test_lifetime_check_rejects_infinite_timestamps` (8) |
 | Primary keys, `(issuer, subject)`, credential hash, one replacement per credential, one tenant per human are unique | `I` unique-constraint tests |
 | Tenant and agent names are unique case-insensitively, including non-ASCII letters (needs a non-C `LC_CTYPE`, asserted) | `I::test_tenant_names_are_unique_...`, `I::test_agent_names_...`, `Q::test_the_database_folds_non_ascii_case`, `Q::test_*_names_differing_only_in_non_ascii_case_collide` |
 | At most one current credential per agent; an `AGENT_REVOKED` credential stays current, so a revoked agent can never gain a new one | `I::test_an_agent_has_at_most_one_current_credential`, `I::test_a_credential_revoked_with_its_agent_still_counts_as_current`, `Q::test_a_revoked_credentials_slot_cannot_be_taken_by_a_new_current_credential` |
@@ -218,7 +218,7 @@ real use cases and the SQL Unit of Work.
 | Expiry is exclusive at microsecond precision; rotated-and-expired reports rotation; agent-revoked is attributed to the tenant; a suspended agent authenticates and can be rotated | `UQ::test_expiry_instant_boundary`, `IQ::test_expiry_boundary_at_microsecond_precision`, `UQ::test_rotated_and_expired_reports_rotation`, `UQ::test_agent_revoked_*`, `UQ::test_suspended_agent_can_be_rotated` |
 | The audit row is in the same transaction as the change: an audit insert that fails rolls back register, rotate, revoke, and both kinds of update (F-28) | `IQ::test_a_failed_audit_insert_rolls_back_*` |
 | Names: NFC and case variants (including the Kelvin sign) collide; a revoked agent's name stays taken; another tenant may reuse it; renaming to a case variant of one's own name works; edge whitespace and format characters (20 code points) and controls (C0, DEL, C1) are rejected; lone surrogates (U+D800–DFFF), the 12 Unicode bidi controls and the 4 Hangul fillers are rejected in every position, on register and rename, before any statement (QA-M1-04-2, fixed) | `U::test_*name*`, `U::test_lone_surrogates_are_rejected_anywhere`, `U::test_bidi_controls_and_hangul_fillers_are_rejected_anywhere`, `UQ::test_*name*`, `UQ::test_invisible_*`, `UQ::test_lone_surrogates_are_rejected`, `UQ::test_bidi_controls_and_hangul_fillers_are_rejected_in_any_position`, `IQ::test_nfc_and_case_variants_collide_in_the_database`, `IQ::test_a_revoked_agents_name_*`, `IQ::test_a_lone_surrogate_name_is_a_validation_error_not_a_driver_error` |
-| A name that renders blank is rejected | **Not met**: `UQ::test_a_name_that_renders_blank_is_rejected` (strict xfail QA-M1-04-4) |
+| A name that renders blank is rejected: every Unicode 15.0 `Default_Ignorable_Code_Point` and U+2800 at either edge (QA-M1-04-4, fixed in M1-22); inside a name they stay allowed | `UQ::test_a_name_that_renders_blank_is_rejected` (13), `UQ::test_every_default_ignorable_code_point_is_rejected_at_either_edge`, `UQ::test_a_default_ignorable_code_point_inside_a_name_is_still_allowed`; U+1D159 and U+16FE4 still accepted: strict xfail QA-M1-22-1 |
 | Lifetimes 1 and 365 days are stored as exactly 24 h × days; 0, 366, negative, bool, float, string, `None`, huge values are rejected before any unit of work opens (register and rotate) | `U::test_lifetime_*`, `UQ::test_bad_lifetimes_*`, `UQ::test_lifetime_bounds_*`, `IQ::test_lifetime_bounds_are_stored_exactly` |
 | Revocation is idempotent (second call writes nothing, same timestamps); revoking after rotation leaves the `ROTATED` row's `revoked_at` untouched and audits only the live credential | `U::test_revoke_*`, `UQ::test_a_second_revoke_changes_nothing_at_all`, `UQ::test_revoke_after_rotation_*`, `IQ::test_revoke_after_rotation_keeps_the_rotated_rows_revocation` |
 | Cross-tenant: get, update (name and status), revoke, rotate → not found, nothing changes, no audit row in either tenant; every repository method called with another tenant's ID reaches no row; a foreign credential ID in a rotation is a conflict; a listing position from tenant A yields only tenant B rows | `U::test_*another_tenants*`, `I4::test_other_tenants_agents_are_not_found_and_unchanged`, `UQ::test_every_use_case_treats_another_tenants_agent_as_absent`, `IQ::test_repositories_never_reach_another_tenants_rows`, `IQ::test_every_use_case_returns_not_found_for_another_tenants_agent` |
@@ -362,6 +362,55 @@ before the mutation (all six matched):
 | D: `proxy_headers=False` removed from `apps/api/main.py` | `IAQ::test_the_server_runs_*`, `IAQ::test_forwarding_headers_*` (4 of 6: the `X-Forwarded-For` cases) |
 | E: `accept_or_generate` checks `agp_` case-sensitively | `SA` (4), `IAQ` (3) |
 
+### M1 schema hardening (M1-22, revision `4f0ffc4a5b5a`)
+
+`I` and `Q` as above; `UQ` = `tests/unit/test_credentials_qa.py`. QA verification 2026-12-17
+on the uncommitted M1-22 diff over `4fd0797`.
+
+| Guarantee | Test |
+| --- | --- |
+| `agent_credentials_lifetime` refuses `infinity`, `-infinity`, `+infinity`, any letter case, padded, and mixed finite/infinite pairs, by constraint name | `Q::test_lifetime_check_rejects_infinite_timestamps` (8), `I` CHECK cases |
+| Python 3.12 (`unicodedata` 15.0.0) and PostgreSQL 16.14 agree on NFC for every code point and for the NFD form of every composed character and Hangul syllable, so a name `normalize_name` returns never trips `*_name_chars` (`IS NFC NORMALIZED`) as a 500. These fail when either side's Unicode version changes | `Q::test_postgres_and_python_agree_on_nfc_for_every_code_point`, `Q::test_postgres_composes_every_decomposed_sequence_as_python_does`, `Q::test_every_name_normalize_name_accepts_satisfies_both_name_checks` (7) |
+| A non-NFC name is refused by both name CHECKs | `I` CHECK cases (NFD e-acute, Kelvin sign) |
+| A scopes array with a lower bound other than 1 is refused by `agent_credentials_scopes_valid`; a 2-D array is refused and nothing is stored (observation M1-22-O1) | `I` CHECK cases, `Q::test_a_multi_dimensional_scopes_array_is_refused` (5) |
+| No `audit_events` or `security_events` row can carry `agp_` in any letter case or position; Unicode look-alikes (Cyrillic, fullwidth, U+2017) and a trailing newline are refused by the ASCII base pattern; IDs that only resemble it (`agp`, `agp-x`, `ag_p`, `AGP:1`) are stored | `Q::test_no_event_row_can_carry_agp_in_any_form` (24), `Q::test_ids_that_only_resemble_agp_are_still_stored` (12), `I` CHECK cases |
+| The upgrade stops, rolls back whole, and leaves every CHECK as it was when an existing row breaks any of the six new rules | `I::test_hardening_upgrade_refuses_an_existing_row_that_breaks_a_new_rule` (3), `Q::test_upgrade_stops_on_an_existing_row_that_breaks_a_new_rule` (3) |
+| Upgrade and downgrade change exactly the six CHECKs; downgrade restores the previous definitions and catalog; valid rows survive upgrade, downgrade, upgrade byte-identical; one head, `4f0ffc4a5b5a` | `I::test_hardening_upgrade_and_downgrade_swap_exactly_six_checks`, `Q::test_valid_rows_survive_upgrade_and_downgrade_unchanged`, `Q::test_the_migration_graph_has_one_head_and_hardening_is_it` |
+
+Mutation proof (M1-22 QA). Each file was copied to the scratchpad first, mutated and restored with
+the editor, and compared with the copy (SHA-256 and `cmp`):
+
+| Mutation | Failed |
+| --- | --- |
+| Migration: lifetime entry removed from `CHANGES` | `Q::test_lifetime_check_rejects_infinite_timestamps` (5 of 8; the 3 mixed pairs were already refused by the bounds) |
+| Migration: `!~*` weakened to `!~`, and the `agents_name_chars` entry removed | `Q::test_no_event_row_can_carry_agp_in_any_form` (4: the upper- and mixed-case cases on both tables), `Q::test_upgrade_stops_...` (agents, audit_events) |
+| `names.py`: default-ignorable and U+2800 clauses removed from `_blank_at_edge` | `UQ` (14), developer unit tests (32) |
+| `names.py`: range `0xE0000-0xE0FFF` narrowed to `0xE0000-0xE01EF` | `UQ::test_every_default_ignorable_code_point_is_rejected_at_either_edge`, `U` (4) |
+| `names.py`: U+2800 clause removed | `UQ` (1), `U` (2) |
+
+Observations (no acceptance criterion broken):
+
+- M1-22-O1 (Informational): the scopes CHECK does not test `array_ndims`. A 2-D array
+  (`'{{purchase:read}}'`, any bounds) is still refused, but only because `array_position`
+  raises `FeatureNotSupported` (0A000) inside the CHECK, so the error names no constraint and
+  would map to a 500, not to a constraint error. No application path builds such an array.
+- M1-22-O2 (Low, product decision): the edge rule judges code points, not grapheme clusters,
+  so a name ending in a variation selector or emoji tag is refused even though it renders
+  visibly: `Bot` + U+2764 U+FE0F, a subdivision flag (ends U+E007F), a CJK ideograph with an
+  ideographic variation selector (U+845B U+E0100, used in Japanese names), a Mongolian word
+  ending in a free variation selector. A keycap (`#` U+FE0F U+20E3) or a skin-tone emoji is
+  accepted. The refusal fails closed with a validation error.
+- M1-22-O3 (Informational): rows written before ADR-069's application checks that carry `agp_`
+  in a correlation ID stop the upgrade (by design). Only the migration role can rewrite
+  them, and event rows are otherwise append-only, so the remedy is a one-off data fix as the
+  migration role. No deployed database exists today.
+- M1-22-O4 (Integration note): in this tree the application does not yet refuse `agp_`
+  correlation IDs (ADR-069 parts 1 and 2 are not in `4fd0797`); `accept_or_generate` and
+  `AuditRecord` / `SecurityEventRecord` still accept `x-agp_y`, which the database now
+  refuses. M1-22 must not reach a branch that writes event rows from request correlation IDs
+  without those parts, or such a request fails at insert instead of getting a new ID.
+  Resolved by merge order on `m1/identity`: M1-05 landed first.
+
 ### Known defects held as strict xfails
 
 A strict xfail documents a defect that is not fixed yet. It fails the run (XPASS) as soon as
@@ -373,8 +422,7 @@ the defect is fixed, so the marker must then be removed. Current list:
 | `tests/security/test_secret_and_text_scrubbing.py::test_escaped_json_pairs_are_scrubbed` | M1-21 QA: escaped JSON (`{\"password\": \"S\"}`, `{\'password\': \'S\'}`), e.g. a response body quoted inside an error string, keeps the secret |
 | `tests/security/test_secret_and_text_scrubbing.py::test_header_style_pairs_inside_quoted_strings_are_scrubbed` | M1-21 QA: a `Name: value` pair inside a quoted string (`{"note": "password: S"}`) keeps the secret; rule 5i refuses a name preceded by a quote |
 | `tests/security/test_secret_and_text_scrubbing.py::test_percent_encoded_nested_query_secrets_are_scrubbed` | M1-21 QA: a percent-encoded query inside a query value (`?next=%2Fcb%3Ftoken%3DS`) is not decoded, so the token is logged |
-| `tests/integration/test_identity_schema_qa.py::test_lifetime_check_rejects_infinite_timestamps` (`infinity`, `-infinity`) | QA-M1-03-1: `agent_credentials_lifetime` accepts `created_at = expires_at = 'infinity'` (a credential that never expires) and `'-infinity'`, because `±infinity + interval` is `±infinity` and both bounds hold |
-| `tests/unit/test_credentials_qa.py::test_a_name_that_renders_blank_is_rejected` (13 code points) | QA-M1-04-4 (Low): a name made only of blank-rendering code points is accepted, e.g. U+034F, U+FE0F, U+180B, U+17B4, U+E0100, reserved U+2065 / U+FFF0, and U+2800 braille blank. These are Unicode `Default_Ignorable_Code_Point` characters outside `Cf` (plus U+2800), so neither the edge rule (`Zs`/`Zl`/`Zp`/`Cf`) nor the bidi/Hangul list sees them; the same characters are accepted at a name's edges |
+| `tests/unit/test_credentials_qa.py::test_a_name_of_other_blank_rendering_characters_is_rejected` (2) | QA-M1-22-1 (Low): M1-22 requires at least one visible character, but a name made only of U+1D159 MUSICAL SYMBOL NULL NOTEHEAD (`So`) or U+16FE4 KHITAN SMALL SCRIPT FILLER (`Mn`) is accepted; both render blank and are not `Default_Ignorable_Code_Point` |
 | `tests/integration/test_security_events_qa.py::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4) | QA-M1-18-1 (Low): `SecurityEventRecord` accepts NUL in `human_issuer` / `human_subject` and lone surrogates in `human_subject` / `request_path`; psycopg refuses NUL (`DataError`) and cannot encode a surrogate (`UnicodeEncodeError`), so the insert fails instead of the record |
 | `tests/security/test_security_events_qa.py::test_no_audit_action_accepts_a_tenantless_failure_reason` (4) | QA-M1-18-3 (Low): only `auth.rejected` checks its `reason`; `access.denied` accepts `unknown_credential`, `secret_mismatch`, `secret_unverifiable`, `malformed_credential` |
 | `tests/integration/test_agent_auth_http_qa.py::test_a_credential_in_the_path_is_not_stored` (3) | QA-M1-05-1 (Medium): `normalise_request_path` keeps the path's content, so a whole `agp_<id>_<secret>` the client puts in the URL path (as a segment, or after a percent-encoded `?`, any case) is stored in `security_events.request_path`, against API_SPEC §3.5 ("No row ever contains a secret … or the presented credential"); the JSON log formatter redacts the same value from the request log line |
@@ -407,6 +455,10 @@ Fixed and now asserted normally:
   QA-M1-18-2 XPASSes) were passing because the fixture itself was invalid. The fixtures now set
   `principal_type` from an independent ADR-067 table, a control proves they build, and the
   type-check test matches `TypeError` naming the column.
+- M1-22 QA verification (2026-12-17): QA-M1-03-1 (`agent_credentials_lifetime` accepted
+  `infinity` / `-infinity`, a never-expiring credential; now 8 spellings and pairs refused) and
+  QA-M1-04-4 (a name of blank-rendering default-ignorable code points or U+2800 was accepted;
+  the 13 cases and every Unicode 15.0 default-ignorable code point at either edge are refused).
 - M1-21 QA verification (QA R1, R2, S1, T1-T3 from M1-13): `scrub_text` no longer recurses
   (`a=a=a=…` and `GET /a=a=a=…` are logged normally), runs in linear time on pathological
   input (21 shapes at 100,000 characters, each well under 1 s), and caps one string at

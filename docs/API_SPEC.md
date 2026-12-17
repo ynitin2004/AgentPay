@@ -72,6 +72,13 @@ points to §12 (open questions) instead of deciding.
   (category `Cs`, e.g. a lone `\ud800` JSON escape, which is not valid UTF-8); bidirectional
   controls (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069); and the Hangul fillers
   (U+115F, U+1160, U+3164, U+FFA0), which render blank.
+- Names also reject, at the start or end, with `422 validation_error`, every Unicode
+  `Default_Ignorable_Code_Point` character (Unicode 15.0; this includes characters outside `Cf`
+  such as U+034F, the variation selectors U+FE00–U+FE0F and U+E0100–U+E01EF, U+17B4/U+17B5,
+  and the unassigned U+2065 and U+FFF0–U+FFF8) and U+2800 BRAILLE PATTERN BLANK, so a name
+  always starts and ends with a visible character and a name made only of blank-rendering
+  characters is refused (QA-M1-04-4, M1-22). Inside a name these stay allowed, as do the
+  edge-restricted categories above.
 
 ### 1.5 Pagination (list endpoints)
 
