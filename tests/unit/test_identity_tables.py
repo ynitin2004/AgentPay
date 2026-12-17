@@ -26,6 +26,7 @@ MIGRATION = (
     / "versions"
     / "20261217_18bb3aa4fb5a_m1_identity.py"
 )
+HARDENING = MIGRATION.with_name("20261217_4f0ffc4a5b5a_schema_hardening.py")
 TABLE_DDL = (
     "TENANTS",
     "AGENTS",
@@ -124,6 +125,44 @@ def test_every_constraint_and_index_is_named_within_postgres_identifier_limit() 
         for item in [*table.constraints, *table.indexes]:
             assert isinstance(item.name, str), table.name
             assert len(item.name) <= 63, item.name
+
+
+@pytest.fixture(scope="module")
+def hardening() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("m1_schema_hardening_migration", HARDENING)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _check_texts() -> dict[str, str]:
+    return {
+        str(constraint.name): str(constraint.sqltext)
+        for table in tables.metadata.sorted_tables
+        for constraint in table.constraints
+        if isinstance(constraint, sa.CheckConstraint)
+    }
+
+
+def test_the_hardening_revision_replaces_checks_of_the_identity_revision(
+    migration: ModuleType, hardening: ModuleType
+) -> None:
+    assert hardening.down_revision == migration.revision
+    ddl = "\n".join(_migration_tables(migration).values())
+    for table, constraint, before, after in hardening.CHANGES:
+        # The downgrade restores the identity revision's definition verbatim, and the upgrade
+        # only adds a conjunct to it under the same constraint name.
+        assert f"CONSTRAINT {constraint} " in getattr(migration, table.upper())
+        assert " ".join(before.split()) in " ".join(ddl.split()), constraint
+        assert after.startswith(before) or after.endswith(before), constraint
+        assert after != before, constraint
+
+
+def test_the_metadata_checks_are_the_hardened_definitions(hardening: ModuleType) -> None:
+    checks = _check_texts()
+    for _table, constraint, _before, after in hardening.CHANGES:
+        assert checks[constraint] == after, constraint
 
 
 def test_security_event_reasons_match_the_migration_check(migration: ModuleType) -> None:

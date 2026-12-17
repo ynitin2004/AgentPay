@@ -118,6 +118,57 @@ def test_bidi_controls_and_hangul_fillers_are_rejected_anywhere(code_point: int)
             normalize_name(value)
 
 
+# Unicode 15.0 Default_Ignorable_Code_Point (DerivedCoreProperties.txt): the first and last code
+# point of every range, plus U+2800 BRAILLE PATTERN BLANK. Several are not Cf (U+034F and the
+# variation selectors are Mn, U+2065 and U+FFF0 are unassigned), so a category rule misses them.
+BLANK_AT_EDGE = [
+    0x00AD, 0x034F, 0x061C, 0x115F, 0x1160, 0x17B4, 0x17B5, 0x180B, 0x180F, 0x200B, 0x200F,
+    0x202A, 0x202E, 0x2060, 0x2064, 0x2065, 0x2066, 0x206F, 0x3164, 0xFE00, 0xFE0F, 0xFEFF,
+    0xFFA0, 0xFFF0, 0xFFF8, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0000, 0xE0001, 0xE0020,
+    0xE007F, 0xE0100, 0xE01EF, 0xE01F0, 0xE0FFF, 0x2800,
+]  # fmt: skip
+
+
+@pytest.mark.parametrize("code_point", BLANK_AT_EDGE, ids=hex)
+def test_default_ignorable_characters_and_braille_blank_are_rejected_at_either_edge(
+    code_point: int,
+) -> None:
+    # QA-M1-04-4: each renders as nothing, so at an edge it is invisible padding that makes
+    # "bot" and "bot<U+034F>" two distinct names that display the same.
+    c = chr(code_point)
+    for value in (c + "bot", "bot" + c, c + "bot" + c):
+        with pytest.raises(InvalidNameError):
+            normalize_name(value)
+
+
+@pytest.mark.parametrize("code_point", BLANK_AT_EDGE, ids=hex)
+def test_a_name_made_only_of_blank_rendering_characters_is_rejected(code_point: int) -> None:
+    for value in (chr(code_point), chr(code_point) * 3, chr(code_point) + chr(0x2800)):
+        with pytest.raises(InvalidNameError):
+            normalize_name(value)
+
+
+@pytest.mark.parametrize("code_point", [0x034F, 0x180B, 0xFE0F, 0xE0100, 0x2800, 0x2060], ids=hex)
+def test_default_ignorable_characters_and_braille_blank_are_allowed_inside(
+    code_point: int,
+) -> None:
+    # Inner invisible characters stay allowed (API_SPEC §1.4): a variation selector or a
+    # grapheme joiner inside an emoji or a script sequence is legitimate.
+    name = "a" + chr(code_point) + "b"
+    assert normalize_name(name) == name
+
+
+def test_neighbours_of_the_default_ignorable_ranges_are_visible() -> None:
+    # Guards the range bounds: the code point just outside each listed range is accepted alone.
+    for code_point in (0x034E, 0x0350, 0x17B3, 0x17B6, 0x180A, 0x1810, 0x2801, 0x1BC9F):
+        assert normalize_name(chr(code_point)) == chr(code_point)
+
+
+def test_a_mark_after_a_visible_base_at_the_end_is_still_allowed() -> None:
+    # Only default-ignorable marks are edge-restricted; an ordinary combining accent is not.
+    assert normalize_name("bot" + ACUTE) == unicodedata.normalize("NFC", "bot" + ACUTE)
+
+
 @pytest.mark.parametrize("code_point", [0xD800, 0xDBFF, 0xDC00, 0xDFFF], ids=hex)
 def test_lone_surrogates_are_rejected_anywhere(code_point: int) -> None:
     # A surrogate cannot be encoded as UTF-8, so it would reach the driver and fail as a 500.

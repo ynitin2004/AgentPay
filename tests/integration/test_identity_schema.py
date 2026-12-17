@@ -46,6 +46,10 @@ EVENT_TABLES = ("audit_events", "security_events")
 ALL_TABLES = IDENTITY_TABLES + EVENT_TABLES
 IDENTITY_REVISION = "18bb3aa4fb5a"
 FUNCTION_DEFAULT_REVISION = "da22c6d2308c"
+HARDENING_REVISION = "4f0ffc4a5b5a"
+# Not NFC (M1-22): a decomposed e-acute, and the Kelvin sign that NFC maps to "K".
+NFD_NAME = "Cafe" + chr(0x0301)
+KELVIN_SIGN_NAME = chr(0x212A) + "elvin"
 
 Row = dict[str, Any]
 
@@ -419,12 +423,15 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     ("tenants", "tenants_name_chars", {"name": "tab\tinside"}),
     ("tenants", "tenants_name_chars", {"name": "new\nline"}),
     ("tenants", "tenants_name_chars", {"name": "bell\x07"}),
+    ("tenants", "tenants_name_chars", {"name": NFD_NAME}),  # M1-22
     ("tenants", "tenants_status_valid", {"status": "SUSPENDED"}),
     ("tenants", "tenants_status_valid", {"status": "active"}),
     ("agents", "agents_name_length", {"name": ""}),
     ("agents", "agents_name_length", {"name": "x" * 101}),
     ("agents", "agents_name_chars", {"name": " agent"}),
     ("agents", "agents_name_chars", {"name": "agent\x1b"}),
+    ("agents", "agents_name_chars", {"name": KELVIN_SIGN_NAME}),
+    ("agents", "agents_name_chars", {"name": NFD_NAME}),
     ("agents", "agents_status_valid", {"status": "DELETED"}),
     ("agents", "agents_revoked_at_matches_status", {"status": "REVOKED", "revoked_at": None}),
     ("agents", "agents_revoked_at_matches_status", {"status": "ACTIVE", "revoked_at": NOW}),
@@ -439,6 +446,20 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     ("agent_credentials", "agent_credentials_scopes_valid", {"scopes": ["purchase:delete"]}),
     ("agent_credentials", "agent_credentials_scopes_valid", {"scopes": ["purchase:read", None]}),
     ("agent_credentials", "agent_credentials_scopes_valid", {"scopes": ["purchase:read"] * 17}),
+    # Array literals with a lower bound other than 1 (M1-22); psycopg sends a str untyped.
+    ("agent_credentials", "agent_credentials_scopes_valid", {"scopes": "[0:0]={purchase:read}"}),
+    ("agent_credentials", "agent_credentials_scopes_valid", {"scopes": "[2:2]={purchase:read}"}),
+    (
+        "agent_credentials",
+        "agent_credentials_lifetime",
+        {"created_at": "infinity", "expires_at": "infinity"},
+    ),
+    (
+        "agent_credentials",
+        "agent_credentials_lifetime",
+        {"created_at": "-infinity", "expires_at": "-infinity"},
+    ),
+    ("agent_credentials", "agent_credentials_lifetime", {"expires_at": "infinity"}),
     (
         "agent_credentials",
         "agent_credentials_lifetime",
@@ -496,6 +517,14 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     ("audit_events", "audit_events_correlation_id_format", {"correlation_id": "-starts-badly"}),
     ("audit_events", "audit_events_correlation_id_format", {"correlation_id": "has space"}),
     ("audit_events", "audit_events_correlation_id_format", {"correlation_id": "c" * 129}),
+    # ADR-069 (M1-22): agp_ anywhere, in any letter case.
+    (
+        "audit_events",
+        "audit_events_correlation_id_format",
+        {"correlation_id": f"agp_{uuid.UUID(int=7)}_{'A' * 43}"},
+    ),
+    ("audit_events", "audit_events_correlation_id_format", {"correlation_id": "req.AGP_x"}),
+    ("audit_events", "audit_events_correlation_id_format", {"correlation_id": "x-aGp_"}),
     ("audit_events", "audit_events_metadata_object", {"metadata": Jsonb(["a", "b"])}),
     ("audit_events", "audit_events_metadata_object", {"metadata": Jsonb("text")}),
     ("audit_events", "audit_events_metadata_size", {"metadata": Jsonb({"k": "x" * 8200})}),
@@ -527,6 +556,12 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     ("security_events", "security_events_path_length", {"request_path": "/" * 2049}),
     ("security_events", "security_events_correlation_id_format", {"correlation_id": ""}),
     ("security_events", "security_events_correlation_id_format", {"correlation_id": "a/b"}),
+    (
+        "security_events",
+        "security_events_correlation_id_format",
+        {"correlation_id": f"agp_{uuid.UUID(int=7)}_{'A' * 43}"},
+    ),
+    ("security_events", "security_events_correlation_id_format", {"correlation_id": "Agp_1"}),
 ]
 # Needs the row's own id, so it is a separate test below.
 SELF_REPLACING = "agent_credentials_not_self_replacing"
@@ -554,6 +589,20 @@ def test_every_check_constraint_has_a_rejection_case(migrator: psycopg.Connectio
         )
     }
     assert declared == {constraint for _, constraint, _ in CHECK_CASES} | {SELF_REPLACING}
+
+
+def test_the_m1_22_checks_still_accept_what_they_should(world: World) -> None:
+    # The tightened CHECKs refuse only what they target: NFC non-ASCII names, an empty scope
+    # list (no lower bound, so the comparison is null), and IDs that mention agp without the
+    # underscore are all accepted.
+    conn = world.conn
+    _insert(conn, "tenants", world.tenant(name=f"Caf{chr(0xE9)} {_unique('t')}"))
+    _insert(conn, "agents", world.agent(name=f"Ünïcode {_unique('a')}"))
+    _insert(conn, "agent_credentials", world.credential(scopes=[]))
+    _insert(conn, "agent_credentials", world.credential(scopes=["purchase:read"]))
+    for correlation_id in ("agp", "agp-1", "agp.x", "x_agp", "a_g_p_"):
+        _insert(conn, "audit_events", world.audit(correlation_id=correlation_id))
+        _insert(conn, "security_events", world.security_event(correlation_id=correlation_id))
 
 
 def test_a_credential_cannot_replace_itself(world: World) -> None:
@@ -1288,3 +1337,120 @@ def test_each_downgrade_removes_exactly_what_its_upgrade_added(
     _ok(postgres.alembic("upgrade", IDENTITY_REVISION, database=db), "upgrade again")
     with postgres.connect_migrator(db) as conn:
         assert _objects(conn) == (tables_and_indexes, 1, 1)
+
+
+# ---- M1-22 schema hardening (4f0ffc4a5b5a) ---------------------------------------------------
+
+HARDENED = {
+    "tenants_name_chars": "IS NFC NORMALIZED",
+    "agents_name_chars": "IS NFC NORMALIZED",
+    "agent_credentials_scopes_valid": "array_lower(scopes, 1) = 1",
+    "agent_credentials_lifetime": "isfinite(expires_at)",
+    "audit_events_correlation_id_format": "!~* 'agp_'",
+    "security_events_correlation_id_format": "!~* 'agp_'",
+}
+
+
+def _check_definitions(conn: psycopg.Connection) -> dict[str, str]:
+    return {
+        str(r[0]): str(r[1])
+        for r in conn.execute(
+            "SELECT k.conname, pg_get_constraintdef(k.oid) FROM pg_catalog.pg_constraint k"
+            " JOIN pg_catalog.pg_namespace n ON n.oid = k.connamespace"
+            " WHERE n.nspname = %s AND k.contype = 'c'",
+            (SCHEMA,),
+        )
+    }
+
+
+def _versions(conn: psycopg.Connection) -> list[str]:
+    return [str(r[0]) for r in conn.execute("SELECT version_num FROM public.alembic_version")]
+
+
+def test_hardening_upgrade_and_downgrade_swap_exactly_six_checks(
+    postgres: PostgresInstance, fresh_database: str
+) -> None:
+    db = fresh_database
+    _ok(postgres.alembic("upgrade", IDENTITY_REVISION, database=db), "upgrade identity")
+    with postgres.connect_migrator(db) as conn:
+        before = _check_definitions(conn)
+        catalog_before = _catalog(conn)
+
+    _ok(postgres.alembic("upgrade", HARDENING_REVISION, database=db), "upgrade hardening")
+    with postgres.connect_migrator(db) as conn:
+        after = _check_definitions(conn)
+        assert _versions(conn) == [HARDENING_REVISION]
+    assert after.keys() == before.keys()
+    changed = {name for name in before if before[name] != after[name]}
+    assert changed == set(HARDENED)
+    for name, fragment in HARDENED.items():
+        assert fragment in after[name], (name, after[name])
+        assert fragment not in before[name], (name, before[name])
+
+    _ok(postgres.alembic("downgrade", IDENTITY_REVISION, database=db), "downgrade hardening")
+    with postgres.connect_migrator(db) as conn:
+        assert _check_definitions(conn) == before
+        assert _catalog(conn) == catalog_before
+        assert _versions(conn) == [IDENTITY_REVISION]
+
+    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade head again")
+    with postgres.connect_migrator(db) as conn:
+        assert _check_definitions(conn) == after
+
+
+def _seed_tenant_and_agent(conn: psycopg.Connection) -> tuple[uuid.UUID, uuid.UUID]:
+    tenant_id, agent_id = _new_id(), _new_id()
+    _insert(conn, "tenants", {"id": tenant_id, "name": _unique("t"), "status": "ACTIVE",
+                              "created_at": NOW})  # fmt: skip
+    _insert(
+        conn,
+        "agents",
+        {"id": agent_id, "tenant_id": tenant_id, "name": _unique("a"), "status": "ACTIVE",
+         "created_at": NOW, "updated_at": NOW, "revoked_at": None},
+    )  # fmt: skip
+    return tenant_id, agent_id
+
+
+@pytest.mark.parametrize(
+    ("table", "constraint"),
+    [
+        ("agent_credentials", "agent_credentials_lifetime"),
+        ("tenants", "tenants_name_chars"),
+        ("security_events", "security_events_correlation_id_format"),
+    ],
+)
+def test_hardening_upgrade_refuses_an_existing_row_that_breaks_a_new_rule(
+    postgres: PostgresInstance, fresh_database: str, table: str, constraint: str
+) -> None:
+    # A row stored under 18bb3aa4fb5a that the new CHECK refuses stops the upgrade, which rolls
+    # back as a whole; no constraint is left NOT VALID or half-replaced.
+    db = fresh_database
+    _ok(postgres.alembic("upgrade", IDENTITY_REVISION, database=db), "upgrade identity")
+    with postgres.connect_migrator(db) as conn:
+        tenant_id, agent_id = _seed_tenant_and_agent(conn)
+        if table == "agent_credentials":
+            _insert(
+                conn,
+                table,
+                {"id": _new_id(), "tenant_id": tenant_id, "agent_id": agent_id,
+                 "credential_hash": b"\x01" * 32, "hash_key_id": "local",
+                 "scopes": ["purchase:read"], "created_at": "infinity",
+                 "expires_at": "infinity"},
+            )  # fmt: skip
+        elif table == "tenants":
+            _insert(conn, table, {"id": _new_id(), "name": NFD_NAME, "status": "ACTIVE",
+                                  "created_at": NOW})  # fmt: skip
+        else:
+            _insert(conn, table, {"id": _new_id(), "created_at": NOW,
+                                  "reason": "missing_authorization",
+                                  "correlation_id": "agp_leaked"})  # fmt: skip
+        before = _check_definitions(conn)
+
+    result = postgres.alembic("upgrade", "head", database=db)
+
+    assert result.returncode != 0
+    assert "CheckViolation" in result.stderr
+    assert constraint in result.stderr
+    with postgres.connect_migrator(db) as conn:
+        assert _versions(conn) == [IDENTITY_REVISION]
+        assert _check_definitions(conn) == before
