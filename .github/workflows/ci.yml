@@ -145,13 +145,26 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv sync --frozen
+      # Failures are also written as error annotations, which the public API serves without
+      # sign-in, so a failed run can be diagnosed from a machine without `gh` (ADR-078).
       - name: Integration and security tests
-        run: uv run pytest tests/integration tests/security
+        shell: bash
+        run: uv run pytest tests/integration tests/security -rfE 2>&1 | tee pytest-integration.txt
       # A separate pytest process, so only one PostgreSQL container runs at a time
       # (docs/TESTING.md §3). Runs even if the step above failed, so both results are reported.
       - name: Concurrency tests
         if: ${{ !cancelled() }}
-        run: uv run pytest tests/concurrency
+        shell: bash
+        run: uv run pytest tests/concurrency -rfE 2>&1 | tee pytest-concurrency.txt
+      - name: Report test failures as annotations
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          for f in pytest-integration.txt pytest-concurrency.txt; do
+            [ -f "$f" ] || continue
+            grep -E '^(FAILED|ERROR) ' "$f" | head -20 | cut -c1-400 | sed 's/^/::error title=pytest::/' || true
+            grep -E '^E +' "$f" | head -20 | cut -c1-400 | sed 's/^/::error title=detail::/' || true
+          done
 
   secrets:
     name: Secret scan (gitleaks, full history)
