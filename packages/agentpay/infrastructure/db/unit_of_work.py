@@ -1,4 +1,5 @@
-"""SQLAlchemy Unit of Work: one connection, one transaction, the identity repositories."""
+"""SQLAlchemy Unit of Work: one connection, one transaction, the identity and event
+repositories."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ from agentpay.infrastructure.db.repositories import (
     SqlAgentRepository,
     SqlAuditEventRepository,
     SqlCredentialRepository,
+    SqlSecurityEventRepository,
 )
 
 
@@ -28,6 +30,7 @@ class SqlUnitOfWork:
         self._agents: SqlAgentRepository | None = None
         self._credentials: SqlCredentialRepository | None = None
         self._audit_events: SqlAuditEventRepository | None = None
+        self._security_events: SqlSecurityEventRepository | None = None
         self._committed = False
 
     def __enter__(self) -> Self:
@@ -44,6 +47,7 @@ class SqlUnitOfWork:
         self._agents = SqlAgentRepository(connection)
         self._credentials = SqlCredentialRepository(connection)
         self._audit_events = SqlAuditEventRepository(connection)
+        self._security_events = SqlSecurityEventRepository(connection)
         return self
 
     def __exit__(
@@ -87,6 +91,12 @@ class SqlUnitOfWork:
         if self._audit_events is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._audit_events
+
+    @property
+    def security_events(self) -> SqlSecurityEventRepository:
+        if self._security_events is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._security_events
 
 
 def sql_unit_of_work_factory(engine: sa.Engine) -> UnitOfWorkFactory:

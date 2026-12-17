@@ -15,6 +15,7 @@ from agentpay.application.repositories import (
     AgentRepository,
     AuditEventRepository,
     CredentialRepository,
+    SecurityEventRepository,
 )
 
 
@@ -27,6 +28,9 @@ class UnitOfWork(Protocol):
 
     @property
     def audit_events(self) -> AuditEventRepository: ...
+
+    @property
+    def security_events(self) -> SecurityEventRepository: ...
 
     def __enter__(self) -> Self: ...
 

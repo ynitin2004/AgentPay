@@ -43,3 +43,8 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     AuditAction.REQUEST_REJECTED: frozenset({"forbidden_fields", "method", "path"}),
     AuditAction.MEMBERSHIP_ROLE_GRANTED: frozenset({"human_principal_id", "role"}),
 }
+
+AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "agent_revoked"})
+"""The only ``auth.rejected`` reasons: failures after possession was proven (DATA_MODEL §11.1).
+Every other authentication failure has no proven tenant and is a security event (ADR-058,
+ADR-059 (5)), so it cannot reach a tenant's audit even by mistake."""

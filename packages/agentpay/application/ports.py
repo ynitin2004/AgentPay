@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Protocol
 
+from agentpay.audit.records import SecurityEventReason
 from agentpay.domain.secret import Secret
 
 
@@ -36,4 +37,12 @@ class CredentialKeyring(Protocol):
 
     def get(self, key_id: str) -> Secret | None:
         """The key named ``key_id`` (current or previous), or ``None`` if it is not loaded."""
+        ...
+
+
+class SecurityEventCounter(Protocol):
+    """``agentpay_security_events_total{reason}`` (DATA_MODEL §11.2, ADR-064)."""
+
+    def increment(self, reason: SecurityEventReason) -> None:
+        """Count one security event. Called when the decision is made, before the insert."""
         ...

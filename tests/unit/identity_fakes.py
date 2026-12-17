@@ -25,7 +25,7 @@ from agentpay.application.errors import (
     CredentialRotationConflictError,
 )
 from agentpay.application.repositories import AgentRow, CredentialRow
-from agentpay.audit.records import AuditRecord
+from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 
@@ -39,9 +39,15 @@ class IdentityState:
     agents: dict[uuid.UUID, AgentRow] = field(default_factory=dict)
     credentials: dict[uuid.UUID, CredentialRow] = field(default_factory=dict)
     audit: list[AuditRecord] = field(default_factory=list)
+    security_events: list[SecurityEventRecord] = field(default_factory=list)
 
     def copy(self) -> IdentityState:
-        return IdentityState(dict(self.agents), dict(self.credentials), list(self.audit))
+        return IdentityState(
+            dict(self.agents),
+            dict(self.credentials),
+            list(self.audit),
+            list(self.security_events),
+        )
 
 
 @dataclass
@@ -267,6 +273,14 @@ class FakeAuditEvents:
         self._s.audit.append(record)
 
 
+class FakeSecurityEvents:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, record: SecurityEventRecord) -> None:
+        self._s.security_events.append(record)
+
+
 class FakeUnitOfWork:
     def __init__(self, store: IdentityStore) -> None:
         self._store = store
@@ -274,6 +288,7 @@ class FakeUnitOfWork:
         self.agents = FakeAgents(self._work)
         self.credentials = FakeCredentials(self._work, store.credential_writes)
         self.audit_events = FakeAuditEvents(self._work)
+        self.security_events = FakeSecurityEvents(self._work)
         self._committed = False
 
     def __enter__(self) -> Self:

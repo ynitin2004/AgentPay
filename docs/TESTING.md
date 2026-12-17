@@ -269,6 +269,45 @@ restored with the editor, SHA-256 compared with the copy.
 | N1: surrogate (`Cs`) check removed from `normalize_name` | `U::test_lone_surrogates_are_rejected_anywhere` (4) | `UQ::test_lone_surrogates_are_rejected` (4), `IQ::test_a_lone_surrogate_name_is_a_validation_error_not_a_driver_error` |
 | N2: bidi-control and Hangul-filler list removed from `normalize_name` | `U::test_bidi_controls_and_hangul_fillers_are_rejected_anywhere` (16) | `UQ::test_bidi_controls_and_hangul_fillers_are_rejected_in_any_position` (16), `UQ::test_a_name_that_only_becomes_bad_after_nfc_is_judged_after_nfc` |
 
+### M1 security events (M1-18)
+
+`U` = `tests/unit/test_security_events.py` (developer, in-memory fakes); `I` =
+`tests/integration/test_security_events.py` (developer); `SQ` =
+`tests/security/test_security_events_qa.py`; `IQ` = `tests/integration/test_security_events_qa.py`;
+`CQ` = `tests/concurrency/test_security_events_races.py`. Database tests run as `agentpay_app`
+through `record_security_event` and the SQL Unit of Work. HTTP wiring is M1-05; these tests
+build the record the way M1-05 will, from an `AuthenticateAgent` rejection.
+
+| Guarantee | Test |
+| --- | --- |
+| Acceptance: an unknown credential, rejected by the real `AuthenticateAgent`, becomes one `security_events` row holding only the parsed credential ID; no row of `security_events` or `audit_events` contains the secret, the presented credential, or `agp_`; `agentpay_security_events_total{reason="unknown_credential"}` is 1 | `I::test_unknown_credential_writes_a_row_with_no_secret_and_counts_it`, `U::test_unknown_credential_is_recorded_with_its_prefix_only_and_counted` |
+| R5 on a real credential has no tenant and writes no audit row | `I::test_secret_mismatch_on_a_real_credential_stores_only_its_id` |
+| Each reason fills exactly the columns of DATA_MODEL §11.2 (required columns required, others refused, principal type fixed) and every reason round-trips through the schema checks | `U::test_a_column_the_reason_*`, `U::test_each_reason_*`, `I::test_every_reason_round_trips_through_the_database_checks`, `SQ::test_every_reason_has_a_column_rule_matching_its_principal` |
+| Tenant-less failures cannot be `auth.rejected` audit rows (every tenant-less `AuthFailureReason`, upper-case and padded spellings, non-text reasons); the `AuthFailureReason` enum itself is accepted | `U::test_a_tenantless_failure_cannot_become_an_audit_row`, `SQ::test_auth_rejected_*` |
+| Tenant-less failures cannot be audited under **any** action | **Not met**: `SQ::test_no_audit_action_accepts_a_tenantless_failure_reason` (strict xfail QA-M1-18-3) |
+| A `Secret` is refused by every text column and the human pair; a presented credential is refused as method and client address; human IDs over 255 characters are refused | `U::test_a_secret_cannot_be_put_in_a_text_column`, `SQ::test_a_secret_object_is_refused_*`, `SQ::test_a_presented_credential_is_refused_by_the_constrained_text_columns` |
+| No row carries a full credential through `correlation_id` | **Not met**: `SQ::test_a_presented_credential_is_refused_as_a_correlation_id` (strict xfail QA-M1-18-4); control `SQ::test_the_correlation_pattern_admits_a_presented_credential` |
+| `id`, `credential_id`, `reason` are type-checked, so a presented credential in `credential_id` never reaches the driver (whose error text quotes it) | **Not met**: `SQ::test_identifier_and_reason_columns_are_type_checked` (6), `IQ::test_a_presented_credential_in_credential_id_never_reaches_the_driver` (strict xfails QA-M1-18-2). Holding today: the uuid column keeps it out of every row (`IQ::test_a_mistyped_credential_id_never_lands_in_a_row`) and `scrub_text` redacts it from the driver message and SQLAlchemy's `[parameters: …]` (checked by hand, see QA-M1-18-2) |
+| Any record the Python side accepts inserts: IPv4/IPv6 forms (unspecified, upper case, full form, IPv4-mapped, IPv4-compatible, all-ones), a 2048-code-point astral path, 255-code-point astral human IDs, a 16-letter method, C1 / U+2028 / U+202E in a path | `IQ::test_edge_values_the_record_accepts_also_insert` (11) |
+| NUL and lone surrogates refused by the record before the database | **Not met**: `IQ::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4, strict xfail QA-M1-18-1); control `IQ::test_the_database_does_refuse_those_values` |
+| The count survives an insert that fails: a fake that raises, a rolled-back unit of work, a primary-key violation, and a revoked INSERT privilege | `U::test_the_count_survives_a_failed_insert`, `U::test_a_rolled_back_event_*`, `I::test_a_rolled_back_event_is_counted_but_not_stored`, `IQ::test_the_count_survives_an_insert_the_database_refuses`, `IQ::test_the_count_survives_a_revoked_insert_privilege` |
+| Labels come only from the catalogue: 1,005 offered values (a presented credential, a path, an address, case and space variants, 1,000 distinct strings) are refused, the series set stays the 18 reasons, all at zero; the refusal does not echo the value; a second counter on one registry is refused; a private registry leaves the process registry alone; a reason the counter lacks stops the insert too | `U::test_an_unlisted_reason_*`, `U::test_every_reason_is_exported_at_zero_*`, `SQ::test_series_are_exactly_the_catalogue_whatever_is_offered`, `SQ::test_the_counter_error_does_not_echo_the_offered_value`, `SQ::test_a_second_counter_on_one_registry_is_refused`, `SQ::test_a_private_registry_leaves_the_process_registry_alone`, `SQ::test_an_uncountable_reason_stops_the_insert` |
+| `agentpay_app` cannot UPDATE or DELETE an event | `I::test_the_application_role_cannot_change_or_remove_a_written_event` (and M1-03's `test_identity_schema*.py`) |
+| ADR-063: the insert takes no lock on identity rows. The real writer does not wait while agent and credential rows are held `FOR UPDATE`; with a temporary `NOT VALID` foreign key from `security_events.credential_id` to `agent_credentials` the same call waits, so the probe can fail | `I::test_the_insert_takes_no_lock_on_identity_rows`, `I::test_control_the_probe_*`, `IQ::test_the_writer_waits_on_identity_rows_only_if_the_table_gains_a_foreign_key[as_migrated,fk_mutant]` |
+| 32 read-then-insert transactions (the §9.6 shape) naming four locked credentials all commit while the locks are held, with no session ever seen waiting on a lock; 24 event writers free-running against 4 rotations and 4 revocations on 4 agents: no deadlock or unexpected error, every event stored once and counted once per reason, every agent `REVOKED`, identity reconciliation clean | `CQ::test_thirty_two_event_writers_never_wait_on_locked_identity_rows`, `CQ::test_free_running_event_writers_rotations_and_revocations` |
+
+Mutation proof (M1-18 QA, 2026-12-17, uncommitted tree on `2dbd1ff`). Each file was copied
+first, mutated with the editor, restored with the editor, and compared with the copy
+(SHA-256 and `cmp`):
+
+| Mutation | Failed (developer tests) | Failed (QA tests) |
+| --- | --- | --- |
+| A: `_check_columns_for_reason()` call removed from `SecurityEventRecord` | `U` (101) | none: `SQ` does not re-test the table, and no database check backs it (DATA_MODEL §3.7 has no per-reason `CHECK`), so `I`/`IQ` cannot see it |
+| B: `record_security_event` inserts, then counts | `U::test_the_count_survives_a_failed_insert` only; `I` none (its rolled-back test still passes because the insert succeeded) | `SQ::test_an_uncountable_reason_stops_the_insert`, `IQ::test_the_count_survives_an_insert_the_database_refuses`, `IQ::test_the_count_survives_a_revoked_insert_privilege` |
+| C: label allow-list removed from `SecurityEventMetrics.increment` | `U::test_an_unlisted_reason_is_refused_so_label_cardinality_stays_bounded` | `SQ` (3) |
+| D: `auth.rejected` reason check disabled in `AuditRecord` | `U` (7) | `SQ` (10) |
+| E (schema, inside the test): `NOT VALID` foreign key `security_events.credential_id` → `agent_credentials(id)` | — | `IQ::...[fk_mutant]` observes the real writer waiting (asserted) |
+
 ### Known defects held as strict xfails
 
 A strict xfail documents a defect that is not fixed yet. It fails the run (XPASS) as soon as
@@ -283,6 +322,10 @@ the defect is fixed, so the marker must then be removed. Current list:
 | `tests/integration/test_identity_schema_qa.py::test_lifetime_check_rejects_infinite_timestamps` (`infinity`, `-infinity`) | QA-M1-03-1: `agent_credentials_lifetime` accepts `created_at = expires_at = 'infinity'` (a credential that never expires) and `'-infinity'`, because `±infinity + interval` is `±infinity` and both bounds hold |
 | `tests/unit/test_credentials_qa.py::test_the_api_process_refuses_to_start_without_a_pepper` | QA-M1-04-1: nothing calls `credential_keyring_from_settings` at process startup; `apps.api.main.build_app` builds with no pepper set (planned for M1-05) |
 | `tests/unit/test_credentials_qa.py::test_a_name_that_renders_blank_is_rejected` (13 code points) | QA-M1-04-4 (Low): a name made only of blank-rendering code points is accepted, e.g. U+034F, U+FE0F, U+180B, U+17B4, U+E0100, reserved U+2065 / U+FFF0, and U+2800 braille blank. These are Unicode `Default_Ignorable_Code_Point` characters outside `Cf` (plus U+2800), so neither the edge rule (`Zs`/`Zl`/`Zp`/`Cf`) nor the bidi/Hangul list sees them; the same characters are accepted at a name's edges |
+| `tests/integration/test_security_events_qa.py::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4) | QA-M1-18-1 (Low): `SecurityEventRecord` accepts NUL in `human_issuer` / `human_subject` and lone surrogates in `human_subject` / `request_path`; psycopg refuses NUL (`DataError`) and cannot encode a surrogate (`UnicodeEncodeError`), so the insert fails instead of the record |
+| `tests/security/test_security_events_qa.py::test_identifier_and_reason_columns_are_type_checked` (6), `tests/integration/test_security_events_qa.py::test_a_presented_credential_in_credential_id_never_reaches_the_driver` | QA-M1-18-2 (Low): `id`, `credential_id` and `reason` are not type-checked; a `str` (including a whole presented credential), a `Secret`, or a plain-`str` reason is accepted. A presented credential as `credential_id` reaches PostgreSQL, whose error (`invalid input syntax for type uuid: "agp_…_<secret>"`) and SQLAlchemy's `[parameters: …]` quote it |
+| `tests/security/test_security_events_qa.py::test_no_audit_action_accepts_a_tenantless_failure_reason` (4) | QA-M1-18-3 (Low): only `auth.rejected` checks its `reason`; `access.denied` accepts `unknown_credential`, `secret_mismatch`, `secret_unverifiable`, `malformed_credential` |
+| `tests/security/test_security_events_qa.py::test_a_presented_credential_is_refused_as_a_correlation_id` | QA-M1-18-4 (Low, spec conflict): the API correlation-ID pattern contains `_` and `-`, so a whole `agp_<id>_<secret>` sent as `X-Correlation-ID` is accepted and would be stored on every security-event and audit row of the request, against API_SPEC §9 |
 
 Fixed and now asserted normally:
 

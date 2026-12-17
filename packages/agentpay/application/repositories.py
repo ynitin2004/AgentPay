@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
-from agentpay.audit.records import AuditRecord
+from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.scopes import Scope
@@ -153,3 +153,12 @@ class CredentialRepository(Protocol):
 
 class AuditEventRepository(Protocol):
     def add(self, record: AuditRecord) -> None: ...
+
+
+class SecurityEventRepository(Protocol):
+    """Platform-level events with no tenant (ADR-058, ADR-064). Insert only (ID-10)."""
+
+    def add(self, record: SecurityEventRecord) -> None:
+        """Insert. The table has no foreign key, so this takes no lock on any other row and
+        cannot change the identity lock order of the transaction it runs in (ADR-063)."""
+        ...

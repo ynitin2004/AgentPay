@@ -1,4 +1,4 @@
-"""SQLAlchemy Core repositories for the identity tables (DATA_MODEL §3, §8, §9, §12).
+"""SQLAlchemy Core repositories for the identity and event tables (DATA_MODEL §3, §8, §9, §12).
 
 A violated constraint is mapped to an application error by its name, read from the driver's
 diagnostics, never from error text (DATA_MODEL §1 "Constraint names"). Anything not listed in
@@ -24,7 +24,7 @@ from agentpay.application.errors import (
     RevokedRowUpdateError,
 )
 from agentpay.application.repositories import AgentRow, AgentWithCredential, CredentialRow
-from agentpay.audit.records import AuditRecord
+from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import (
     LAST_USED_WRITE_INTERVAL,
@@ -37,6 +37,7 @@ from agentpay.infrastructure.db.tables import (
     agent_credentials,
     agents,
     audit_events,
+    security_events,
 )
 
 logger = logging.getLogger(__name__)
@@ -451,5 +452,38 @@ class SqlAuditEventRepository:
                 resource_id=record.resource_id,
                 correlation_id=record.correlation_id,
                 metadata=dict(record.metadata),
+            )
+        )
+
+
+class SqlSecurityEventRepository:
+    """Implements ``agentpay.application.repositories.SecurityEventRepository``. Insert only:
+    the application role has no UPDATE or DELETE on ``security_events`` (ID-10).
+
+    The table has no foreign keys (DATA_MODEL §3.7), so the insert takes no ``FOR KEY SHARE``
+    lock on ``agents`` or ``agent_credentials`` and cannot reverse the identity lock order of
+    the authentication transaction (ADR-063). Only the columns of the record are written;
+    nothing else from the request reaches the row.
+    """
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, record: SecurityEventRecord) -> None:
+        self._connection.execute(
+            sa.insert(security_events).values(
+                id=record.id,
+                created_at=record.created_at,
+                reason=record.reason.value,
+                principal_type=(
+                    None if record.principal_type is None else record.principal_type.value
+                ),
+                credential_id=record.credential_id,
+                human_issuer=record.human_issuer,
+                human_subject=record.human_subject,
+                request_method=record.request_method,
+                request_path=record.request_path,
+                client_address=record.client_address,
+                correlation_id=record.correlation_id,
             )
         )

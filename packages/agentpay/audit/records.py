@@ -6,6 +6,7 @@ programming error fails here, in a unit test, rather than as a constraint violat
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import uuid
 from collections.abc import Mapping
@@ -14,7 +15,12 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any
 
-from agentpay.audit.actions import METADATA_KEYS, AuditAction, ResourceType
+from agentpay.audit.actions import (
+    AUTH_REJECTED_REASONS,
+    METADATA_KEYS,
+    AuditAction,
+    ResourceType,
+)
 from agentpay.domain.principals import ActorType
 
 _CORRELATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", re.ASCII)
@@ -104,6 +110,14 @@ class AuditRecord:
                 f"metadata keys {sorted(unexpected)} are not allowed for {self.action}"
             )
         _require_plain_json(dict(self.metadata), "metadata")
+        if (
+            self.action is AuditAction.AUTH_REJECTED
+            and self.metadata.get("reason") not in AUTH_REJECTED_REASONS
+        ):
+            raise ValueError(
+                f"auth.rejected records only {sorted(AUTH_REJECTED_REASONS)}; a failure without "
+                "proven possession is a security event"
+            )
 
 
 class SecurityEventReason(StrEnum):
@@ -131,8 +145,91 @@ class SecurityEventReason(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class SecurityEventColumns:
+    """The columns a reason fills besides the common ones (DATA_MODEL §11.2). Every column
+    not named here must be empty, so a caller cannot widen what a row stores."""
+
+    principal_type: ActorType | None
+    credential_id: bool
+    """The parsed ``agp_<credential_id>`` prefix: the most of a presented credential kept."""
+    human: bool
+    """``human_issuer`` and ``human_subject``, only from a verified token or the CLI."""
+    request: bool
+    """HTTP events: ``request_method`` and ``request_path`` required, ``client_address``
+    when the server knows the socket peer. CLI events have no request columns."""
+
+
+_HTTP = SecurityEventColumns(None, credential_id=False, human=False, request=True)
+_AGENT_CREDENTIAL = SecurityEventColumns(None, credential_id=True, human=False, request=True)
+_JWT = SecurityEventColumns(ActorType.HUMAN, credential_id=False, human=False, request=True)
+_TENANTLESS_HUMAN = SecurityEventColumns(None, credential_id=False, human=True, request=True)
+_CLI = SecurityEventColumns(None, credential_id=False, human=True, request=False)
+
+SECURITY_EVENT_COLUMNS: dict[SecurityEventReason, SecurityEventColumns] = {
+    SecurityEventReason.MISSING_AUTHORIZATION: _HTTP,
+    SecurityEventReason.MALFORMED_AUTHORIZATION: _HTTP,
+    SecurityEventReason.MALFORMED_CREDENTIAL: SecurityEventColumns(
+        ActorType.AGENT, credential_id=False, human=False, request=True
+    ),
+    SecurityEventReason.UNKNOWN_CREDENTIAL: _AGENT_CREDENTIAL,
+    SecurityEventReason.SECRET_MISMATCH: _AGENT_CREDENTIAL,
+    SecurityEventReason.SECRET_UNVERIFIABLE: _AGENT_CREDENTIAL,
+    SecurityEventReason.JWT_MALFORMED: _JWT,
+    SecurityEventReason.JWT_ALGORITHM: _JWT,
+    SecurityEventReason.JWT_SIGNATURE: _JWT,
+    SecurityEventReason.JWT_ISSUER: _JWT,
+    SecurityEventReason.JWT_AUDIENCE: _JWT,
+    SecurityEventReason.JWT_NOT_YET_VALID: _JWT,
+    SecurityEventReason.JWT_CLAIMS: _JWT,
+    SecurityEventReason.JWT_EXPIRED: _JWT,
+    SecurityEventReason.PRINCIPAL_TYPE_NOT_ALLOWED: _TENANTLESS_HUMAN,
+    SecurityEventReason.INSUFFICIENT_ROLE: _TENANTLESS_HUMAN,
+    SecurityEventReason.PLATFORM_ADMIN_GRANTED: _CLI,
+    SecurityEventReason.PLATFORM_ADMIN_REVOKED: _CLI,
+}
+
+_REQUEST_METHOD = re.compile(r"[A-Z]{1,16}", re.ASCII)
+_CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f]")
+MAX_REQUEST_PATH_LENGTH = 2048
+MAX_HUMAN_IDENTIFIER_LENGTH = 255
+
+
+def _require_text(value: object, column: str) -> None:
+    # A Secret is not a str, so it is refused here before any text rule looks at it.
+    if value is not None and not isinstance(value, str):
+        raise TypeError(f"{column} must be text")
+
+
+def _check_request_path(path: str) -> None:
+    if not path.startswith("/"):
+        raise ValueError("request_path must be a path starting with '/'")
+    if len(path) > MAX_REQUEST_PATH_LENGTH:
+        raise ValueError(f"request_path is longer than {MAX_REQUEST_PATH_LENGTH} characters")
+    # Query strings carry tokens in the wild (access_token=...); the raw path has no '?'.
+    if "?" in path:
+        raise ValueError("request_path must not include a query string")
+    if _CONTROL_CHARACTER.search(path):
+        raise ValueError("request_path must not contain control characters")
+
+
+def _check_client_address(address: str) -> None:
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        raise ValueError("client_address must be an IPv4 or IPv6 address") from None
+    # PostgreSQL inet has no zone index; "fe80::1%eth0" would fail the insert.
+    if isinstance(parsed, ipaddress.IPv6Address) and parsed.scope_id is not None:
+        raise ValueError("client_address must not carry an IPv6 zone index")
+
+
+@dataclass(frozen=True, slots=True)
 class SecurityEventRecord:
-    """One ``security_events`` row (ADR-058, ADR-064). The writer arrives with task M1-18."""
+    """One ``security_events`` row (ADR-058, ADR-064).
+
+    Checks the database's column rules and the per-reason column table (DATA_MODEL §11.2).
+    There is no column for a secret, token, hash, or presented credential; the text columns
+    accept ``str`` only, so a ``Secret`` cannot be stored by mistake.
+    """
 
     id: uuid.UUID
     created_at: datetime
@@ -153,3 +250,55 @@ class SecurityEventRecord:
             raise ValueError("a security event principal is an agent or a human")
         if (self.human_issuer is None) != (self.human_subject is None):
             raise ValueError("human issuer and subject are recorded together or not at all")
+        for column in (
+            "human_issuer",
+            "human_subject",
+            "request_method",
+            "request_path",
+            "client_address",
+        ):
+            _require_text(getattr(self, column), column)
+        self._check_values()
+        self._check_columns_for_reason()
+
+    def _check_values(self) -> None:
+        for column, value in (
+            ("human_issuer", self.human_issuer),
+            ("human_subject", self.human_subject),
+        ):
+            if value is not None and len(value) > MAX_HUMAN_IDENTIFIER_LENGTH:
+                raise ValueError(
+                    f"{column} is longer than {MAX_HUMAN_IDENTIFIER_LENGTH} characters"
+                )
+        if (
+            self.request_method is not None
+            and _REQUEST_METHOD.fullmatch(self.request_method) is None
+        ):
+            raise ValueError("request_method must be 1 to 16 upper-case ASCII letters")
+        if self.request_path is not None:
+            _check_request_path(self.request_path)
+        if self.client_address is not None:
+            _check_client_address(self.client_address)
+
+    def _check_columns_for_reason(self) -> None:
+        expected = SECURITY_EVENT_COLUMNS[self.reason]
+        problems: list[str] = []
+        if self.principal_type is not expected.principal_type:
+            problems.append(f"principal_type must be {expected.principal_type}")
+        if (self.credential_id is not None) != expected.credential_id:
+            problems.append(
+                "credential_id " + ("is required" if expected.credential_id else "must be empty")
+            )
+        if (self.human_issuer is not None) != expected.human:
+            problems.append("the human " + ("is required" if expected.human else "must be empty"))
+        if expected.request:
+            if self.request_method is None or self.request_path is None:
+                problems.append("request_method and request_path are required")
+        elif not (
+            self.request_method is None
+            and self.request_path is None
+            and self.client_address is None
+        ):
+            problems.append("request columns must be empty")
+        if problems:
+            raise ValueError(f"security event {self.reason}: " + "; ".join(problems))

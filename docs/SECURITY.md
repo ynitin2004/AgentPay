@@ -117,5 +117,42 @@ ADR numbers refer to `DECISIONS.md`.
   committed (DATA_MODEL §9.3 allows this; the plain `last_used_at` path has the same window
   with no lock at all). Rejecting in this branch would cost nothing; recorded for the M1-05
   review, not a defect.
+- M1-18 QA (2026-12-17, uncommitted tree on `2dbd1ff`), security events. Met: no column of
+  `security_events` holds a secret, token, hash or presented credential in the tested paths;
+  tenant-less failures cannot be `auth.rejected`; the counter is incremented before the insert
+  and its labels are only the 18 catalogue reasons; the insert takes no identity row lock
+  (ADR-063). Open, each a strict xfail in `docs/TESTING.md` §4:
+  - QA-M1-18-5 (Medium, for M1-05, no xfail possible until the HTTP dependency exists):
+    ASGI servers percent-decode the path (`uvicorn`: `unquote(raw_path)`), so a client can put
+    `?` (`%3F`) or a control character (`%00`, `%0A`, `%7F`) into `scope["path"]`, and
+    `SecurityEventRecord` refuses such a path. Built from the raw path, R1–R5 would then be
+    neither recorded nor counted (the record fails before `record_security_event` counts), so
+    a brute-forcer appends `%3F` to every request to evade the table and the alert counter, or
+    gets a `500`/`503`. The M1-05 carry-over in `docs/TASKS.md` covers only paths over 2048
+    characters; it must also cover `?` and control characters (normalise, or record the route
+    template), and count the event before building the record.
+  - QA-M1-18-4 (Low, spec conflict for ARC): the API correlation-ID pattern admits a whole
+    `agp_<id>_<secret>`, so a client that sends its credential as `X-Correlation-ID` gets it
+    stored on every audit and security-event row of the request and echoed in the response,
+    against API_SPEC §9. Suggested: `accept_or_generate` replaces a value of credential shape,
+    and the records refuse it.
+  - QA-M1-18-2 (Low): `id`, `credential_id` and `reason` are not type-checked. A presented
+    credential passed as `credential_id` never lands in a row (uuid column), but PostgreSQL's
+    error and SQLAlchemy's `[parameters: …]` quote it in full. `scrub_text` redacts both forms
+    (checked by hand), so logs are covered by the safety net; exception text sent to traces
+    (M6) would not be. The engine does not set `hide_parameters=True`, so any database error
+    renders every bound value of the statement, including `credential_hash` on credential
+    writes; worth setting before M1-05 logs database errors at ERROR.
+  - QA-M1-18-3 (Low, for M1-06): only `auth.rejected` checks its reason; `access.denied` accepts
+    the tenant-less failure reasons, so `record_rejection` could still write one into a
+    tenant's audit.
+  - QA-M1-18-1 (Low): NUL and lone surrogates in `human_issuer`, `human_subject`,
+    `request_path` pass the record and fail the insert. Not client-reachable through uvicorn
+    paths (`%00` is refused by the record's control-character rule; `unquote` replaces invalid
+    UTF-8 instead of producing surrogates); reachable through a verified JWT `sub` or `iss`
+    containing `\u0000` or an unpaired `\ud800` escape.
+  - Observations: the per-reason column table (DATA_MODEL §11.2) is enforced in Python only;
+    no database `CHECK` backs it. `request_path` is the raw path by design, so a credential a
+    client puts in a URL path, and C1 / bidi-override characters, are stored as sent.
 - T-21 residual risk: the MVP broker has no client authentication. Acceptable only while it is
   reachable on the internal Compose network alone; revisit before hosting (M9).

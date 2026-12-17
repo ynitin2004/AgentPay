@@ -7,11 +7,12 @@ When a re-hash is due, both writes are one conditional UPDATE, after a ``FOR UPD
 the credential row: as two UPDATEs, the second re-runs the foreign-key check against the agent
 row and deadlocks with a rotation or revocation queued on the credential (QA-M1-04-3).
 
-Seam for tasks M1-18 and M1-05: a rejection is returned, not recorded. DATA_MODEL §7.3 and
-§9.6 require the rejection record in this same transaction -- a ``security_events`` row for
+Seam for task M1-05: a rejection is returned, not recorded. DATA_MODEL §7.3 and §9.6 require
+the rejection record in this same transaction -- a ``security_events`` row for
 ``malformed_credential``, ``unknown_credential``, ``secret_mismatch`` and
-``secret_unverifiable`` (writer: M1-18), and an ``auth.rejected`` audit row in the credential's
-tenant when possession was proven (expired, rotated, agent revoked; M1-05). Each rejection
+``secret_unverifiable`` (writer from M1-18: ``application.security_events``, which counts and
+then inserts; the insert locks no identity row, ADR-063), and an ``auth.rejected`` audit row in
+the credential's tenant when possession was proven (expired, rotated, agent revoked). Each rejection
 carries what those rows need: the reason, the parsed credential ID, and the tenant and agent
 only when ``reason.possession_proven``. Mapping database errors to
 ``503 authentication_unavailable`` is also M1-05's (the HTTP dependency).
