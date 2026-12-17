@@ -269,6 +269,7 @@ def _columns_for(reason: SecurityEventReason) -> dict[str, Any]:
     elif reason in (
         SecurityEventReason.PRINCIPAL_TYPE_NOT_ALLOWED,
         SecurityEventReason.INSUFFICIENT_ROLE,
+        SecurityEventReason.FORBIDDEN_FIELD,  # ADR-073
     ):
         columns["principal_type"] = ActorType.HUMAN
         columns.update(human_issuer="https://issuer.example", human_subject="no-tenant-user")

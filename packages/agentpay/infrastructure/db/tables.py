@@ -1,7 +1,9 @@
 """SQLAlchemy Core tables for the M1 identity schema (docs/DATA_MODEL.md §3).
 
-The Alembic revisions ``18bb3aa4fb5a`` and ``4f0ffc4a5b5a`` (which tightens six of its CHECKs
-under the same names) are the source of truth; these definitions mirror them so
+The Alembic revisions ``18bb3aa4fb5a``, ``4f0ffc4a5b5a`` (which tightens six of its CHECKs
+under the same names) and ``446d3cbf2d46`` (which replaces ``security_events_reason_valid`` and
+``agent_credentials_scopes_valid`` and adds ``security_events_path_no_credential``) are the
+source of truth; these definitions mirror them so
 repositories can build queries, and so repositories can map a violated constraint to a domain
 error by its name (DATA_MODEL §12). Every constraint and index carries the migration's name.
 tests/integration/test_identity_schema.py builds a database from this metadata and compares
@@ -136,11 +138,14 @@ agent_credentials = sa.Table(
     sa.UniqueConstraint("credential_hash", name="agent_credentials_credential_hash_key"),
     _check("octet_length(credential_hash) = 32", "agent_credentials_hash_length"),
     _check("hash_key_id ~ '^[a-z0-9][a-z0-9-]{0,15}$'", "agent_credentials_hash_key_id_format"),
+    # CASE (446d3cbf2d46, M1-22-O1): a multi-dimensional array is refused by this CHECK by
+    # name, before array_position could raise 0A000 on it.
     _check(
+        "CASE WHEN array_ndims(scopes) > 1 THEN false ELSE ("
         "cardinality(scopes) <= 16"
         " AND array_position(scopes, NULL) IS NULL"
         " AND scopes <@ ARRAY['purchase:create', 'purchase:read']::text[]"
-        " AND array_lower(scopes, 1) = 1",
+        " AND array_lower(scopes, 1) = 1) END",
         "agent_credentials_scopes_valid",
     ),
     _check("replaces_credential_id <> id", "agent_credentials_not_self_replacing"),
@@ -276,6 +281,7 @@ SECURITY_EVENT_REASONS = (
     "insufficient_role",
     "platform_admin_granted",
     "platform_admin_revoked",
+    "forbidden_field",  # ADR-073, revision 446d3cbf2d46
 )
 
 security_events = sa.Table(
@@ -306,5 +312,7 @@ security_events = sa.Table(
     ),
     _check("request_method ~ '^[A-Z]{1,16}$'", "security_events_method_format"),
     _check("char_length(request_path) <= 2048", "security_events_path_length"),
+    # ADR-072 (5), revision 446d3cbf2d46: the backstop for normalise_request_path's redaction.
+    _check("request_path !~* 'agp_'", "security_events_path_no_credential"),
     _check(_CORRELATION_ID_FORMAT, "security_events_correlation_id_format"),
 )

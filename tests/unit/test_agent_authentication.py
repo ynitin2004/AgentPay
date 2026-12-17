@@ -26,7 +26,7 @@ from prometheus_client import CollectorRegistry
 from agentpay.application.authenticate_agent import AuthenticateAgent
 from agentpay.application.authenticate_request import AuthenticateAgentRequest
 from agentpay.application.authentication_rejections import AuthenticationRejections
-from agentpay.application.context import AdminContext
+from agentpay.application.context import AdminContext, RequestOrigin
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.application.register_agent import RegisterAgent
 from agentpay.application.revoke_agent import RevokeAgent
@@ -628,6 +628,35 @@ def test_r4_on_a_path_with_a_decoded_query_is_recorded_not_503(env: Env) -> None
     assert event.request_path == THINGS + "x%3Ftoken=1"
 
 
+@pytest.mark.parametrize(
+    ("raw_segment", "stored_segment"),
+    [
+        ("{credential}", "[REDACTED]"),
+        ("x%3Faccess_token%3D{credential}", "x%3Faccess_token=[REDACTED]"),
+        ("x%3Faccess_token%3D{upper}", "x%3Faccess_token=[REDACTED]"),
+        # A ':path' segment stops at a decoded newline, so the escape-straddling case
+        # (%0Agp_) is covered by the normaliser's unit tests.
+        ("x%25{credential}", "x%25[REDACTED]"),
+    ],
+)
+def test_a_credential_in_the_path_is_stored_redacted(
+    env: Env, raw_segment: str, stored_segment: str
+) -> None:
+    """ADR-072, QA-M1-05-1: the presented credential is in the header; the one in the path
+    never reaches the row, whatever its case."""
+    presented = format_agent_credential(uuid.uuid4(), Secret("D" * 43)).reveal()
+    in_path = format_agent_credential(uuid.uuid4(), Secret("E" * 43)).reveal()
+    assert isinstance(presented, str) and isinstance(in_path, str)
+    target = THINGS + raw_segment.format(credential=in_path, upper=in_path.upper())
+
+    response = env.client.get(target, headers=_bearer(presented))
+
+    _assert_problem(response, 401, "invalid_credential")
+    event = _one_event(env, SecurityEventReason.UNKNOWN_CREDENTIAL)
+    assert event.request_path == THINGS + stored_segment
+    assert "e" * 43 not in str(event).lower()
+
+
 # ---- ADR-068 / ADR-069: client address and correlation ID --------------------------------
 
 
@@ -674,3 +703,39 @@ def test_route_and_method_are_checked_before_authentication(env: Env) -> None:
     assert env.client.post(ME).status_code == 405
     assert env.client.get("/v1/agents/me/extra").status_code == 404
     assert env.events() == []
+
+
+# ---- recording is not optional once configured (M1-05 QA observation 7) ------------------
+
+
+@pytest.mark.parametrize("known", [False, True], ids=["malformed", "unknown"])
+def test_an_authenticator_that_records_cannot_be_called_without_the_request(
+    known: bool,
+) -> None:
+    """Built with ``AuthenticationRejections``, ``AuthenticateAgent`` must be given the
+    request: a call without it would decide and silently skip the record API_SPEC §3.5
+    requires. It refuses before it reads, counts, or writes anything."""
+    store = IdentityStore()
+    clock = FakeClock()
+    counter = RecordingCounter()
+    rejections = AuthenticationRejections(store.factory, clock, UuidV7Generator(), counter)
+    authenticate = AuthenticateAgent(
+        store.factory, clock, PepperKeyring("k1", KEY_1, {}), rejections
+    )
+    value = format_agent_credential(uuid.uuid4(), Secret("F" * 43)) if known else Secret("agp_x")
+
+    with pytest.raises(ValueError, match="origin"):
+        authenticate(value)
+
+    assert store.state.security_events == []
+    assert counter.total() == 0
+
+
+def test_an_authenticator_without_recording_refuses_a_request_to_record() -> None:
+    store = IdentityStore()
+    clock = FakeClock()
+    authenticate = AuthenticateAgent(store.factory, clock, PepperKeyring("k1", KEY_1, {}))
+    origin = RequestOrigin("GET", ME, ME, None, "req-1")
+
+    with pytest.raises(ValueError, match="AuthenticationRejections"):
+        authenticate(Secret("agp_x"), origin)

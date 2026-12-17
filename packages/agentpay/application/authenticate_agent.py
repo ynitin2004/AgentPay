@@ -7,12 +7,14 @@ When a re-hash is due, both writes are one conditional UPDATE, after a ``FOR UPD
 the credential row: as two UPDATEs, the second re-runs the foreign-key check against the agent
 row and deadlocks with a rotation or revocation queued on the credential (QA-M1-04-3).
 
-Rejections (DATA_MODEL §7.3). When the call names the request (``origin``), the rejection is
-recorded through ``AuthenticationRejections``: a malformed value (R3) read nothing, so its
-event gets its own transaction and cannot turn the ``401`` into an error; every other
-rejection is written in this same transaction before it commits. Without ``origin`` (callers
-that test the decision alone) the rejection is returned and not recorded; the API always
-passes it.
+Rejections (DATA_MODEL §7.3). Built with ``AuthenticationRejections`` (the API), every call
+must name the request (``origin``) and the rejection is recorded: a malformed value (R3) read
+nothing, so its event gets its own transaction and cannot turn the ``401`` into an error;
+every other rejection is written in this same transaction before it commits. Built without it
+(callers that test the decision alone), a call must not name a request and the rejection is
+returned unrecorded. Mixing the two raises ``ValueError`` before anything is read, so a
+recording instance cannot skip its record through a forgotten argument (M1-05 QA
+observation 7).
 
 Fail closed (API_SPEC R11, FAILURE_MATRIX F-31, F-33): anything that stops verification from
 completing once the credential parsed -- a database error, an active credential whose pepper is
@@ -103,9 +105,13 @@ class AuthenticateAgent:
             raise AuthenticationUnavailableError() from error
 
     def _recorder(self, origin: RequestOrigin | None) -> AuthenticationRejections | None:
+        # The two modes never mix (M1-05 QA observation 7): an instance built to record must
+        # be given the request, or a forgotten argument would skip the record silently.
         if origin is not None and self._rejections is None:
             raise ValueError("recording a rejection needs AuthenticationRejections")
-        return self._rejections if origin is not None else None
+        if origin is None and self._rejections is not None:
+            raise ValueError("an authenticator that records rejections needs the request origin")
+        return self._rejections
 
     def _verify(
         self,

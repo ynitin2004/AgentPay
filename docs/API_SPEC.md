@@ -75,9 +75,16 @@ points to §12 (open questions) instead of deciding.
 - Names also reject, at the start or end, with `422 validation_error`, every Unicode
   `Default_Ignorable_Code_Point` character (Unicode 15.0; this includes characters outside `Cf`
   such as U+034F, the variation selectors U+FE00–U+FE0F and U+E0100–U+E01EF, U+17B4/U+17B5,
-  and the unassigned U+2065 and U+FFF0–U+FFF8) and U+2800 BRAILLE PATTERN BLANK, so a name
-  always starts and ends with a visible character and a name made only of blank-rendering
-  characters is refused (QA-M1-04-4, M1-22). Inside a name these stay allowed, as do the
+  and the unassigned U+2065 and U+FFF0–U+FFF8) and the blank-rendering U+2800 BRAILLE PATTERN
+  BLANK, U+1D159 MUSICAL SYMBOL NULL NOTEHEAD and U+16FE4 KHITAN SMALL SCRIPT FILLER, so a name
+  always starts with a visible character and a name made only of blank-rendering characters is
+  refused (QA-M1-04-4, M1-22, QA-M1-22-1). One exception at the end (user decision, M1-23): a
+  name may end in a run of the variation selectors U+FE0E, U+FE0F, U+E0100–U+E01EF and the tag
+  characters U+E0020–U+E007F when the character directly before that run is visible, as in
+  `Bot` + U+2764 U+FE0F, a subdivision flag, or an ideographic variation sequence. The run is
+  still refused at the start, as the whole name, or after an invisible or whitespace character;
+  the other variation selectors (U+FE00–U+FE0D, U+180B–U+180F) and tag-block code points
+  stay refused at either end. Inside a name all of these stay allowed, as do the
   edge-restricted categories above.
 
 ### 1.5 Pagination (list endpoints)
@@ -282,7 +289,8 @@ authorized for nothing in M1: every M1 human endpoint returns `403 insufficient_
 `security_events`; once a credential's possession is proven or a human's tenant is known, the
 rejection goes to that tenant's `audit_events`. No row ever contains a secret, a full token, or
 the presented credential; at most the `agp_<credential_id>` prefix. A credential a client puts
-in the URL path is replaced by `[REDACTED]` in the stored request path (ADR-072, *Proposed*).
+in the URL path is replaced by `[REDACTED]` in the stored request path (ADR-072, accepted
+2026-12-17; DATA_MODEL §3.7 "Request path redaction").
 
 | # | Situation | Status | Code | Recorded in (reason) |
 | --- | --- | --- | --- | --- |
@@ -303,7 +311,7 @@ in the URL path is replaced by `[REDACTED]` in the stored request path (ADR-072,
 | R15 | Human without `platform_admin` on `POST /v1/tenants` | 403 | `insufficient_role` | As R14 |
 | R16 | Agent without a required scope | 403 | `insufficient_scope` | `audit_events` (`access.denied`) |
 | R17 | Resource ID that does not exist in the caller's tenant (other tenant's or nonexistent) | 404 | `not_found` | `audit_events` of the caller's tenant (`resource.not_found`, requested ID) |
-| R18 | Server-owned field in body or query (§1.4) | 422 | `forbidden_field` | `audit_events` of the caller's tenant (`request.rejected`, field names only), or `security_events` (`forbidden_field`, no field names) if the human has none (ADR-073, *Proposed*) |
+| R18 | Server-owned field in body or query (§1.4) | 422 | `forbidden_field` | `audit_events` of the caller's tenant (`request.rejected`, field names only), or `security_events` (`forbidden_field`, no field names) if the human has none (ADR-073, accepted 2026-12-17) |
 
 Every `security_events` write also increments a counter metric labelled by reason (M1-18).
 

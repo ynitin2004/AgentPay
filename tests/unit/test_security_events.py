@@ -52,6 +52,7 @@ JWT_REASONS = tuple(r for r in SecurityEventReason if r.value.startswith("jwt_")
 TENANTLESS_HUMAN_REASONS = (
     SecurityEventReason.PRINCIPAL_TYPE_NOT_ALLOWED,
     SecurityEventReason.INSUFFICIENT_ROLE,
+    SecurityEventReason.FORBIDDEN_FIELD,  # ADR-073
 )
 CLI_REASONS = (
     SecurityEventReason.PLATFORM_ADMIN_GRANTED,
@@ -204,6 +205,30 @@ def test_a_possession_proven_failure_is_an_audit_row(reason: str) -> None:
 
 def test_the_column_table_covers_every_reason() -> None:
     assert set(SECURITY_EVENT_COLUMNS) == set(SecurityEventReason)
+    assert len(SecurityEventReason) == 19
+
+
+def test_a_tenantless_forbidden_field_is_a_human_event_with_the_request() -> None:
+    """ADR-073: R18 by a human with no tenant names the verified human and the request, and
+    stores no field names (there is no column for them)."""
+    columns = SECURITY_EVENT_COLUMNS[SecurityEventReason.FORBIDDEN_FIELD]
+    assert columns.principal_type is ActorType.HUMAN
+    assert columns.human and columns.request and not columns.credential_id
+    event = _event(
+        SecurityEventReason.FORBIDDEN_FIELD,
+        principal_type=ActorType.HUMAN,
+        request_method="POST",
+        request_path="/v1/tenants",
+        **HUMAN,
+    )
+    assert event.reason.value == "forbidden_field"
+    with pytest.raises(ValueError, match="the human is required"):
+        _event(
+            SecurityEventReason.FORBIDDEN_FIELD,
+            principal_type=ActorType.HUMAN,
+            request_method="POST",
+            request_path="/v1/tenants",
+        )
 
 
 @pytest.mark.parametrize("reason", list(SecurityEventReason))

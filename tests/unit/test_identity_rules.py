@@ -129,16 +129,88 @@ BLANK_AT_EDGE = [
 ]  # fmt: skip
 
 
-@pytest.mark.parametrize("code_point", BLANK_AT_EDGE, ids=hex)
+# Neither default-ignorable nor whitespace, but each renders blank (QA-M1-22-1): U+1D159
+# MUSICAL SYMBOL NULL NOTEHEAD (So) and U+16FE4 KHITAN SMALL SCRIPT FILLER (Mn).
+OTHER_BLANK = [0x1D159, 0x16FE4]
+
+# User decision on M1-22-O2 (2026-12-17): these may end a name directly after a visible
+# character, because there they change how that character renders (emoji presentation,
+# ideographic variants, subdivision flags). Nowhere else at an edge.
+TRAILING_MODIFIERS = [0xFE0E, 0xFE0F, 0xE0020, 0xE0041, 0xE007F, 0xE0100, 0xE01EF]
+TRAILING_MODIFIER_SET = {0xFE0E, 0xFE0F, *range(0xE0020, 0xE0080), *range(0xE0100, 0xE01F0)}
+
+
+@pytest.mark.parametrize("code_point", BLANK_AT_EDGE + OTHER_BLANK, ids=hex)
 def test_default_ignorable_characters_and_braille_blank_are_rejected_at_either_edge(
     code_point: int,
 ) -> None:
     # QA-M1-04-4: each renders as nothing, so at an edge it is invisible padding that makes
     # "bot" and "bot<U+034F>" two distinct names that display the same.
     c = chr(code_point)
-    for value in (c + "bot", "bot" + c, c + "bot" + c):
+    values = [c + "bot", c + "bot" + c, c]
+    if code_point not in TRAILING_MODIFIER_SET:
+        values.append("bot" + c)
+    for value in values:
         with pytest.raises(InvalidNameError):
             normalize_name(value)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Bot❤️",  # red heart, emoji presentation
+        "Bot❤︎",  # text presentation
+        "葛\U000e0100",  # ideographic variation sequence (Japanese names)
+        "Team \U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f",  # flag
+        "\U0001f3f4\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f",
+        "a\U000e01ef",
+    ],
+)
+def test_a_name_may_end_in_variation_selectors_or_tags_after_a_visible_character(
+    name: str,
+) -> None:
+    assert normalize_name(name) == name
+
+
+@pytest.mark.parametrize("code_point", TRAILING_MODIFIERS, ids=hex)
+def test_a_trailing_modifier_needs_a_visible_character_directly_before_it(
+    code_point: int,
+) -> None:
+    c = chr(code_point)
+    assert normalize_name("bot" + c) == "bot" + c
+    for value in (
+        c,
+        c * 3,
+        c + "bot",
+        "bot " + c,  # after whitespace
+        "bot​" + c,  # after a format character
+        "bot⠀" + c,  # after a blank-rendering character
+        "bot͏" + c,  # after another default-ignorable character
+        "bot\U0001d159" + c,
+        "⠀" + c,
+    ):
+        with pytest.raises(InvalidNameError):
+            normalize_name(value)
+
+
+@pytest.mark.parametrize(
+    "code_point", [0xFE00, 0xFE0D, 0x180B, 0x180F, 0xE0001, 0xE001F, 0xE0080, 0xE01F0], ids=hex
+)
+def test_other_ignorable_characters_still_cannot_end_a_name(code_point: int) -> None:
+    # Only the decided set may trail; neighbours of its ranges stay edge-restricted.
+    with pytest.raises(InvalidNameError):
+        normalize_name("bot" + chr(code_point))
+    with pytest.raises(InvalidNameError):
+        normalize_name("bot️" + chr(code_point))
+
+
+@pytest.mark.parametrize("code_point", OTHER_BLANK, ids=hex)
+def test_a_name_of_other_blank_rendering_characters_is_rejected(code_point: int) -> None:
+    c = chr(code_point)
+    for value in (c, c * 3, c + "️", c + chr(0x2800)):
+        with pytest.raises(InvalidNameError):
+            normalize_name(value)
+    assert normalize_name("a" + c + "b") == "a" + c + "b"
 
 
 @pytest.mark.parametrize("code_point", BLANK_AT_EDGE, ids=hex)

@@ -13,9 +13,15 @@ so a name that passes here never trips a ``CHECK`` and becomes a 500:
   Inside a name they are allowed: an inner space, or a zero-width joiner in an emoji sequence.
 - Also rejected at either end (QA-M1-04-4): every Unicode ``Default_Ignorable_Code_Point``
   character, which renders as nothing but is not always ``Cf`` (U+034F and the variation
-  selectors are ``Mn``; U+2065 and U+FFF0 are unassigned), and U+2800 BRAILLE PATTERN BLANK.
-  Because the first character must then render, every accepted name has at least one visible
-  character; a name made only of blank-rendering characters fails the edge rule.
+  selectors are ``Mn``; U+2065 and U+FFF0 are unassigned), and the blank-rendering U+2800
+  BRAILLE PATTERN BLANK, U+1D159 MUSICAL SYMBOL NULL NOTEHEAD and U+16FE4 KHITAN SMALL SCRIPT
+  FILLER (QA-M1-22-1). One exception at the end (user decision on M1-22-O2): a trailing run of
+  U+FE0E, U+FE0F, U+E0100-U+E01EF (variation selectors) and U+E0020-U+E007F (tag characters)
+  is allowed when the character directly before the run is visible, since there they change
+  how that character renders (``Bot`` + U+2764 U+FE0F, subdivision flags, ideographic
+  variation sequences); the edge rule then judges that character. Because the first
+  character must render, every accepted name has at least one visible character; a name made
+  only of blank-rendering characters fails the edge rule.
 - Rejected anywhere: surrogates (``Cs``; JSON can carry a lone one as an escape, and it cannot
   be encoded as UTF-8, so it would fail at the driver as a 500); bidirectional controls, which
   reorder what a reviewer reads; and the Hangul fillers, which render blank but are letters, so
@@ -52,11 +58,21 @@ def normalize_name(value: str) -> str:
         raise InvalidNameError(
             "name must not contain surrogates, bidirectional controls, or Hangul fillers"
         )
-    if _blank_at_edge(name[0]) or _blank_at_edge(name[-1]):
+    body = _without_trailing_modifiers(name)
+    if _blank_at_edge(name[0]) or not body or _blank_at_edge(body[-1]):
         raise InvalidNameError(
             "name must not start or end with whitespace or an invisible character"
         )
     return name
+
+
+def _without_trailing_modifiers(name: str) -> str:
+    """``name`` without its trailing run of variation selectors and tag characters, so the
+    edge rule judges the character they modify."""
+    end = len(name)
+    while end > 0 and _is_trailing_modifier(name[end - 1]):
+        end -= 1
+    return name[:end]
 
 
 _EDGE_CATEGORIES = frozenset({"Zs", "Zl", "Zp", "Cf"})
@@ -82,7 +98,16 @@ _DEFAULT_IGNORABLE_RANGES = (
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
-_BRAILLE_PATTERN_BLANK = chr(0x2800)
+# Not default-ignorable, but they render blank: U+2800 BRAILLE PATTERN BLANK (QA-M1-04-4),
+# U+1D159 MUSICAL SYMBOL NULL NOTEHEAD and U+16FE4 KHITAN SMALL SCRIPT FILLER (QA-M1-22-1).
+_OTHER_BLANK = frozenset(chr(code_point) for code_point in (0x2800, 0x1D159, 0x16FE4))
+
+# User decision on M1-22-O2: the text and emoji presentation selectors, the ideographic
+# variation selectors and the tag characters may end a name after a visible character, where
+# they change how it renders. Every one is default-ignorable, so it is refused at the start and
+# as the whole name. The other variation selectors (U+FE00-U+FE0D, Mongolian U+180B-U+180F)
+# and the other tag-block code points stay edge-restricted.
+_TRAILING_MODIFIER_RANGES = ((0xFE0E, 0xFE0F), (0xE0020, 0xE007F), (0xE0100, 0xE01EF))
 
 # Unicode Bidi_Control (PropList.txt): ALM, LRM, RLM, LRE..RLO, LRI..PDI.
 _BIDI_CONTROLS = frozenset(
@@ -98,10 +123,15 @@ def _is_default_ignorable(character: str) -> bool:
     return any(first <= code_point <= last for first, last in _DEFAULT_IGNORABLE_RANGES)
 
 
+def _is_trailing_modifier(character: str) -> bool:
+    code_point = ord(character)
+    return any(first <= code_point <= last for first, last in _TRAILING_MODIFIER_RANGES)
+
+
 def _blank_at_edge(character: str) -> bool:
     return (
         character.isspace()
         or unicodedata.category(character) in _EDGE_CATEGORIES
-        or character == _BRAILLE_PATTERN_BLANK
+        or character in _OTHER_BLANK
         or _is_default_ignorable(character)
     )

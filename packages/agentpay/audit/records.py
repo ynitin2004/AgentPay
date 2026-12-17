@@ -150,6 +150,8 @@ class SecurityEventReason(StrEnum):
     INSUFFICIENT_ROLE = "insufficient_role"
     PLATFORM_ADMIN_GRANTED = "platform_admin_granted"
     PLATFORM_ADMIN_REVOKED = "platform_admin_revoked"
+    FORBIDDEN_FIELD = "forbidden_field"
+    """R18 by a human with no tenant (ADR-073)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,6 +202,8 @@ SECURITY_EVENT_COLUMNS: dict[SecurityEventReason, SecurityEventColumns] = {
     SecurityEventReason.INSUFFICIENT_ROLE: _TENANTLESS_HUMAN,
     SecurityEventReason.PLATFORM_ADMIN_GRANTED: _CLI,
     SecurityEventReason.PLATFORM_ADMIN_REVOKED: _CLI,
+    # No field names: the table has no metadata column (ADR-073).
+    SecurityEventReason.FORBIDDEN_FIELD: _TENANTLESS_HUMAN,
 }
 
 _REQUEST_METHOD = re.compile(r"[A-Z]{1,16}", re.ASCII)
@@ -224,6 +228,9 @@ def _check_request_path(path: str) -> None:
         raise ValueError("request_path must not include a query string")
     if _CONTROL_CHARACTER.search(path):
         raise ValueError("request_path must not contain control characters")
+    # ADR-072 (4); the message never echoes the path, which may hold a credential.
+    if _CREDENTIAL_MARKER in path.lower():
+        raise ValueError("request_path must not contain an agent credential prefix")
 
 
 def _check_client_address(address: str) -> None:
@@ -240,28 +247,49 @@ def _check_client_address(address: str) -> None:
 # other character (including '%', '?', '#', controls, spaces and non-ASCII) is percent-encoded.
 _PATH_SAFE = "/:@!$&'()*+,;=-._~"
 
+# ADR-072: ``agp_`` and the longest base64url run after it. The optional ``%X`` takes an escape
+# whose second hex digit is the run's ``a`` (decoded LF + ``gp_`` is ``%0Agp_``), so no '%' is
+# left without its two digits. The possessive quantifier keeps the scan linear.
+_CREDENTIAL_RUN = re.compile(r"(?:%[0-9A-F])?agp_[A-Za-z0-9_-]*+", re.IGNORECASE | re.ASCII)
+REDACTED_MARKER = "[REDACTED]"
+"""Replaces a credential run. The encoder always escapes '[' and ']', so a literal '[' in a
+stored path is this marker and a client can neither forge nor hide one."""
+
 
 def normalise_request_path(path: object) -> str:
     """The ``request_path`` column value for a request path as the ASGI server decoded it.
 
     QA-M1-18-5: servers percent-decode the path, so a client can put ``?``, ``#``, NUL or other
     control characters into it, or make it longer than the column allows. Rejecting such a path
-    would let a client keep its failures out of ``security_events``. Instead the decoded path
-    is percent-encoded again (UTF-8; '%' itself becomes ``%25``, so the result maps back to one
-    decoded path), given a leading ``/`` if it lacks one, and cut to 2,048 characters without
-    splitting an escape. The result always passes ``_check_request_path``. A lone surrogate,
-    which UTF-8 cannot encode, becomes ``%3F``.
+    would let a client keep its failures out of ``security_events``. Instead, in this order
+    (DATA_MODEL §3.7 "Request path redaction"):
+
+    1. The decoded path is percent-encoded again (UTF-8; '%' itself becomes ``%25``, so an
+       unredacted result maps back to one decoded path) and given a leading ``/`` if it lacks
+       one. A lone surrogate, which UTF-8 cannot encode, becomes ``%3F``.
+    2. Every credential run is replaced by ``[REDACTED]`` (ADR-072, QA-M1-05-1). After
+       encoding, because ``a``, ``g``, ``p`` and ``_`` are never escaped, and runs that only
+       appear once encoded are caught too.
+    3. The result is cut to 2,048 characters without splitting a marker or an escape;
+       redaction can lengthen a path, so the limit comes last.
+
+    The result always passes ``_check_request_path``.
     """
     text = path if isinstance(path, str) else ""
     encoded = quote(text, safe=_PATH_SAFE, encoding="utf-8", errors="replace")
     if not encoded.startswith("/"):
         encoded = "/" + encoded
-    if len(encoded) > MAX_REQUEST_PATH_LENGTH:
-        encoded = encoded[:MAX_REQUEST_PATH_LENGTH]
-        escape = encoded.rfind("%", MAX_REQUEST_PATH_LENGTH - 2)
-        if escape != -1:
-            encoded = encoded[:escape]
-    return encoded
+    redacted = _CREDENTIAL_RUN.sub(REDACTED_MARKER, encoded)
+    if len(redacted) <= MAX_REQUEST_PATH_LENGTH:
+        return redacted
+    cut = redacted[:MAX_REQUEST_PATH_LENGTH]
+    marker = cut.rfind("[")
+    if marker != -1 and cut.find("]", marker) == -1:
+        return cut[:marker]
+    escape = cut.rfind("%", MAX_REQUEST_PATH_LENGTH - 2)
+    if escape != -1:
+        return cut[:escape]
+    return cut
 
 
 def client_address_from_peer(host: object) -> str | None:

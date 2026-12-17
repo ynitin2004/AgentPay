@@ -449,6 +449,13 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     # Array literals with a lower bound other than 1 (M1-22); psycopg sends a str untyped.
     ("agent_credentials", "agent_credentials_scopes_valid", {"scopes": "[0:0]={purchase:read}"}),
     ("agent_credentials", "agent_credentials_scopes_valid", {"scopes": "[2:2]={purchase:read}"}),
+    # Multi-dimensional arrays are refused by the CHECK by name (M1-22-O1, M1-23).
+    ("agent_credentials", "agent_credentials_scopes_valid", {"scopes": "{{purchase:read}}"}),
+    (
+        "agent_credentials",
+        "agent_credentials_scopes_valid",
+        {"scopes": "[0:0][1:1]={{purchase:read}}"},
+    ),
     (
         "agent_credentials",
         "agent_credentials_lifetime",
@@ -554,6 +561,10 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     ("security_events", "security_events_method_format", {"request_method": "X" * 17}),
     ("security_events", "security_events_method_format", {"request_method": ""}),
     ("security_events", "security_events_path_length", {"request_path": "/" * 2049}),
+    # ADR-072 (M1-23): agp_ anywhere in the path, in any letter case.
+    ("security_events", "security_events_path_no_credential", {"request_path": "/v1/agp_x"}),
+    ("security_events", "security_events_path_no_credential", {"request_path": "/v1/%0AGP_"}),
+    ("security_events", "security_events_path_no_credential", {"request_path": "/aGp_"}),
     ("security_events", "security_events_correlation_id_format", {"correlation_id": ""}),
     ("security_events", "security_events_correlation_id_format", {"correlation_id": "a/b"}),
     (
@@ -1393,7 +1404,7 @@ def test_hardening_upgrade_and_downgrade_swap_exactly_six_checks(
         assert _catalog(conn) == catalog_before
         assert _versions(conn) == [IDENTITY_REVISION]
 
-    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade head again")
+    _ok(postgres.alembic("upgrade", HARDENING_REVISION, database=db), "upgrade hardening again")
     with postgres.connect_migrator(db) as conn:
         assert _check_definitions(conn) == after
 
@@ -1453,4 +1464,87 @@ def test_hardening_upgrade_refuses_an_existing_row_that_breaks_a_new_rule(
     assert constraint in result.stderr
     with postgres.connect_migrator(db) as conn:
         assert _versions(conn) == [IDENTITY_REVISION]
+        assert _check_definitions(conn) == before
+
+
+# ---- M1-23: request path, forbidden_field, 1-D scopes (446d3cbf2d46) -------------------------
+
+READINESS_REVISION = "343bce3dc788"
+PATH_AND_REASON_REVISION = "446d3cbf2d46"
+
+
+def _security_event(**overrides: Any) -> Row:
+    row: Row = {"id": _new_id(), "created_at": NOW, "reason": "missing_authorization",
+                "correlation_id": _unique("req")}  # fmt: skip
+    return row | overrides
+
+
+def test_path_and_reason_upgrade_and_downgrade_change_exactly_three_checks(
+    postgres: PostgresInstance, fresh_database: str
+) -> None:
+    db = fresh_database
+    _ok(postgres.alembic("upgrade", READINESS_REVISION, database=db), "upgrade readiness")
+    with postgres.connect_migrator(db) as conn:
+        before = _check_definitions(conn)
+        catalog_before = _catalog(conn)
+
+    _ok(postgres.alembic("upgrade", PATH_AND_REASON_REVISION, database=db), "upgrade M1-23")
+    with postgres.connect_migrator(db) as conn:
+        after = _check_definitions(conn)
+        assert _versions(conn) == [PATH_AND_REASON_REVISION]
+    assert after.keys() == before.keys() | {"security_events_path_no_credential"}
+    changed = {name for name in before if before[name] != after[name]}
+    assert changed == {"security_events_reason_valid", "agent_credentials_scopes_valid"}
+    assert "'forbidden_field'" in after["security_events_reason_valid"]
+    assert "'forbidden_field'" not in before["security_events_reason_valid"]
+    assert "array_ndims(scopes) > 1" in after["agent_credentials_scopes_valid"]
+    assert "!~*" in after["security_events_path_no_credential"]
+
+    _ok(postgres.alembic("downgrade", READINESS_REVISION, database=db), "downgrade M1-23")
+    with postgres.connect_migrator(db) as conn:
+        assert _check_definitions(conn) == before
+        assert _catalog(conn) == catalog_before
+        assert _versions(conn) == [READINESS_REVISION]
+
+
+def test_path_and_reason_upgrade_stops_on_a_stored_credential_path(
+    postgres: PostgresInstance, fresh_database: str
+) -> None:
+    db = fresh_database
+    _ok(postgres.alembic("upgrade", READINESS_REVISION, database=db), "upgrade readiness")
+    with postgres.connect_migrator(db) as conn:
+        leaked = _security_event(request_method="GET", request_path="/v1/AGP_leaked")
+        _insert(conn, "security_events", leaked)
+        before = _check_definitions(conn)
+
+    result = postgres.alembic("upgrade", "head", database=db)
+
+    assert result.returncode != 0
+    assert "security_events_path_no_credential" in result.stderr
+    with postgres.connect_migrator(db) as conn:
+        assert _versions(conn) == [READINESS_REVISION]
+        assert _check_definitions(conn) == before
+
+
+def test_path_and_reason_downgrade_stops_on_a_forbidden_field_row(
+    postgres: PostgresInstance, fresh_database: str
+) -> None:
+    db = fresh_database
+    _ok(postgres.alembic("upgrade", PATH_AND_REASON_REVISION, database=db), "upgrade M1-23")
+    with postgres.connect_migrator(db) as conn:
+        _insert(
+            conn,
+            "security_events",
+            _security_event(reason="forbidden_field", principal_type="human",
+                            human_issuer="https://issuer.example.test", human_subject="admin",
+                            request_method="POST", request_path="/v1/tenants"),
+        )  # fmt: skip
+        before = _check_definitions(conn)
+
+    result = postgres.alembic("downgrade", READINESS_REVISION, database=db)
+
+    assert result.returncode != 0
+    assert "security_events_reason_valid" in result.stderr
+    with postgres.connect_migrator(db) as conn:
+        assert _versions(conn) == [PATH_AND_REASON_REVISION]
         assert _check_definitions(conn) == before
