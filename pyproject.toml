@@ -7,11 +7,13 @@ requires-python = ">=3.12,<3.13"
 # Runtime dependencies are added by the task that first uses them.
 dependencies = [
     "alembic>=1.20.1",
+    "cryptography>=51.0.1",
     "fastapi>=0.168.1",
     "prometheus-client>=0.27.0",
     "psycopg[binary]>=3.3.10",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
+    "pyjwt>=2.15.1",
     "sqlalchemy>=2.1.10",
     "uvicorn>=0.58.0",
 ]

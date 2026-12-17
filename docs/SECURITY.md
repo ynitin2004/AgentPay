@@ -71,7 +71,7 @@ ADR numbers refer to `DECISIONS.md`.
 
 | Control | Threats | Milestone | Verified by |
 | --- | --- | --- | --- |
-| Machine and human identities are separate principals | T-06, T-13, T-14 | M1, M4 | planned: agent-on-human-endpoint tests |
+| Machine and human identities are separate principals | T-06, T-13, T-14 | M1, M4 | M1-16 QA (2026-12-17, layer beneath HTTP): human tokens are ES256 only, with the key never chosen from the token (algorithm confusion, other curves, `jku`/`x5u`/`x5c`/`jwk`/`kid`, `crit`/`b64`, duplicate members, size and leeway boundaries); tenant, roles and `platform_admin` come only from `human_principals` and `tenant_memberships`, re-read on every request, and no claim grants anything; settings fail closed; nothing from a token is logged (`tests/security/test_human_jwt_attacks.py`, `tests/integration/test_human_authentication_qa.py`; the alg pin, the `exp` comparison and the roles-from-database rule proven by mutation, `docs/TESTING.md` §4). Planned: agent-on-human-endpoint and human-on-agent-endpoint tests once routers are wired (M1-19) |
 | Least-privilege scopes; tenant and resource ownership checked on every call | T-03, T-04, T-06 | M1 onward | planned: cross-tenant and scope suites |
 | Only hashes of credentials and grants stored; secrets in environment / secret manager | T-01, T-16, T-26 | M1, M5 | M1-04 QA (2026-12-17, credentials): the stored value is the 32-byte HMAC, never equal to or containing the secret; after register, rotate, authenticate, and revoke no row of any of the seven identity tables contains a secret in text or hex (`tests/integration/test_credentials_qa.py`, `tests/integration/test_credentials.py`). Pepper settings refuse missing, empty, malformed, repeated-ID, and (hosted) short or local-literal values without echoing them. Grants planned (M5) |
 | Rate limits on sensitive endpoints; request-size limits | T-23, T-24 | M6 (rate limits), size limit unassigned | planned |
@@ -150,9 +150,29 @@ ADR numbers refer to `DECISIONS.md`.
     `request_path` pass the record and fail the insert. Not client-reachable through uvicorn
     paths (`%00` is refused by the record's control-character rule; `unquote` replaces invalid
     UTF-8 instead of producing surrogates); reachable through a verified JWT `sub` or `iss`
-    containing `\u0000` or an unpaired `\ud800` escape.
+    containing `\u0000` or an unpaired `\ud800` escape. **JWT path closed by M1-16** (QA
+    2026-12-17, uncommitted tree on `4fd0797`): `VerifiedHumanToken` and `HumanPrincipal`
+    refuse such values on construction, the verifier returns `jwt_claims` for a signed `sub`
+    with NUL, C0, C1, DEL or a lone surrogate before any query, and a signed `iss` with any of
+    them can never equal the configured issuer (itself checked at startup). Every character the
+    verifier still admits in `sub` (U+00AD, U+200B, U+2028, U+2029, U+FEFF, U+FFFE) was inserted
+    into `human_principals` under the pinned image's `en_US.utf8` ctype
+    (`tests/integration/test_human_authentication_qa.py`). The record-level defect stays open
+    (strict xfail) for any other caller of `SecurityEventRecord`.
   - Observations: the per-reason column table (DATA_MODEL §11.2) is enforced in Python only;
     no database `CHECK` backs it. `request_path` is the raw path by design, so a credential a
     client puts in a URL path, and C1 / bidi-override characters, are stored as sent.
+- M1-16 QA (2026-12-17, uncommitted tree on `4fd0797`), human JWT verification beneath HTTP.
+  No defect found. Carry-overs for the wiring after M1-05, none testable yet:
+  - `human_token_verifier_from_settings` refuses a hosted start with no key, but no process
+    calls it yet, so the hosted refusal is proven at function level only (same shape as
+    QA-M1-04-1). The wiring must call it at startup and map `AuthenticationUnavailableError`
+    and any database error from `AuthenticateHuman` to `503`, never to a principal.
+  - Observations, no spec rule broken: there is no maximum token lifetime (an IdP-signed
+    `exp` 10^300 is accepted; DATA_MODEL §6 sets none); one token has several accepted string
+    forms (unused low bits in the last base64url character, and ECDSA high-`s`), so anything
+    later keyed on the token string (a replay cache, a rate-limit key) must key on the
+    principal instead; `sub` may contain U+2028/U+2029, U+200B, U+00AD and U+FEFF, which are
+    storable but can render oddly where a subject is displayed (M7 console).
 - T-21 residual risk: the MVP broker has no client authentication. Acceptable only while it is
   reachable on the internal Compose network alone; revisit before hosting (M9).

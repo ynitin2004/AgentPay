@@ -1,9 +1,10 @@
 """Repository protocols for the identity tables (DATA_MODEL §3, §14).
 
-Every tenant-owned method takes ``tenant_id``, except ``find_for_authentication``, which is how
-the tenant is learned (DATA_MODEL §9.6). Methods named ``lock*`` take ``SELECT ... FOR UPDATE``
-row locks, in the order agents -> credentials (ADR-063). Conditional updates return whether a
-row changed, so a stale caller sees ``False`` instead of a silent success.
+Every tenant-owned method takes ``tenant_id``, except the two ``find_for_authentication``
+methods, which are how the tenant is learned (DATA_MODEL §9.6, §9.7). Methods named ``lock*``
+take ``SELECT ... FOR UPDATE`` row locks, in the order agents -> credentials (ADR-063).
+Conditional updates return whether a row changed, so a stale caller sees ``False`` instead of a
+silent success.
 """
 
 from __future__ import annotations
@@ -148,6 +149,35 @@ class CredentialRepository(Protocol):
         ``old_key_id`` (§7.2), and apply the throttled ``last_used_at = used_at`` write (§7.1).
         Replaces ``record_use`` for that request: two UPDATEs of one row in one transaction
         can deadlock with rotation (QA-M1-04-3). Call after ``lock_for_use``."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class HumanPrincipalRow:
+    id: uuid.UUID
+    issuer: str
+    subject: str
+    platform_admin: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class HumanAuthorityRow:
+    """A principal's flag and its membership, if any: what human authentication reads."""
+
+    human_principal_id: uuid.UUID
+    platform_admin: bool
+    tenant_id: uuid.UUID | None
+    tenant_admin: bool
+    approver: bool
+
+
+class HumanPrincipalRepository(Protocol):
+    def find_for_authentication(self, issuer: str, subject: str) -> HumanAuthorityRow | None:
+        """The principal by ``(issuer, subject)`` left-joined to its membership, unlocked and
+        not tenant-filtered: the other read that learns the tenant (DATA_MODEL §9.7).
+        ``None`` when the pair has no row."""
         ...
 
 

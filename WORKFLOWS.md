@@ -91,6 +91,8 @@ Treat as a release blocker. Find the query that lacks tenant scope; add the nega
 | `make seed` | `scripts/seed_demo.py` — synthetic tenant, agent, policy, credential |
 | `make logs` | Follow structured logs |
 | `make demo` | Deterministic agent end-to-end purchase (from M5/M8) |
+| `uv run python scripts/dev_jwt.py generate-keys` | Local P-256 keypair under `.local/dev-jwt/` (git-ignored); prints the `AGENTPAY_HUMAN_JWT_*` lines for `.env`. Refuses when hosted |
+| `uv run python scripts/dev_jwt.py mint --subject <sub> [--ttl 900]` | Prints a local human JWT. It carries no roles; roles come from the admin CLI (M1-17) |
 
 PowerShell 5.1 has no `&&`; chain with `;` or use Git Bash. Plain `python` is 3.14 on this
 machine — always go through `uv run`.
