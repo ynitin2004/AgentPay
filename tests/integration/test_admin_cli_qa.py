@@ -8,9 +8,9 @@ What the developer's file does not cover:
   revoked privilege (audit and security-event), the membership insert refused, and the
   backend terminated while the CLI waits on a lock. Each is exit 1 and leaves no principal,
   membership, flag or record behind; the operator's line names only the error type;
-- the driver error the CLI logs carries the issuer and subject in its parameters (QA-M1-17-1,
-  strict xfail; the same defect is shown without a database in
-  ``tests/security/test_admin_cli_attacks.py``);
+- the driver error the CLI logs does not carry the issuer and subject (QA-M1-17-1, fixed by
+  the engine's ``hide_parameters``; ``tests/security/test_admin_cli_attacks.py`` still holds
+  the stricter case of a driver error built without it, as a strict xfail);
 - tenant isolation: a grant in tenant A writes nothing in tenant B, and a refused grant leaves
   both tenants' memberships and audit untouched;
 - issuer and subject values the use case accepts are also accepted by the database (the
@@ -378,10 +378,7 @@ def test_a_refused_write_mid_transaction_is_exit_1_and_commits_nothing(
     _assert_exit(_run_cli(postgres, *argv), 0)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-M1-17-1: the logged driver error repeats the bound issuer and subject",
-)
+# QA-M1-17-1: fixed for a real engine by ``hide_parameters=True`` (infrastructure/db/engine.py).
 def test_a_refused_security_event_write_does_not_log_the_issuer_or_subject(
     postgres: PostgresInstance,
     app: psycopg.Connection,

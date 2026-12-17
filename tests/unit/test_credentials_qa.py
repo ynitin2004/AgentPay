@@ -791,15 +791,55 @@ def test_the_python_unicode_version_is_the_one_the_ignorable_table_was_taken_fro
     assert unicodedata.unidata_version == "15.0.0"
 
 
+# User decision on M1-22-O2 (M1-23, API_SPEC §1.4): these may end a name directly after a
+# visible character (an emoji presentation selector, an ideographic variation sequence, a
+# subdivision-flag tag sequence). Transcribed from the decision, not from names.py.
+TRAILING_MODIFIERS = [*range(0xFE0E, 0xFE10), *range(0xE0020, 0xE0080), *range(0xE0100, 0xE01F0)]
+
+
 def test_every_default_ignorable_code_point_is_rejected_at_either_edge() -> None:
+    """At the start every one is refused; at the end every one except the trailing modifiers
+    the user allowed after a visible character."""
+    allowed_at_end = set(TRAILING_MODIFIERS)
     accepted = [
         hex(code_point)
         for first, last in DEFAULT_IGNORABLE_15_0
         for code_point in range(first, last + 1)
-        for value in ("x" + chr(code_point), chr(code_point) + "x")
+        for value in (
+            [chr(code_point) + "x"]
+            + ([] if code_point in allowed_at_end else ["x" + chr(code_point)])
+        )
         if _accepted(value)
     ]
     assert accepted == []
+
+
+@pytest.mark.parametrize("code_point", TRAILING_MODIFIERS, ids=hex)
+def test_a_trailing_modifier_is_allowed_only_directly_after_a_visible_character(
+    code_point: int,
+) -> None:
+    c = chr(code_point)
+    assert normalize_name("x" + c) == "x" + c
+    assert normalize_name("Bot" + chr(0x2764) + c + c) == "Bot" + chr(0x2764) + c + c
+    refused = [
+        c,  # the whole name
+        c * 3,
+        c + "x",  # at the start
+        c + c + "x",
+        "x " + c,  # after whitespace
+        "x" + chr(0x200B) + c,  # after an invisible character
+        "x" + chr(0x2800) + c,  # after a blank-rendering character
+        "x" + chr(0xFE00) + c,  # after a selector outside the allowed set
+    ]
+    assert [ascii(v) for v in refused if _accepted(v)] == []
+
+
+@pytest.mark.parametrize("code_point", [0xFE00, 0xFE0D, 0x180B, 0x180F, 0xE0001, 0xE0080], ids=hex)
+def test_other_selectors_and_tag_block_code_points_stay_refused_at_the_end(
+    code_point: int,
+) -> None:
+    with pytest.raises(InvalidNameError):
+        normalize_name("x" + chr(code_point))
 
 
 def test_a_default_ignorable_code_point_inside_a_name_is_still_allowed() -> None:
@@ -809,15 +849,7 @@ def test_a_default_ignorable_code_point_inside_a_name_is_still_allowed() -> None
         assert normalize_name("a" + chr(code_point) + "b") == "a" + chr(code_point) + "b"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT QA-M1-22-1 (Low): M1-22 says a name must have at least one visible character, "
-        "but two blank-rendering characters outside Default_Ignorable_Code_Point are accepted "
-        "as a whole name: U+1D159 MUSICAL SYMBOL NULL NOTEHEAD (So) and U+16FE4 KHITAN SMALL "
-        "SCRIPT FILLER (Mn), like U+2800 before the fix"
-    ),
-)
+# QA-M1-22-1, fixed in M1-23: U+1D159 and U+16FE4 render blank and were accepted as a name.
 @pytest.mark.parametrize("code_point", [0x1D159, 0x16FE4], ids=hex)
 def test_a_name_of_other_blank_rendering_characters_is_rejected(code_point: int) -> None:
     for value in (chr(code_point), chr(code_point) * 3):

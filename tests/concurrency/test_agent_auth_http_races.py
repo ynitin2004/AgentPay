@@ -32,9 +32,10 @@ from agentpay.audit.records import SecurityEventReason
 from agentpay.domain.secret import Secret
 from agentpay.identity.credentials import format_agent_credential
 from agentpay.infrastructure.db.unit_of_work import sql_unit_of_work_factory
+from agentpay.infrastructure.jwt_verifier import UnconfiguredTokenVerifier
 from agentpay.infrastructure.readiness import ReadinessCheck
 from agentpay.observability.metrics import SECURITY_EVENTS_METRIC, SecurityEventMetrics
-from apps.api.app import agent_auth_services, create_app
+from apps.api.app import agent_auth_services, authentication_metrics, create_app
 from tests.concurrency.test_credentials_races import (
     JOIN_SECONDS,
     KEYRING,
@@ -85,11 +86,19 @@ async def _reachable() -> None:
 
 @pytest.fixture
 def server(postgres: PostgresInstance, engine: sa.Engine) -> Iterator[Server]:
-    counter = SecurityEventMetrics.with_private_registry(r.value for r in SecurityEventReason)
+    metrics = authentication_metrics()
+    counter = metrics.security_events
     app = create_app(
         postgres.settings(),
         readiness_checks=[ReadinessCheck("postgres", _reachable)],
-        agent_auth=agent_auth_services(sql_unit_of_work_factory(engine), KEYRING, counter),
+        agent_auth=agent_auth_services(
+            sql_unit_of_work_factory(engine),
+            KEYRING,
+            counter,
+            unavailable=metrics.authentication_unavailable,
+            record_failures=metrics.rejection_record_failures,
+            human_verifier=UnconfiguredTokenVerifier(),
+        ),
     )
     uv = uvicorn.Server(
         uvicorn.Config(

@@ -282,13 +282,16 @@ def test_a_database_one_revision_behind_is_503(
     fresh_database: str,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # Before the ADR-071 revision the application role may not read the version table at all.
+    # One behind head is after the ADR-071 grant (343bce3dc788), so the application role reads
+    # the stored revision and readiness refuses it as behind. A database from before the grant
+    # is covered in test_readiness_schema_qa.py (InsufficientPrivilege).
+    assert KNOWN_SCHEMA_REVISIONS.index("343bce3dc788") <= len(KNOWN_SCHEMA_REVISIONS) - 2
     _migrate(postgres, fresh_database, PREVIOUS_REVISION)
 
     response = _probe(client_for, postgres, fresh_database, caplog)
 
     _assert_only_postgres_unavailable(response)
-    assert _unreachable_error_types(caplog) == ["InsufficientPrivilege"]
+    assert _unreachable_error_types(caplog) == ["SchemaRevisionBehindError"]
 
 
 @pytest.mark.parametrize("revision", KNOWN_SCHEMA_REVISIONS[:-1])

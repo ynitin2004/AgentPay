@@ -27,6 +27,7 @@ from alembic.script import ScriptDirectory
 from psycopg import errors, sql
 
 from agentpay.identity.names import normalize_name
+from agentpay.infrastructure.db.schema_revision import KNOWN_SCHEMA_REVISIONS
 from agentpay.infrastructure.settings import APP_ROLE, MIGRATION_ROLE
 
 from .conftest import REPO_ROOT, SCHEMA, PostgresInstance
@@ -389,7 +390,6 @@ def test_every_name_normalize_name_accepts_satisfies_both_name_checks(
     ],
 )
 def test_a_multi_dimensional_scopes_array_is_refused(tenant: Tenant, literal: str) -> None:
-    # array_ndims is not in the CHECK. Whatever stops a 2-D array, nothing may be stored.
     agent = tenant.agent()
     row = tenant.credential_row(agent, scopes=literal)
     with pytest.raises(psycopg.Error) as caught, tenant.conn.transaction():
@@ -401,10 +401,10 @@ def test_a_multi_dimensional_scopes_array_is_refused(tenant: Tenant, literal: st
         (row["id"],),
     ).fetchone()
     assert stored == (0,)
-    # Today the refusal is incidental: array_position() in the CHECK raises "searching for
-    # elements in multidimensional arrays is not supported" (0A000), not a CheckViolation, so
-    # the constraint-to-error mapping cannot name it. Observation M1-22-O1 in docs/TESTING.md §4.
-    assert isinstance(caught.value, errors.CheckViolation | errors.FeatureNotSupported)
+    # M1-22-O1, fixed in M1-23 (migration 446d3cbf2d46): the CHECK tests array_ndims first, so
+    # the refusal is a CheckViolation naming the constraint, which the repository can map.
+    assert isinstance(caught.value, errors.CheckViolation)
+    assert caught.value.diag.constraint_name == "agent_credentials_scopes_valid"
 
 
 # ---- M1-22: upgrading a database that already holds rows ---------------------------------
@@ -526,6 +526,8 @@ def test_the_migration_graph_has_one_head_and_hardening_is_in_force_at_it(
     assert heads.returncode == 0, heads.stderr
     head_ids = [line.split()[0] for line in heads.stdout.splitlines() if line.strip()]
     assert len(head_ids) == 1, head_ids
+    # The single head is the revision the code expects (ADR-071), not a pinned literal.
+    assert head_ids[0] == KNOWN_SCHEMA_REVISIONS[-1], (head_ids, KNOWN_SCHEMA_REVISIONS)
     config = Config(str(REPO_ROOT / "alembic.ini"))
     config.attributes["configure_logger"] = False
     chain = {

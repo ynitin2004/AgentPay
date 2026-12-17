@@ -320,8 +320,18 @@ def test_get_agents_lists_the_tenant_newest_first_with_a_working_cursor(
     assert first.status_code == 200, first.text
     second = client.get("/v1/agents", params={"limit": 2, "cursor": first.json()["next_cursor"]})
 
-    listed = [a["agent_id"] for page in (first, second) for a in page.json()["data"]]
-    assert listed == list(reversed(created))
+    agents = [a for page in (first, second) for a in page.json()["data"]]
+    listed = [a["agent_id"] for a in agents]
+    assert sorted(listed) == sorted(created) and len(listed) == 3
+    # API_SPEC §6.5: created_at descending, then agent_id descending. Two registrations can
+    # share a created_at (the Windows clock ticks in steps of 0.5-15.6 ms), and UUIDv7 IDs
+    # minted in the same millisecond are in random order, so creation order is not the
+    # contract; the documented key is.
+    key = {
+        a["agent_id"]: (datetime.fromisoformat(a["created_at"]), uuid.UUID(a["agent_id"]))
+        for a in agents
+    }
+    assert listed == sorted(created, key=key.__getitem__, reverse=True)
     assert second.json()["next_cursor"] is None
     assert all("secret" not in a["credential"] for a in first.json()["data"])
 

@@ -738,7 +738,9 @@ def test_an_authenticator_that_records_cannot_be_called_without_the_request(
     store = IdentityStore()
     clock = FakeClock()
     counter = RecordingCounter()
-    rejections = AuthenticationRejections(store.factory, clock, UuidV7Generator(), counter)
+    rejections = AuthenticationRejections(
+        store.factory, clock, UuidV7Generator(), counter, counter.record_failures
+    )
     authenticate = AuthenticateAgent(
         store.factory, clock, PepperKeyring("k1", KEY_1, {}), rejections
     )

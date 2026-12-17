@@ -27,14 +27,16 @@ from typing import Any
 
 import httpx2 as httpx
 import pytest
+from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
-from prometheus_client import CollectorRegistry
 
 from agentpay.application.authenticate_agent import AuthenticateAgent
+from agentpay.application.authenticate_human import AuthenticateHuman
 from agentpay.application.authenticate_request import AuthenticateAgentRequest
 from agentpay.application.authentication_rejections import AuthenticationRejections
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.audit.records import SecurityEventReason, SecurityEventRecord
+from agentpay.domain.principals import ActorType
 from agentpay.domain.secret import Secret
 from agentpay.identity.access import (
     MAX_AUTHORIZATION_BYTES,
@@ -46,10 +48,15 @@ from agentpay.identity.access import (
 from agentpay.identity.credentials import format_agent_credential
 from agentpay.infrastructure.credential_keyring import LOCAL_ONLY_PEPPER, PepperKeyring
 from agentpay.infrastructure.ids import UuidV7Generator
+from agentpay.infrastructure.jwt_verifier import Es256TokenVerifier, UnconfiguredTokenVerifier
 from agentpay.infrastructure.readiness import ReadinessCheck
 from agentpay.infrastructure.settings import Settings
-from agentpay.observability.metrics import SECURITY_EVENTS_METRIC, SecurityEventMetrics
-from apps.api.app import create_app
+from agentpay.observability.metrics import (
+    AUTHENTICATION_UNAVAILABLE_METRIC,
+    REJECTION_RECORD_FAILURES_METRIC,
+    SECURITY_EVENTS_METRIC,
+)
+from apps.api.app import authentication_metrics, create_app
 from apps.api.auth import AgentAuthServices
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -160,8 +167,12 @@ def test_the_classified_value_never_shows_in_a_repr() -> None:
 
 
 class Counter:
+    """The security-event counter (optionally failing) plus the two ADR-070 counters, all on
+    the app's own private registry."""
+
     def __init__(self, fail: bool = False) -> None:
-        self.metrics = SecurityEventMetrics(CollectorRegistry(), list(SecurityEventReason))
+        self.all = authentication_metrics()
+        self.metrics = self.all.security_events
         self.fail = fail
 
     def increment(self, reason: SecurityEventReason) -> None:
@@ -169,12 +180,21 @@ class Counter:
         if self.fail:
             raise RuntimeError(BOOM)
 
-    def count(self, reason: SecurityEventReason) -> float:
-        value = self.metrics.registry.get_sample_value(
-            f"{SECURITY_EVENTS_METRIC}_total", {"reason": reason.value}
-        )
+    def _sample(self, name: str, labels: dict[str, str]) -> float:
+        value = self.all.registry.get_sample_value(f"{name}_total", labels)
         assert value is not None
-        return value
+        return float(value)
+
+    def count(self, reason: SecurityEventReason) -> float:
+        return self._sample(SECURITY_EVENTS_METRIC, {"reason": reason.value})
+
+    def unavailable(self, principal_type: str, cause: str) -> float:
+        return self._sample(
+            AUTHENTICATION_UNAVAILABLE_METRIC, {"principal_type": principal_type, "cause": cause}
+        )
+
+    def record_failures(self, table: str) -> float:
+        return self._sample(REJECTION_RECORD_FAILURES_METRIC, {"table": table})
 
 
 class _Events:
@@ -250,22 +270,40 @@ async def _reachable() -> None:
     return None
 
 
+def _verifier() -> Es256TokenVerifier:
+    return Es256TokenVerifier(
+        ec.generate_private_key(ec.SECP256R1()).public_key(),
+        issuer="https://issuer.agentpay.test",
+        audience="agentpay-api",
+        leeway_seconds=0,
+        clock=FakeClock(),
+    )
+
+
 def _client(
     *,
     fail_at: str | None = None,
     counter: Counter | None = None,
     clock: FakeClock | None = None,
     keyring: Any = None,
+    human_verifier: Any = None,
 ) -> tuple[TestClient, Counter, list[Any]]:
     stored: list[Any] = []
     counter = counter or Counter()
     clock = clock or FakeClock()
     ids = UuidV7Generator()
+    record_failures = counter.all.rejection_record_failures
 
     def factory() -> BrokenUow:
         return BrokenUow(fail_at, stored)
 
-    rejections = AuthenticationRejections(factory, clock, ids, counter)  # type: ignore[arg-type]
+    rejections = AuthenticationRejections(
+        factory,  # type: ignore[arg-type]
+        clock,
+        ids,
+        counter,
+        record_failures,
+    )
     services = AgentAuthServices(
         authenticate=AuthenticateAgentRequest(
             AuthenticateAgent(
@@ -275,8 +313,19 @@ def _client(
                 rejections,
             ),
             rejections,
+            counter.all.authentication_unavailable,
+            human=AuthenticateHuman(
+                factory,  # type: ignore[arg-type]
+                human_verifier or UnconfiguredTokenVerifier(),
+            ),
         ),
-        record_rejection=RecordRejection(factory, clock, ids),  # type: ignore[arg-type]
+        record_rejection=RecordRejection(
+            factory,  # type: ignore[arg-type]
+            clock,
+            ids,
+            record_failures,
+            counter,
+        ),
     )
     app = create_app(
         Settings(_env_file=None, environment="test"),  # type: ignore[call-arg]
@@ -363,17 +412,57 @@ def test_r1_to_r3_stay_401_when_the_clock_breaks() -> None:
     assert counter.count(SecurityEventReason.MISSING_AUTHORIZATION) == 1.0
 
 
-@pytest.mark.parametrize(
-    "token", ["AGP_" + PRESENTED[4:], "eyJhbGciOiJFUzI1NiJ9.e30.c2ln", "opaque-token"]
-)
-def test_a_value_for_the_human_verifier_is_503_until_it_exists(token: str) -> None:
-    """DATA_MODEL §6 "Key missing": every JWT request is 503 while no human verifier exists.
-    Never 200 and never an agent 401."""
+HUMAN_PATH_TOKENS = ["AGP_" + PRESENTED[4:], "eyJhbGciOiJFUzI1NiJ9.e30.c2ln", "opaque-token"]
+
+
+@pytest.mark.parametrize("token", HUMAN_PATH_TOKENS, ids=["upper-prefix", "jwt-shaped", "opaque"])
+def test_a_non_agp_value_with_no_human_key_material_is_503_and_counted(token: str) -> None:
+    """DATA_MODEL §6 "Key missing", R11: a value that is not ``agp_`` goes to the human
+    verifier; with no key material it is 503, counted once as human/verifier_unavailable
+    (ADR-070), and writes no row. Never 200 and never an agent 401."""
     client, counter, stored = _client()
     with client:
         _assert_503(client.get(ME, headers={"Authorization": f"Bearer {token}"}))
     assert stored == []
     assert sum(counter.count(r) for r in SecurityEventReason) == 0.0
+    assert counter.unavailable("human", "verifier_unavailable") == 1.0
+    assert counter.unavailable("agent", "error") == 0.0
+
+
+@pytest.mark.parametrize(
+    ("token", "reason"),
+    [
+        (HUMAN_PATH_TOKENS[0], SecurityEventReason.JWT_MALFORMED),
+        # Parses as ES256, so it fails at the signature, before any claim is read.
+        (HUMAN_PATH_TOKENS[1], SecurityEventReason.JWT_SIGNATURE),
+        (HUMAN_PATH_TOKENS[2], SecurityEventReason.JWT_MALFORMED),
+    ],
+    ids=["upper-prefix", "jwt-shaped", "opaque"],
+)
+def test_a_non_agp_value_goes_to_the_human_verifier_and_is_r9(
+    token: str, reason: SecurityEventReason, caplog: pytest.LogCaptureFixture
+) -> None:
+    """M1-16: with a configured verifier, a bearer value that is not ``agp_`` (including the
+    upper-case ``AGP_`` prefix) is a human token. It is R9: 401 ``invalid_credential`` with a
+    human security event naming no issuer, subject or credential, never an agent 401 and
+    never the presented value in the response, row or log."""
+    caplog.set_level(logging.DEBUG)
+    client, counter, stored = _client(human_verifier=_verifier())
+    with client:
+        response = client.get(ME, headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 401, response.text
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert response.json()["code"] == "invalid_credential"
+    (event,) = stored
+    assert isinstance(event, SecurityEventRecord)
+    assert event.reason is reason
+    assert event.principal_type is ActorType.HUMAN
+    assert (event.credential_id, event.human_issuer, event.human_subject) == (None, None, None)
+    assert counter.count(reason) == 1.0
+    assert sum(counter.count(r) for r in SecurityEventReason) == 1.0
+    logged = "\n".join(f"{r.getMessage()} {r.__dict__}" for r in caplog.records)
+    for text in (response.text, repr(event), logged):
+        assert token not in text and MARKER_SECRET not in text
 
 
 def test_an_app_without_identity_wiring_refuses_every_agent_request() -> None:

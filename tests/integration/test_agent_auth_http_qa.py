@@ -143,15 +143,11 @@ def server(postgres: PostgresInstance) -> Iterator[Server]:
         {"credential_pepper": PEPPER, "credential_pepper_id": PEPPER_ID, "log_level": "INFO"}
     )
     captured: dict[str, Any] = {}
-    real_private_registry = SecurityEventMetrics.with_private_registry
 
-    def capture_counter(reasons: Any) -> SecurityEventMetrics:
-        counter = real_private_registry(reasons)
-        captured["counter"] = counter
-        return counter
-
-    def capture_services(*args: Any) -> AgentAuthServices:
-        services = agent_auth_services(*args)
+    def capture_services(*args: Any, **kwargs: Any) -> AgentAuthServices:
+        # The third positional argument is the security-event counter the process built.
+        captured["counter"] = args[2]
+        services = agent_auth_services(*args, **kwargs)
         captured["services"] = services
         return services
 
@@ -162,7 +158,6 @@ def server(postgres: PostgresInstance) -> Iterator[Server]:
         patch.setattr("apps.api.main.Settings", lambda: settings)
         patch.setattr(uvicorn, "run", capture_run)
         patch.setattr("apps.api.main.agent_auth_services", capture_services)
-        patch.setattr(SecurityEventMetrics, "with_private_registry", capture_counter)
         api_main.main()
 
     app: FastAPI = captured["app"]
@@ -336,13 +331,7 @@ def _path_credential() -> str:
     return text
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-M1-05-1: request_path stores an agent credential the client put in the path "
-    "(as a segment, or after a percent-encoded '?'), so a full agp_<id>_<secret> lands in "
-    "security_events, against API_SPEC §3.5 ('No row ever contains a secret ... or the "
-    "presented credential'); the JSON log formatter redacts the same value",
-)
+# QA-M1-05-1, fixed in M1-23 (ADR-072 redaction, CHECK security_events_path_no_credential).
 @pytest.mark.parametrize(
     "target",
     [
@@ -363,7 +352,7 @@ def test_a_credential_in_the_path_is_not_stored(
 
 
 def test_a_credential_in_the_path_is_redacted_from_the_request_log(server: Server) -> None:
-    """Control for the xfail above: the log pipeline treats the same value as a secret."""
+    """Companion to the test above: the log pipeline treats the same value as a secret."""
     cid = _cid()
     server.get(ONE + "a%3Faccess_token=" + _path_credential(), {"X-Correlation-ID": cid})
     time.sleep(0.2)

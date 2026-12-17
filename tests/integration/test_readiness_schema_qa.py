@@ -36,6 +36,12 @@ UNRECOGNISED_LOG = "readiness.schema_revision_unrecognised"
 UNREACHABLE_LOG = "readiness.dependency_unreachable"
 PROBE_APPLICATION_NAME = "agentpay-readiness"
 VERSION_TABLE = "public.alembic_version"
+# The ADR-071 revision that grants agentpay_app SELECT on the version table. Before it the app
+# role cannot read the table (InsufficientPrivilege); from it until head the database is behind.
+GRANT_REVISION = "343bce3dc788"
+_GRANT_INDEX = KNOWN_SCHEMA_REVISIONS.index(GRANT_REVISION)
+BEFORE_GRANT = KNOWN_SCHEMA_REVISIONS[:_GRANT_INDEX]
+GRANTED_BUT_BEHIND = KNOWN_SCHEMA_REVISIONS[_GRANT_INDEX:-1]
 ALL_TABLE_PRIVILEGES = (
     "SELECT",
     "INSERT",
@@ -190,7 +196,7 @@ def test_the_version_table_acl_at_head_is_select_for_the_app_role_and_nothing_el
     assert public_privileges == []
 
 
-@pytest.mark.parametrize("revision", KNOWN_SCHEMA_REVISIONS[:-1])
+@pytest.mark.parametrize("revision", BEFORE_GRANT)
 def test_before_the_readiness_revision_the_app_role_has_no_privilege_on_the_version_table(
     postgres: PostgresInstance, fresh_database: str, revision: str
 ) -> None:
@@ -205,15 +211,18 @@ def test_downgrade_and_re_upgrade_remove_and_restore_exactly_the_one_grant(
     postgres: PostgresInstance, fresh_database: str
 ) -> None:
     db = fresh_database
+    pre_grant = BEFORE_GRANT[-1]
     expected = {
         "head": {(APP_ROLE, "SELECT", False)},
-        KNOWN_SCHEMA_REVISIONS[-2]: set(),
+        GRANT_REVISION: {(APP_ROLE, "SELECT", False)},
+        pre_grant: set(),
     }
     for arguments, target in (
         (("upgrade", "head"), "head"),
-        (("downgrade", KNOWN_SCHEMA_REVISIONS[-2]), KNOWN_SCHEMA_REVISIONS[-2]),
+        (("downgrade", GRANT_REVISION), GRANT_REVISION),
+        (("downgrade", pre_grant), pre_grant),
         (("upgrade", "head"), "head"),
-        (("downgrade", KNOWN_SCHEMA_REVISIONS[-2]), KNOWN_SCHEMA_REVISIONS[-2]),
+        (("downgrade", pre_grant), pre_grant),
         (("upgrade", "head"), "head"),
     ):
         _migrate(postgres, db, *arguments)
@@ -321,30 +330,43 @@ def test_the_app_role_may_hold_only_access_share_which_does_not_block_a_migratio
 # ---- /readyz against real migration states --------------------------------------------------
 
 
-@pytest.mark.parametrize("revision", KNOWN_SCHEMA_REVISIONS[:-1])
+@pytest.mark.parametrize(
+    ("revision", "error_type"),
+    [(r, "InsufficientPrivilege") for r in BEFORE_GRANT]
+    + [(r, "SchemaRevisionBehindError") for r in GRANTED_BUT_BEHIND],
+)
 def test_a_database_really_migrated_only_to_an_earlier_revision_is_503(
     postgres: PostgresInstance,
     client_for: Probe,
     fresh_database: str,
     caplog: pytest.LogCaptureFixture,
     revision: str,
+    error_type: str,
 ) -> None:
     _migrate(postgres, fresh_database, "upgrade", revision)
 
     response = _get(client_for(fresh_database), caplog)
 
     _assert_503_without_leak(response, caplog, postgres)
-    assert _error_types(caplog) == ["InsufficientPrivilege"]
+    assert _error_types(caplog) == [error_type]
     assert _records(caplog, UNRECOGNISED_LOG) == []
 
 
-@pytest.mark.parametrize("target", [KNOWN_SCHEMA_REVISIONS[-2], "base"])
+@pytest.mark.parametrize(
+    ("target", "error_type"),
+    [
+        (KNOWN_SCHEMA_REVISIONS[-2], "SchemaRevisionBehindError"),
+        (BEFORE_GRANT[-1], "InsufficientPrivilege"),
+        ("base", "InsufficientPrivilege"),
+    ],
+)
 def test_a_database_downgraded_from_head_is_503_and_ready_again_after_upgrade(
     postgres: PostgresInstance,
     client_for: Probe,
     fresh_database: str,
     caplog: pytest.LogCaptureFixture,
     target: str,
+    error_type: str,
 ) -> None:
     _migrate(postgres, fresh_database, "upgrade", "head")
     client = client_for(fresh_database)
@@ -354,7 +376,7 @@ def test_a_database_downgraded_from_head_is_503_and_ready_again_after_upgrade(
     caplog.clear()
     downgraded = _get(client, caplog)
     _assert_503_without_leak(downgraded, caplog, postgres)
-    assert _error_types(caplog) == ["InsufficientPrivilege"]
+    assert _error_types(caplog) == [error_type]
 
     _migrate(postgres, fresh_database, "upgrade", "head")
     _assert_ready(_get(client, caplog))

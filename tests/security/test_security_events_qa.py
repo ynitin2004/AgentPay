@@ -260,12 +260,7 @@ def test_auth_rejected_accepts_the_failure_enum_itself() -> None:
     assert record.metadata["reason"] == "agent_revoked"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-M1-18-3: only auth.rejected checks its reason; access.denied accepts "
-    "unknown_credential, secret_mismatch, malformed_credential and secret_unverifiable, so a "
-    "tenant-less failure can still be written to a tenant's audit",
-)
+# QA-M1-18-3 (fixed in M1-06): access.denied now refuses the tenant-less reasons too.
 @pytest.mark.parametrize("reason", TENANTLESS_FAILURES)
 def test_no_audit_action_accepts_a_tenantless_failure_reason(reason: str) -> None:
     with pytest.raises(ValueError):

@@ -82,7 +82,7 @@ ADR numbers refer to `DECISIONS.md`.
 | Append-only audit: application role may insert and select, not update or delete; migrations use a separate privileged role | INV-8 | M0 (roles, M0-10), M1 (audit table grants) | `tests/integration/test_db_roles.py` (role split, M0-12). Fixed (M0 QA re-verification): neither role can connect to `postgres` or `template1` or has TEMPORARY on any database; a database created later is closed by re-running bootstrap (tested). M1-03 QA (2026-12-17, uncommitted tree on `a949bd7`): `audit_events` and `security_events` grant `agentpay_app` SELECT and INSERT only; UPDATE, DELETE, `ON CONFLICT DO UPDATE`, `MERGE`, writable CTEs, `FOR UPDATE`/`SHARE` locks, `LOCK ... ACCESS EXCLUSIVE`, TRUNCATE, rules, RLS changes, and `COPY` to a server file are refused (`tests/integration/test_identity_schema.py`, `tests/integration/test_identity_schema_qa.py`; proven to fail when DELETE is granted). Append-only holds against the application only; the migration role (owner) can still change rows |
 | Identity invariants in the database (DATA_MODEL §2, ID-1 to ID-11) as a backstop to the application | T-01, T-02, T-03, T-06 | M1 | M1-03 QA (2026-12-17): composite FKs stop a credential or rotation chain naming another tenant's agent or credential; the application cannot change `tenant_id`, `agent_id`, `scopes`, `expires_at`, `issuer`, `subject` (column grants, also through upserts); no DELETE on any identity table; at most one current credential per agent and one tenant per human, also under 16 concurrent transactions with no application lock (`tests/concurrency/test_identity_schema_races.py`); `REVOKED` agents and credentials cannot be reopened by any UPDATE form, and the application cannot disable the trigger; credential hash column holds exactly 32 bytes. QA-M1-03-1 (`agent_credentials_lifetime` accepted `infinity`/`infinity`, a never-expiring credential) is fixed by M1-22 (revision `4f0ffc4a5b5a`: `isfinite` on both timestamps; also `name IS NFC NORMALIZED` in `*_name_chars`, `array_lower(scopes, 1) = 1`, and the ADR-069 `agp_` exclusion on both correlation-ID checks), verified by M1-22 QA (2026-12-17): every infinity spelling refused, no event row can hold `agp_` in any case or position, Python and PostgreSQL 16.14 agree on NFC for every code point (a test fails if either Unicode version moves), upgrade stops on an existing bad row, downgrade restores the old definitions with data intact. A 2-D scopes array is refused only incidentally (`array_position` raises 0A000; `docs/TESTING.md` §4 M1-22-O1). Not enforced by the database before M1-22: NFC normalisation of names (`'Café'` and `'Café'` are distinct rows). Still not enforced by the database (application only, M1-04 and M1-22): Unicode whitespace other than what `\s` matches in the database locale (for example a trailing U+00A0 is accepted), and the default-ignorable / U+2800 edge rule for names |
 | Functions created by the migration role are not executable by PUBLIC or the application role unless granted (M1-14) | T-06 (privilege escalation through a definer function) | M1 | M1-03/M1-14 QA (2026-12-17): global default privilege in `da22c6d2308c`; functions and procedures in `agentpay` and in `public` are refused to `agentpay_app` until granted; the trigger still fires; no `SECURITY DEFINER` function exists (`tests/integration/test_identity_schema.py`, `tests/integration/test_identity_schema_qa.py`; proven to fail when the default is restored to PUBLIC) |
-| Human authority (tenant roles, `platform_admin`) is granted only by the admin CLI, as `agentpay_app`, through the use cases, and every change is recorded in the same transaction (ADR-057, ADR-064, ADR-065) | T-03, T-06, T-13, INV-8 | M1 | M1-17 QA (2026-12-17, uncommitted tree on `61d02bc`): the CLI connects as `agentpay_app` even with the migration password in its environment; a missing or weak pepper or missing app password stops it before the database; each command run twice changes nothing more; a human in tenant B is refused in tenant A with no change to either tenant, also with 24 concurrent runs into two tenants; every role change has exactly one `membership.role_granted` (actor `operator`, metadata `human_principal_id` and `role` only) and every flag change exactly one `platform_admin_granted`/`_revoked` and one counter increment, also under 24-thread races (reconciled in the database); a record write refused by the database, or a killed backend, exits 1 with nothing committed (`tests/integration/test_admin_cli.py`, `tests/integration/test_admin_cli_qa.py`, `tests/concurrency/test_admin_cli_races.py`, `tests/security/test_admin_cli_attacks.py`; mutation-checked). Open: QA-M1-17-1 (T-25) |
+| Human authority (tenant roles, `platform_admin`) is granted only by the admin CLI, as `agentpay_app`, through the use cases, and every change is recorded in the same transaction (ADR-057, ADR-064, ADR-065) | T-03, T-06, T-13, INV-8 | M1 | M1-17 QA (2026-12-17, uncommitted tree on `61d02bc`): the CLI connects as `agentpay_app` even with the migration password in its environment; a missing or weak pepper or missing app password stops it before the database; each command run twice changes nothing more; a human in tenant B is refused in tenant A with no change to either tenant, also with 24 concurrent runs into two tenants; every role change has exactly one `membership.role_granted` (actor `operator`, metadata `human_principal_id` and `role` only) and every flag change exactly one `platform_admin_granted`/`_revoked` and one counter increment, also under 24-thread races (reconciled in the database); a record write refused by the database, or a killed backend, exits 1 with nothing committed (`tests/integration/test_admin_cli.py`, `tests/integration/test_admin_cli_qa.py`, `tests/concurrency/test_admin_cli_races.py`, `tests/security/test_admin_cli_attacks.py`; mutation-checked). QA-M1-17-1 closed for the real engine; residual QA-M1-17-1b (T-25) open |
 | Fail closed if identity, policy, grant, or approval verification cannot complete | T-01, T-13, T-16 | M1, M4, M5 | M1-04 QA (2026-12-17): an active credential whose pepper is not loaded raises `AuthenticationUnavailableError` and writes nothing; a revoked one is rejected (`secret_unverifiable`) (`tests/integration/test_credentials_qa.py`). M1-05 QA (2026-12-17, uncommitted tree on `4fd0797`): `apps.api.main.build_app` calls `credential_keyring_from_settings` before building anything; the real process `python -m apps.api.main` exits non-zero without a pepper, with an empty or padded one, or (hosted) with a short or the local-only one, and never prints the value (`tests/security/test_agent_auth_attacks.py`; QA-M1-04-1 fixed for the API). Any failure of agent verification after the credential parses is `503 authentication_unavailable`, never `200` or `500`: a store that breaks at enter/read/insert/commit, a raising clock, keyring or counter; against PostgreSQL, a revoked SELECT, INSERT or UPDATE privilege and a role that cannot log in (`tests/integration/test_agent_auth_http_qa.py`; mutation-proven). R1-R3 stay `401` and counted when their row cannot be written. Human tokens (M1-16 wiring, dev, awaiting QA): `build_app` calls `human_token_verifier_from_settings` at startup (hosted without a key refuses to start); no key material → `503`, counted `human/verifier_unavailable`; a principal read that fails → `503`, counted `human/error`, never a principal (`tests/unit/test_human_request_authentication.py`, `tests/unit/test_api_startup.py`). The admin CLI (M1-17) makes the same pepper check before it touches the database (human-authority row above) |
 | Synthetic identifiers only; no real PAN, CVV, bank credentials, or payment tokens | — | All | Review; gitleaks |
 
@@ -119,14 +119,13 @@ ADR numbers refer to `DECISIONS.md`.
   `buy` with U+200B before `er`); that is accepted risk until the console shows names next to
   agent IDs.
 - M1-22 QA open items (`docs/TESTING.md` §4):
-  - QA-M1-22-1 (Low, strict xfail): a name made only of U+1D159 MUSICAL SYMBOL NULL NOTEHEAD
-    or U+16FE4 KHITAN SMALL SCRIPT FILLER is accepted and renders blank; neither is
-    default-ignorable. Same harm as QA-M1-04-4: a blank agent name in the M7 console. Private-use
-    (`Co`) and unassigned (`Cn`) names, which render as a box or nothing depending on the font,
-    remain an accepted observation.
-  - M1-22-O2 (Low, product decision): names ending in a variation selector or an emoji tag are
-    refused (`Bot` + U+2764 U+FE0F, subdivision flags, ideographic variation sequences in
-    Japanese names). Fails closed; no security impact.
+  - QA-M1-22-1 (Low): closed by M1-23 (verified 2026-12-17): a name made only of U+1D159 or
+    U+16FE4 is refused. Private-use (`Co`) and unassigned (`Cn`) names, which render as a box
+    or nothing depending on the font, remain an accepted observation.
+  - M1-22-O2 (Low, product decision): closed by the user's decision, implemented in M1-23 and
+    verified: U+FE0E, U+FE0F, U+E0100–U+E01EF and tag characters U+E0020–U+E007F may end a
+    name directly after a visible character; they are still refused at the start, as the
+    whole name, or after whitespace or an invisible character.
   - M1-22-O4 (integration): resolved by merge order — M1-05 (ADR-069 parts 1 and 2:
     `accept_or_generate` and the event records refuse `agp_`) landed before M1-22's database
     backstop on `m1/identity`.
@@ -158,12 +157,10 @@ ADR numbers refer to `DECISIONS.md`.
   `hide_parameters=True` on the app engine, asserted on a real `IntegrityError`). ADR-068
   verified through uvicorn with `main()`'s arguments: `X-Forwarded-For`, `Forwarded` and
   `X-Real-IP` never change `client_address`. QA-M1-18-1 and -3 remain open. New from M1-05 QA:
-  - QA-M1-05-1 (Medium, strict xfail): `request_path` keeps the path's content, so a whole
-    `agp_<id>_<secret>` a client puts in the URL path (a segment, or after `%3F`, any case)
-    is stored in `security_events`, against API_SPEC §3.5 ("No row ever contains a secret …").
-    The log pipeline already redacts the same value. Suggested fix, by analogy with ADR-069:
-    redact an `agp_` run (case-insensitive) in `normalise_request_path`; needs an
-    `architect` decision because DATA_MODEL §3.7 now describes storing the path's content.
+  - QA-M1-05-1 (Medium): closed by M1-23 (ADR-072), verified 2026-12-17 on `6821fd0`: every
+    `agp_` run in a path is replaced by `[REDACTED]` before the record is built, and the
+    database refuses any `request_path` matching `agp_` in any case
+    (`security_events_path_no_credential`, revision `446d3cbf2d46`). Mutation-checked.
 
   Listed as found:
   - QA-M1-18-5 (Medium, for M1-05, no xfail possible until the HTTP dependency exists):
@@ -187,8 +184,9 @@ ADR numbers refer to `DECISIONS.md`.
     (M6) would not be. The engine does not set `hide_parameters=True`, so any database error
     renders every bound value of the statement, including `credential_hash` on credential
     writes; worth setting before M1-05 logs database errors at ERROR.
-  - QA-M1-18-3 (Low, addressed in M1-06, awaiting QA): `AuditRecord` now limits `access.denied`
-    to `principal_type_not_allowed`, `insufficient_role`, `insufficient_scope`. Originally: only `auth.rejected` checks its reason; `access.denied` accepts
+  - QA-M1-18-3 (Low): closed by M1-06, verified 2026-12-17 (marker removed): `AuditRecord`
+    limits `access.denied` to `principal_type_not_allowed`, `insufficient_role`,
+    `insufficient_scope`. Originally: only `auth.rejected` checks its reason; `access.denied` accepts
     the tenant-less failure reasons, so `record_rejection` could still write one into a
     tenant's audit.
   - QA-M1-18-1 (Low): NUL and lone surrogates in `human_issuer`, `human_subject`,
@@ -208,6 +206,18 @@ ADR numbers refer to `DECISIONS.md`.
     no database `CHECK` backs it. `request_path` keeps the path's content by design (re-encoded
     since M1-05, so C1 / bidi-override characters are stored as `%XX` escapes), so a credential
     a client puts in a URL path is still stored (now tracked as QA-M1-05-1).
+- M1-06 / M1-16 wiring / M1-23 QA (2026-12-17, tree on `6821fd0`). Verified: every human route
+  refuses an agent credential (R12, audited in the agent's tenant, nothing changed); a tenant-B
+  admin gets `404` on every tenant-A agent route with no change and no row in tenant A; a
+  server-owned field in body or query is refused and audited in the caller's tenant; a
+  platform admin without a membership administers no agent; no raw credential, secret or JWT
+  in any log line or any `agentpay` row after a full flow (`tests/integration/test_admin_endpoints_qa.py`).
+  Open:
+  - QA-M1-23-1 (Medium, strict xfail, T-25 auditability): a tenant-less platform admin's R18
+    on `POST /v1/tenants` is answered `422` but not recorded; ADR-073 requires a
+    `security_events` row with reason `forbidden_field` and the counter.
+  - Observation QA-M1-O1 (Low, for design): agent and tenant names may hold a whole
+    `agp_<id>_<secret>`, stored and returned as given (logs redact it).
 - M1-16 QA (2026-12-17, uncommitted tree on `4fd0797`), human JWT verification beneath HTTP.
   No defect found. Carry-overs for the wiring after M1-05:
   - `human_token_verifier_from_settings` refuses a hosted start with no key. Wired (dev,
@@ -222,7 +232,11 @@ ADR numbers refer to `DECISIONS.md`.
     storable but can render oddly where a subject is displayed (M7 console).
 - M1-17 QA (2026-12-17, uncommitted tree on `61d02bc`), admin CLI. Met: see the Controls row.
   Open, a strict xfail in `docs/TESTING.md` §4:
-  - QA-M1-17-1 (Low, T-25): on any database error the CLI logs the exception with
+  - QA-M1-17-1 (Low, T-25): closed for the real engine (`hide_parameters=True`; the
+    integration case passes, verified 2026-12-17). Residual QA-M1-17-1b (Low, strict xfail
+    in `tests/security/test_admin_cli_attacks.py`): the CLI still logs the whole exception, so a
+    driver message that quotes values (a CHECK violation's `DETAIL: Failing row contains`)
+    would still reach stderr; fix by logging only the type. Original finding: on any database error the CLI logs the exception with
     `logger.exception`; SQLAlchemy's text includes `[parameters: …]`, so the issuer and subject
     bound to the principal upsert or lock, or to the security-event insert, reach the JSON log
     on stderr (shown with a revoked INSERT on `security_events`). They are identifiers, not
