@@ -29,10 +29,12 @@ from agentpay.application.repositories import (
     CredentialRow,
     HumanAuthorityRow,
     HumanPrincipalRow,
+    TenantMembershipRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
+from agentpay.identity.principals import Role
 
 
 def _is_current(row: CredentialRow) -> bool:
@@ -46,6 +48,9 @@ class MembershipRow:
     tenant_id: uuid.UUID
     tenant_admin: bool
     approver: bool
+    id: uuid.UUID = field(default_factory=uuid.uuid4)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 @dataclass
@@ -56,6 +61,7 @@ class IdentityState:
     security_events: list[SecurityEventRecord] = field(default_factory=list)
     human_principals: dict[uuid.UUID, HumanPrincipalRow] = field(default_factory=dict)
     memberships: dict[uuid.UUID, MembershipRow] = field(default_factory=dict)
+    tenants: set[uuid.UUID] = field(default_factory=set)
 
     def copy(self) -> IdentityState:
         return IdentityState(
@@ -65,6 +71,7 @@ class IdentityState:
             list(self.security_events),
             dict(self.human_principals),
             dict(self.memberships),
+            set(self.tenants),
         )
 
 
@@ -316,6 +323,97 @@ class FakeHumanPrincipals:
                 )
         return None
 
+    def add_if_absent(self, principal: HumanPrincipalRow) -> None:
+        for row in self._s.human_principals.values():
+            if row.issuer == principal.issuer and row.subject == principal.subject:
+                return
+        self._s.human_principals[principal.id] = principal
+
+    def lock(self, issuer: str, subject: str) -> HumanPrincipalRow | None:
+        for row in self._s.human_principals.values():
+            if row.issuer == issuer and row.subject == subject:
+                return row
+        return None
+
+    def set_platform_admin(
+        self, human_principal_id: uuid.UUID, platform_admin: bool, now: datetime
+    ) -> bool:
+        row = self._s.human_principals.get(human_principal_id)
+        if row is None or row.platform_admin is platform_admin:
+            return False
+        self._s.human_principals[human_principal_id] = dataclasses.replace(
+            row, platform_admin=platform_admin, updated_at=now
+        )
+        return True
+
+
+class FakeTenants:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def exists(self, tenant_id: uuid.UUID) -> bool:
+        return tenant_id in self._s.tenants
+
+
+def _membership_view(principal_id: uuid.UUID, row: MembershipRow) -> TenantMembershipRow:
+    assert row.created_at is not None and row.updated_at is not None
+    return TenantMembershipRow(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        human_principal_id=principal_id,
+        tenant_admin=row.tenant_admin,
+        approver=row.approver,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+class FakeTenantMemberships:
+    """Mirrors the constraints the SQL insert meets: the tenant and principal foreign keys,
+    ``tenant_memberships_has_role``, and one membership per human (ID-8)."""
+
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add_if_absent(self, membership: TenantMembershipRow) -> bool:
+        if membership.tenant_id not in self._s.tenants:
+            raise AssertionError("tenant_memberships_tenant_fkey: no such tenant")
+        if membership.human_principal_id not in self._s.human_principals:
+            raise AssertionError("tenant_memberships_principal_fkey: no such principal")
+        if not (membership.tenant_admin or membership.approver):
+            raise AssertionError("tenant_memberships_has_role: a membership needs a role")
+        if membership.human_principal_id in self._s.memberships:
+            return False
+        self._s.memberships[membership.human_principal_id] = MembershipRow(
+            tenant_id=membership.tenant_id,
+            tenant_admin=membership.tenant_admin,
+            approver=membership.approver,
+            id=membership.id,
+            created_at=membership.created_at,
+            updated_at=membership.updated_at,
+        )
+        return True
+
+    def lock_for_principal(self, human_principal_id: uuid.UUID) -> TenantMembershipRow | None:
+        row = self._s.memberships.get(human_principal_id)
+        return None if row is None else _membership_view(human_principal_id, row)
+
+    def grant(
+        self, tenant_id: uuid.UUID, membership_id: uuid.UUID, role: Role, now: datetime
+    ) -> bool:
+        for principal_id, row in self._s.memberships.items():
+            if row.id != membership_id or row.tenant_id != tenant_id:
+                continue
+            if role is Role.TENANT_ADMIN and not row.tenant_admin:
+                new = dataclasses.replace(row, tenant_admin=True, updated_at=now)
+            elif role is Role.APPROVER and not row.approver:
+                new = dataclasses.replace(row, approver=True, updated_at=now)
+            else:
+                return False
+            self._s.memberships[principal_id] = new
+            return True
+        return False
+
 
 class FakeUnitOfWork:
     def __init__(self, store: IdentityStore) -> None:
@@ -324,6 +422,8 @@ class FakeUnitOfWork:
         self.agents = FakeAgents(self._work)
         self.credentials = FakeCredentials(self._work, store.credential_writes)
         self.human_principals = FakeHumanPrincipals(self._work)
+        self.tenants = FakeTenants(self._work)
+        self.tenant_memberships = FakeTenantMemberships(self._work)
         self.audit_events = FakeAuditEvents(self._work)
         self.security_events = FakeSecurityEvents(self._work)
         self._committed = False

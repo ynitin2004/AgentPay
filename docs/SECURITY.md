@@ -81,6 +81,7 @@ ADR numbers refer to `DECISIONS.md`.
 | Identity invariants in the database (DATA_MODEL §2, ID-1 to ID-11) as a backstop to the application | T-01, T-02, T-03, T-06 | M1 | M1-03 QA (2026-12-17): composite FKs stop a credential or rotation chain naming another tenant's agent or credential; the application cannot change `tenant_id`, `agent_id`, `scopes`, `expires_at`, `issuer`, `subject` (column grants, also through upserts); no DELETE on any identity table; at most one current credential per agent and one tenant per human, also under 16 concurrent transactions with no application lock (`tests/concurrency/test_identity_schema_races.py`); `REVOKED` agents and credentials cannot be reopened by any UPDATE form, and the application cannot disable the trigger; credential hash column holds exactly 32 bytes. Open: QA-M1-03-1 (strict xfail) — `agent_credentials_lifetime` accepts `infinity`/`infinity`, a never-expiring credential. Not enforced by the database (application only, M1-04): NFC normalisation of names (`'Café'` and `'Café'` are distinct rows), Unicode whitespace other than what `\s` matches in the database locale (for example a trailing U+00A0 is accepted) |
 | Functions created by the migration role are not executable by PUBLIC or the application role unless granted (M1-14) | T-06 (privilege escalation through a definer function) | M1 | M1-03/M1-14 QA (2026-12-17): global default privilege in `da22c6d2308c`; functions and procedures in `agentpay` and in `public` are refused to `agentpay_app` until granted; the trigger still fires; no `SECURITY DEFINER` function exists (`tests/integration/test_identity_schema.py`, `tests/integration/test_identity_schema_qa.py`; proven to fail when the default is restored to PUBLIC) |
 | Fail closed if identity, policy, grant, or approval verification cannot complete | T-01, T-13, T-16 | M1, M4, M5 | M1-04 QA (2026-12-17): an active credential whose pepper is not loaded raises `AuthenticationUnavailableError` and writes nothing; a revoked one is rejected (`secret_unverifiable`) (`tests/integration/test_credentials_qa.py`). **Open: QA-M1-04-1** (strict xfail) — the pepper check exists (`credential_keyring_from_settings`) but no process calls it at startup, so the API starts without a pepper (F-30 not met; scheduled for M1-05). Dependency-down tests per verifier planned |
+| Human authority (tenant roles, `platform_admin`) is granted only by the admin CLI, as `agentpay_app`, through the use cases, and every change is recorded in the same transaction (ADR-057, ADR-064, ADR-065) | T-03, T-06, T-13, INV-8 | M1 | M1-17 QA (2026-12-17, uncommitted tree on `61d02bc`): the CLI connects as `agentpay_app` even with the migration password in its environment; a missing or weak pepper or missing app password stops it before the database; each command run twice changes nothing more; a human in tenant B is refused in tenant A with no change to either tenant, also with 24 concurrent runs into two tenants; every role change has exactly one `membership.role_granted` (actor `operator`, metadata `human_principal_id` and `role` only) and every flag change exactly one `platform_admin_granted`/`_revoked` and one counter increment, also under 24-thread races (reconciled in the database); a record write refused by the database, or a killed backend, exits 1 with nothing committed (`tests/integration/test_admin_cli.py`, `tests/integration/test_admin_cli_qa.py`, `tests/concurrency/test_admin_cli_races.py`, `tests/security/test_admin_cli_attacks.py`; mutation-checked). Open: QA-M1-17-1 (T-25) |
 | Synthetic identifiers only; no real PAN, CVV, bank credentials, or payment tokens | — | All | Review; gitleaks |
 
 ## Open items
@@ -154,5 +155,26 @@ ADR numbers refer to `DECISIONS.md`.
   - Observations: the per-reason column table (DATA_MODEL §11.2) is enforced in Python only;
     no database `CHECK` backs it. `request_path` is the raw path by design, so a credential a
     client puts in a URL path, and C1 / bidi-override characters, are stored as sent.
+- M1-17 QA (2026-12-17, uncommitted tree on `61d02bc`), admin CLI. Met: see the Controls row.
+  Open, a strict xfail in `docs/TESTING.md` §4:
+  - QA-M1-17-1 (Low, T-25): on any database error the CLI logs the exception with
+    `logger.exception`; SQLAlchemy's text includes `[parameters: …]`, so the issuer and subject
+    bound to the principal upsert or lock, or to the security-event insert, reach the JSON log
+    on stderr (shown with a revoked INSERT on `security_events`). They are identifiers, not
+    credentials, but the CLI states it never prints or logs them, and an IdP subject can be an
+    email address. Fix: `hide_parameters=True` on the application engine, which also stops
+    PostgreSQL parameters reaching logs elsewhere (QA-M1-18-2), or log only the type here.
+  - Observations, not defects against the spec: (1) `set-platform-admin --revoke` for an
+    `(issuer, subject)` with no row creates a flagless principal and prints "unchanged,
+    already cleared" with exit 0 (DATA_MODEL §9.10 "upsert ... as above"). An operator who
+    mistypes the subject of an admin they mean to remove is told it worked while the real
+    admin keeps the flag. Suggested for DES/ARC: `--revoke` locks without upserting and
+    reports an unknown human distinctly (exit 1). (2) Both use cases read the clock before
+    waiting on the principal lock, so under concurrent CLI runs `updated_at` can move backwards
+    and `created_at` of audit and security-event rows need not follow commit order. (3) In this
+    base `SECURITY_EVENT_COLUMNS` gives `platform_admin_*` `principal_type` null instead of
+    `human` (ADR-067); fixed by M1-05, and the developer's test derives the expected value from
+    the table, so it follows. (4) argparse echoes unrecognised arguments and invalid choices on
+    a usage error (exit 2), which can include a mistyped value.
 - T-21 residual risk: the MVP broker has no client authentication. Acceptable only while it is
   reachable on the internal Compose network alone; revisit before hosting (M9).

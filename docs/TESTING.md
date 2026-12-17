@@ -308,6 +308,63 @@ first, mutated with the editor, restored with the editor, and compared with the 
 | D: `auth.rejected` reason check disabled in `AuditRecord` | `U` (7) | `SQ` (10) |
 | E (schema, inside the test): `NOT VALID` foreign key `security_events.credential_id` → `agent_credentials(id)` | — | `IQ::...[fk_mutant]` observes the real writer waiting (asserted) |
 
+### M1 admin CLI (M1-17)
+
+`U` = `tests/unit/test_admin_commands.py` (use cases, in-memory fakes); `UC` =
+`tests/unit/test_admin_cli.py` (the script: startup, exit codes, output); `I` =
+`tests/integration/test_admin_cli.py`, which runs `scripts/agentpay_admin.py` as a child
+process with only the application role's password, plus in-process use-case runs on the SQL
+Unit of Work. Developer tests, reviewed by QA (below).
+
+| Guarantee | Test |
+| --- | --- |
+| Acceptance: each command run twice leaves one principal, one membership, and exactly one audit or security-event row | `I::test_grant_role_run_twice_*` (both roles), `I::test_set_platform_admin_run_twice_*`, `I::test_revoke_run_twice_*`, `U::test_running_*_twice_*` |
+| Acceptance: granting a second tenant fails with no change (principal, membership, audit rows, the other tenant's audit) | `I::test_granting_a_second_tenant_fails_with_no_change`, `U::test_granting_in_a_second_tenant_is_refused_with_no_change`, `UC::test_a_second_tenant_is_refused_with_exit_1_and_no_change` |
+| The audit row is `membership.role_granted`, actor `operator` with no ID, resource the membership, metadata `human_principal_id` and `role` only; the security event names the human by issuer and subject, has no request columns, and takes `principal_type` from `SECURITY_EVENT_COLUMNS` | `I::test_grant_role_run_twice_*`, `I::test_set_platform_admin_run_twice_*`, `U::test_a_first_grant_*`, `U::test_set_platform_admin_creates_*` |
+| Concurrent grants of a new human end with one principal, one membership, one audit row (F-38) | `I::test_concurrent_grants_of_a_new_human_end_with_one_of_each_row` |
+| A failed record write commits nothing and exits 1 | `I::test_a_failed_audit_write_rolls_back_*`, `U::test_a_failed_*_write_*`, `UC::test_a_failed_record_write_is_exit_1_*` |
+| A missing or weak pepper, or a missing app password, stops the CLI before it touches the database; no message prints a password, pepper or subject | `UC::test_a_missing_or_weak_pepper_*`, `UC::test_a_missing_database_password_*`, `UC::test_invalid_settings_are_named_without_their_values`, `UC::test_an_unreachable_database_*`, `I::test_the_cli_refuses_to_start_without_a_pepper_*` |
+| An unknown tenant, an unstorable issuer or subject, and a non-role are refused before any write | `I::test_an_unknown_tenant_*`, `U::test_an_unstorable_issuer_or_subject_*`, `U::test_a_role_that_is_not_a_role_*`, `UC::test_a_usage_error_exits_2` |
+
+QA (M1-17, 2026-12-17, uncommitted tree on `61d02bc`). `IQ` =
+`tests/integration/test_admin_cli_qa.py` (the script as a child process), `CQ` =
+`tests/concurrency/test_admin_cli_races.py` (24 threads, each on its own pooled connection as
+`agentpay_app`, released by a barrier), `SQ` = `tests/security/test_admin_cli_attacks.py`
+(no database).
+
+| Guarantee | Test |
+| --- | --- |
+| The CLI connects as `agentpay_app` even when the migration password is also in its environment (seen in `pg_stat_activity` while it waits on a row lock the test holds); a missing app password is refused with the migration password set | `IQ::test_the_cli_connects_as_the_application_role_*`, `SQ::test_a_missing_app_password_is_refused_*` |
+| Every startup refusal (pepper missing, ID missing, edge whitespace, bad key ID, bad `_PREVIOUS`, hosted short pepper) is exit 1 before the engine is built, for both commands; invalid settings print only the field name; no pepper, password, issuer or subject in stdout, stderr or the JSON log | `SQ::test_every_startup_refusal_*` (12), `SQ::test_invalid_settings_are_named_by_field_only` (4) |
+| Exit 2 for usage errors from the real process (no command, bad tenant, `platform_admin` or case variants as a role, missing issuer or subject, `--tenant` on `set-platform-admin`), nothing written; exit 0 with empty stderr on success | `IQ::test_a_usage_error_is_exit_2_*` (6), `SQ::test_only_the_two_tenant_roles_parse` (7), `IQ::test_success_leaves_stderr_empty_*` |
+| A real refusal mid-transaction (privilege revoked on `audit_events`, `security_events`, `tenant_memberships` INSERT/UPDATE, `human_principals` UPDATE) is exit 1, commits no principal, membership, flag or record, and the re-run completes; the privileges are restored exactly (compared with `information_schema.column_privileges`) | `IQ::test_a_refused_write_mid_transaction_*` (7) |
+| A backend terminated while the CLI waits on a lock is exit 1 (`OperationalError`) and leaves no principal or membership | `IQ::test_a_backend_killed_while_waiting_*` |
+| Tenant isolation: a grant in A writes nothing in B; B's admin is refused in A and neither tenant changes; an unknown tenant leaves an existing principal unchanged | `IQ::test_a_grant_in_one_tenant_writes_nothing_in_another`, `IQ::test_an_unknown_tenant_leaves_*` |
+| Issuer and subject values the use case accepts are stored (astral at 255 code points, U+2028, U+2029, U+FFF9, U+200B) | `IQ::test_a_subject_the_use_case_accepts_is_stored` (7) |
+| `--revoke` of a human never seen exits 0 and records nothing; the row it creates has no flag | `IQ::test_revoking_a_human_never_seen_*` |
+| Races: both roles granted by 24 threads give one principal, one membership with both flags, one audit row per role; 24 threads into two tenants give one winner, 12 `MembershipInOtherTenantError`, nothing in the loser tenant; 24 set/revoke give one event and one counter increment per change, alternating; `grant-role` racing `set-platform-admin` on a new human makes exactly two changes | `CQ::test_concurrent_*` (3), `CQ::test_grant_role_and_set_platform_admin_racing_*` |
+
+**CLI reconciliation.** `CQ` runs `RECONCILIATION_SQL` (in that file) after every race over the
+subjects the test used and fails on any row: one principal per `(issuer, subject)`, at most one
+membership, exactly one `membership.role_granted` per set role flag, every grant row about that
+membership in its own tenant with actor `operator`, no actor ID and metadata keys exactly
+`human_principal_id` and `role`; `platform_admin` equals granted minus revoked events; no
+platform-admin event has request or credential columns.
+`CQ::test_reconciliation_detects_a_flag_without_its_event` proves the query reports a forged flag
+and a role flag with no audit row.
+
+Mutation proof (M1-17 QA). Each mutant was applied to a copy-checked file with the editor, the
+listed suites were run, and the file was restored with the editor; SHA-256 after restore equal
+to before (`grant_role.py` `ddd3970d…3e406a83`, `set_platform_admin.py` `a2cf6882…780e3047`).
+
+| Mutant | Unit + `SQ` failures | Docker failures |
+| --- | --- | --- |
+| A: `GrantRole` "already held" check disabled | 4 | `I` 4 |
+| B: `GrantRole` audit insert removed | 9 | `I` 5 |
+| C: `GrantRole` other-tenant check removed | 3 | `CQ` 1 |
+| D: `SetPlatformAdmin` "already set" check disabled | 4 | `CQ` 2 |
+| E: `SetPlatformAdmin` security-event insert removed | 6 | `CQ` 2 failed + 1 reconciliation error |
+
 ### Known defects held as strict xfails
 
 A strict xfail documents a defect that is not fixed yet. It fails the run (XPASS) as soon as
@@ -325,6 +382,7 @@ the defect is fixed, so the marker must then be removed. Current list:
 | `tests/integration/test_security_events_qa.py::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4) | QA-M1-18-1 (Low): `SecurityEventRecord` accepts NUL in `human_issuer` / `human_subject` and lone surrogates in `human_subject` / `request_path`; psycopg refuses NUL (`DataError`) and cannot encode a surrogate (`UnicodeEncodeError`), so the insert fails instead of the record |
 | `tests/security/test_security_events_qa.py::test_identifier_and_reason_columns_are_type_checked` (6), `tests/integration/test_security_events_qa.py::test_a_presented_credential_in_credential_id_never_reaches_the_driver` | QA-M1-18-2 (Low): `id`, `credential_id` and `reason` are not type-checked; a `str` (including a whole presented credential), a `Secret`, or a plain-`str` reason is accepted. A presented credential as `credential_id` reaches PostgreSQL, whose error (`invalid input syntax for type uuid: "agp_…_<secret>"`) and SQLAlchemy's `[parameters: …]` quote it |
 | `tests/security/test_security_events_qa.py::test_no_audit_action_accepts_a_tenantless_failure_reason` (4) | QA-M1-18-3 (Low): only `auth.rejected` checks its `reason`; `access.denied` accepts `unknown_credential`, `secret_mismatch`, `secret_unverifiable`, `malformed_credential` |
+| `tests/security/test_admin_cli_attacks.py::test_a_database_error_never_logs_the_issuer_or_subject` (3), `tests/integration/test_admin_cli_qa.py::test_a_refused_security_event_write_does_not_log_the_issuer_or_subject` | QA-M1-17-1 (Low): on a database error the admin CLI calls `logger.exception`, and SQLAlchemy's exception text carries `[parameters: …]`, so the issuer and subject bound to the principal upsert, the principal lock, or the security-event insert are written to the JSON log on stderr. The CLI's own result line names only the error type. Fix: `hide_parameters=True` on the application engine (also closes the driver-text half of QA-M1-18-2), or log only the exception type |
 | `tests/security/test_security_events_qa.py::test_a_presented_credential_is_refused_as_a_correlation_id` | QA-M1-18-4 (Low, spec conflict): the API correlation-ID pattern contains `_` and `-`, so a whole `agp_<id>_<secret>` sent as `X-Correlation-ID` is accepted and would be stored on every security-event and audit row of the request, against API_SPEC §9 |
 
 Fixed and now asserted normally:

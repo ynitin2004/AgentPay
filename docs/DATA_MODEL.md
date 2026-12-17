@@ -831,6 +831,9 @@ one transaction — `INSERT human_principals ... ON CONFLICT (issuer, subject) D
 ON CONFLICT (human_principal_id) DO NOTHING`; `SELECT ... FOR UPDATE` the membership; member of
 another tenant → rollback, non-zero exit, no change; role already set → commit, no audit;
 else `UPDATE` the flag and `INSERT audit_events (membership.role_granted, actor_type operator)`.
+A membership the `INSERT` just created already carries the role (`tenant_memberships_has_role`
+requires one), so that insert is the grant and is audited the same way; the "role already set"
+no-op applies only to a membership that existed before the run.
 Idempotent: re-running changes nothing.
 
 `set-platform-admin --issuer <iss> --subject <sub> [--revoke]` (ADR-065): upsert and lock the principal as above; `--revoke` clears the flag and records `platform_admin_revoked`;

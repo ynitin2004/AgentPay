@@ -1,8 +1,10 @@
 """Repository protocols for the identity tables (DATA_MODEL §3, §14).
 
 Every tenant-owned method takes ``tenant_id``, except the two ``find_for_authentication``
-methods, which are how the tenant is learned (DATA_MODEL §9.6, §9.7). Methods named ``lock*``
-take ``SELECT ... FOR UPDATE`` row locks, in the order agents -> credentials (ADR-063).
+methods, which are how the tenant is learned (DATA_MODEL §9.6, §9.7), and the admin CLI's
+``TenantMembershipRepository.lock_for_principal`` (§9.10). Methods named ``lock*`` take
+``SELECT ... FOR UPDATE`` row locks, in the order human principals -> memberships and
+agents -> credentials (ADR-063, DATA_MODEL §10).
 Conditional updates return whether a row changed, so a stale caller sees ``False`` instead of a
 silent success.
 """
@@ -17,6 +19,7 @@ from typing import Protocol
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
+from agentpay.identity.principals import Role
 from agentpay.identity.scopes import Scope
 
 
@@ -173,11 +176,68 @@ class HumanAuthorityRow:
     approver: bool
 
 
+@dataclass(frozen=True, slots=True)
+class TenantMembershipRow:
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    human_principal_id: uuid.UUID
+    tenant_admin: bool
+    approver: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class TenantRepository(Protocol):
+    def exists(self, tenant_id: uuid.UUID) -> bool:
+        """Whether the tenant exists. Unlocked: nothing deletes a tenant (DATA_MODEL §4)."""
+        ...
+
+
 class HumanPrincipalRepository(Protocol):
     def find_for_authentication(self, issuer: str, subject: str) -> HumanAuthorityRow | None:
         """The principal by ``(issuer, subject)`` left-joined to its membership, unlocked and
         not tenant-filtered: the other read that learns the tenant (DATA_MODEL §9.7).
         ``None`` when the pair has no row."""
+        ...
+
+    def add_if_absent(self, principal: HumanPrincipalRow) -> None:
+        """``INSERT ... ON CONFLICT (issuer, subject) DO NOTHING`` (admin CLI, DATA_MODEL §9.10).
+
+        Waits on a concurrent uncommitted insert of the same pair, then does nothing if it
+        committed, so two concurrent runs end with one row."""
+        ...
+
+    def lock(self, issuer: str, subject: str) -> HumanPrincipalRow | None:
+        """``SELECT ... FOR UPDATE`` the principal by ``(issuer, subject)``. First in the
+        identity lock order (DATA_MODEL §10)."""
+        ...
+
+    def set_platform_admin(
+        self, human_principal_id: uuid.UUID, platform_admin: bool, now: datetime
+    ) -> bool:
+        """Set the flag and ``updated_at`` if the flag is not already ``platform_admin``."""
+        ...
+
+
+class TenantMembershipRepository(Protocol):
+    """Written only by the admin CLI in M1 (DATA_MODEL §9.10). ``lock_for_principal`` is not
+    tenant-filtered on purpose: a human has at most one membership (ID-8), and the CLI must
+    see one in another tenant to refuse the grant."""
+
+    def add_if_absent(self, membership: TenantMembershipRow) -> bool:
+        """``INSERT ... ON CONFLICT (human_principal_id) DO NOTHING``; ``True`` if inserted.
+        The row must carry at least one role (``tenant_memberships_has_role``)."""
+        ...
+
+    def lock_for_principal(self, human_principal_id: uuid.UUID) -> TenantMembershipRow | None:
+        """``SELECT ... FOR UPDATE`` the principal's membership, in any tenant."""
+        ...
+
+    def grant(
+        self, tenant_id: uuid.UUID, membership_id: uuid.UUID, role: Role, now: datetime
+    ) -> bool:
+        """Set the role's flag and ``updated_at`` if the flag is not already set. Role flags
+        only go from ``false`` to ``true`` in M1 (DATA_MODEL §8.3)."""
         ...
 
 
