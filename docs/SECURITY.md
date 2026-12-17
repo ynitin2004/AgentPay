@@ -99,8 +99,13 @@ ADR numbers refer to `DECISIONS.md`.
     (`min(32, CPU + 4)`), and a hung database cannot keep them open past libpq's 2 s floor
     (`tests/security/test_readiness_login_bounds.py`), but a probe flood still costs database
     connections and authentication work. Expose `/readyz` only to the orchestrator (M9).
-  - `/readyz` does not yet check the migration head (M1-12 acceptance item open; strict xfail
-    `tests/integration/test_readiness.py::test_an_unmigrated_database_makes_readyz_503`).
+  - `/readyz` checks the stored schema revision (ADR-071, built in M1-25, QA-verified
+    2026-12-17): `agentpay_app` holds SELECT only on `public.alembic_version` (no grant option,
+    no lock above ACCESS SHARE, no write); a behind, unmigrated, empty, duplicated, NULL, or
+    unreadable version table is `503`. Residual risk by design: any single revision string the
+    code does not know, including near-misses such as `''`, a padded or upper-cased head, is
+    "ahead" and reports ready with only the WARNING `readiness.schema_revision_unrecognised`
+    (observation M1-25-O1 in `docs/TESTING.md`).
 - M1-04 QA open defects, each a strict xfail listed in `docs/TESTING.md` §4:
   - QA-M1-04-1 (High): fixed for the API process by M1-05 and verified by QA (2026-12-17,
     strict xfail removed; process-level test added). The CLI part follows with M1-17, which

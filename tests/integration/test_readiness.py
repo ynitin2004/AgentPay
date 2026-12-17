@@ -196,20 +196,26 @@ def test_a_failed_login_logs_neither_password_nor_driver_message(
         assert "password authentication failed" not in rendered
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "M1-12 open: the migration-head check is not built. agentpay_app has no SELECT on "
-        "public.alembic_version (ADR-054, DATA_MODEL §4), so it needs a design decision first."
-    ),
-)
 def test_an_unmigrated_database_makes_readyz_503(
-    postgres: PostgresInstance, client_for: ClientFactory, fresh_database: str
+    postgres: PostgresInstance,
+    client_for: ClientFactory,
+    fresh_database: str,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     # Bootstrapped (the application role can log in) but `alembic upgrade` never ran.
+    # Strict xfail until M1-25 (ADR-071); the error type proves the login succeeded and the
+    # revision read is what failed, not the login.
     settings = _settings(postgres, postgres_db=fresh_database)
 
-    _assert_only_postgres_unavailable(client_for(settings, {"postgres"}).get("/readyz"))
+    with caplog.at_level(logging.DEBUG):
+        response = client_for(settings, {"postgres"}).get("/readyz")
+
+    _assert_only_postgres_unavailable(response)
+    assert [
+        getattr(r, "error_type", None)
+        for r in caplog.records
+        if r.getMessage() == "readiness.dependency_unreachable"
+    ] == ["UndefinedTable"]
 
 
 # --- ADR-071 / M1-25: the stored schema revision -------------------------------------------

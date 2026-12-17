@@ -140,7 +140,7 @@ writing); set it locally when you are running a gate:
 | A database created after bootstrap gets PUBLIC's defaults (CONNECT, TEMPORARY) until bootstrap is re-run, which removes them | `test_db_roles.py::test_a_database_created_after_bootstrap_is_closed_by_re_running_it` |
 | Bootstrap is idempotent and refuses to run without passwords | `test_harness.py` |
 | `/readyz`: a live PostgreSQL is reachable; closed ports give 503 problem+json naming exactly them, without addresses or credentials | `test_readiness.py` |
-| `/readyz` logs in as `agentpay_app` (M1-12): a wrong, missing, or migrator password, or a database the role may not connect to, gives 503 naming `postgres`; the failure log line holds neither password nor driver message. Open (strict xfail): an unmigrated database still reports ready, because the migration-head check is not built. QA additions (role changed under a running API, no session left open): see "M1 request-size limit (M1-11) and readiness login (M1-12)" below | `test_readiness.py::test_a_wrong_application_password_makes_readyz_503`, `...::test_a_database_the_application_role_may_not_connect_to_makes_readyz_503`, `...::test_a_failed_login_logs_neither_password_nor_driver_message`, `...::test_an_unmigrated_database_makes_readyz_503` (xfail), `test_readiness_qa.py` |
+| `/readyz` logs in as `agentpay_app` (M1-12): a wrong, missing, or migrator password, or a database the role may not connect to, gives 503 naming `postgres`; the failure log line holds neither password nor driver message. An unmigrated or behind database is 503 and a database ahead of the code is ready with a WARNING (ADR-071, M1-25; QA suite `test_readiness_schema_qa.py`). QA additions (role changed under a running API, no session left open): see "M1 request-size limit (M1-11) and readiness login (M1-12)" below | `test_readiness.py::test_a_wrong_application_password_makes_readyz_503`, `...::test_a_database_the_application_role_may_not_connect_to_makes_readyz_503`, `...::test_a_failed_login_logs_neither_password_nor_driver_message`, `...::test_an_unmigrated_database_makes_readyz_503`, `test_readiness_qa.py`, `test_readiness_schema_qa.py` |
 
 Redis and Redpanda containers are not started: their readiness is TCP-only, so a closed port
 covers the failure outcome. They join the harness when a feature uses a real client (rate
@@ -476,7 +476,7 @@ listener that accepts and never answers, no Docker); `R` = `tests/integration/te
 | A fresh login per probe: no `agentpay-readiness` session remains in `pg_stat_activity` after 25 sequential or 60 concurrent probes | `RQ::test_the_probe_holds_no_session_between_probes`, `RQ::test_many_concurrent_probes_leave_no_session_behind` |
 | A database that accepts TCP and never answers, and an unroutable host (192.0.2.1), give 503 within the probe timeout + 1 s; 20 repeated probes never hold 20 logins at once and none is left open 5 s later (libpq's 2 s floor ends them) | `SR::test_a_database_that_never_answers_*`, `SR::test_an_unroutable_host_*`, `SR::test_repeated_probes_against_a_hung_database_do_not_pile_up_logins` |
 | No password, driver message, address, or port in the response or any log record | `R::test_a_failed_login_logs_neither_*`, `R::test_readiness_failure_body_leaks_*`, `SR::test_a_failed_login_puts_no_password_or_address_*` |
-| Unmigrated database → 503 | **Not met**: `R::test_an_unmigrated_database_makes_readyz_503` (strict xfail; migration-head check awaits an architect decision, `alembic_version` is not readable by `agentpay_app`) |
+| Unmigrated database → 503 | **Met** (M1-25, ADR-071, QA 2026-12-17): `R::test_an_unmigrated_database_makes_readyz_503` (strict xfail removed; asserts the failure is `UndefinedTable`, so the login succeeded and the revision read failed) |
 
 Mutation proof (M1-11/M1-12 QA, 2026-12-17, uncommitted tree on `4fd0797`). Each file was
 copied first, mutated with the editor, restored with the editor, and compared with the copy
@@ -491,6 +491,40 @@ copied first, mutated with the editor, restored with the editor, and compared wi
 | E: whole body buffered, size checked only at the end | none | `SO` (4): stop-reading, 1-byte chunks, memory bound, wire trickle |
 | F: libpq `connect_timeout` × 30 | none | `SR::test_repeated_probes_*` (20 logins open at once) |
 | G: one held connection reused across probes (a pool of one) | `R` not run against it | `RQ` (5) |
+
+### M1 readiness schema-revision check (M1-25, ADR-071)
+
+`R` = `tests/integration/test_readiness.py`, `DR` = `tests/integration/test_db_roles.py`,
+`US` = `tests/unit/test_schema_revision.py`, `UR` = `tests/unit/test_readiness_schema_revision.py`
+(developer); `SQ` = `tests/integration/test_readiness_schema_qa.py` (QA, Docker).
+
+| Guarantee | Test |
+| --- | --- |
+| Acceptance (M1-25): the former strict xfail passes | `R::test_an_unmigrated_database_makes_readyz_503` |
+| `agentpay_app`'s only ACL entry on `public.alembic_version` is SELECT without grant option; no PUBLIC entry, no column grant; owner `agentpay_migrator` | `SQ::test_the_version_table_acl_at_head_*`, `DR::test_application_role_holds_only_select_*` |
+| No entry before `343bce3dc788` (every earlier revision); downgrade removes exactly the grant and re-upgrade restores it, twice | `SQ::test_before_the_readiness_revision_*` (4), `SQ::test_downgrade_and_re_upgrade_*`, `DR::test_the_version_table_grant_exists_only_from_its_revision_on` |
+| The app role cannot write, lock above ACCESS SHARE, `FOR SHARE/KEY SHARE/NO KEY UPDATE`, upsert, MERGE, COPY, re-grant, re-own, comment, index, cluster, reindex or VACUUM FULL the table; its ACCESS SHARE does not block Alembic's row update | `SQ::test_the_app_role_can_take_no_lock_*` (17), `SQ::test_the_app_role_cannot_copy_*`, `SQ::test_a_grant_by_the_app_role_*`, `SQ::test_vacuum_full_*`, `SQ::test_the_app_role_may_hold_only_access_share_*`, `DR::test_application_role_cannot_change_*` |
+| `/readyz` 503 for: no table, a real migration to each earlier revision, downgrade to the previous revision or base (200 again after upgrade), a revoked grant, a table recreated outside Alembic, NULL, 0 rows, 2–50 rows; nothing about SQL, revisions or passwords in body or logs | `R::test_a_bootstrapped_*`, `R::test_a_database_one_revision_behind_*`, `R::test_a_stored_revision_rewritten_*` (4), `R::test_a_version_table_without_exactly_one_row_*` (2), `SQ::test_a_database_really_migrated_*` (4), `SQ::test_a_database_downgraded_*` (2), `SQ::test_a_revoked_grant_*`, `SQ::test_a_version_table_recreated_*`, `SQ::test_a_null_stored_revision_*`, `SQ::test_several_rows_*` (4) |
+| Unknown revision: 200, one WARNING per probe carrying the value as a field (3 sequential, 60 concurrent probes); head logs no warning over 10 probes | `R::test_a_database_ahead_*`, `SQ::test_an_unknown_stored_revision_*` (6), `SQ::test_many_concurrent_probes_against_an_unknown_*`, `SQ::test_the_expected_revision_logs_no_warning_*` |
+| A wrong password is 503 (`OperationalError`) before any revision is read, whatever the schema state | `SQ::test_a_wrong_password_is_503_before_any_revision_is_read` (3) |
+| A read blocked by ACCESS EXCLUSIVE is cancelled by the server (`QueryCanceled`, 0.9–4 s at a 1 s timeout) even with no `asyncio.wait_for`, and even if `ALTER ROLE … IN DATABASE` or `ALTER DATABASE` set `statement_timeout = 0`; 40 concurrent probes all 503 with no session left while the lock is still held; an uncommitted Alembic row update neither blocks nor changes the probe | `R::test_a_blocked_revision_read_*`, `SQ::test_the_blocked_revision_read_itself_*`, `SQ::test_a_server_side_statement_timeout_of_zero_*` (2), `SQ::test_many_concurrent_probes_against_a_locked_table_*`, `SQ::test_a_migration_holding_an_uncommitted_*` |
+| `KNOWN_SCHEMA_REVISIONS` equals the script chain | `US::test_known_revisions_equal_*`, `US::test_expected_revision_is_the_single_script_head`. Proven by copying a dummy revision into `migrations/versions/` (chained after head, and as a second head after `4f0ffc4a5b5a`): 2 failed each time; file removed |
+
+Mutation proof (M1-25 QA, 2026-12-17, tree `c8f5fcc`; files copied to the scratchpad, mutated and
+restored with the editor, SHA-256 and `cmp` identical afterwards):
+
+| Mutation | Failed (developer tests) | Failed (QA tests) |
+| --- | --- | --- |
+| M1: an earlier known revision classed as unknown (ready) | `US`+`UR` (7), `R::test_a_stored_revision_rewritten_*` (4) | none: today every earlier revision predates the grant, so `SQ` meets `InsufficientPrivilege` first |
+| M2: an unknown revision classed as behind (503) | `US`+`UR` (6) | `SQ` (7): every unknown-revision case |
+| M3: `statement_timeout` removed from the login options | `R::test_a_blocked_revision_read_*` (1) | `SQ::test_the_blocked_revision_read_itself_*`, `SQ::test_a_server_side_statement_timeout_of_zero_*` (2). These hang without the bound; QA ended the waiting backends with `pg_terminate_backend` to finish the run, which also rescued `SQ::test_many_concurrent_probes_against_a_locked_table_*`, so that test's result under M3 is not evidence |
+
+Observation M1-25-O1 (not a defect against ADR-071): any single string not in
+`KNOWN_SCHEMA_REVISIONS` is "ahead" and ready, including `''`, `' ' + head`, the head in upper
+case, and a value with a newline. ADR-071 says exactly this; `SQ::test_an_unknown_stored_revision_*`
+pins it, so a decision to treat malformed IDs as invalid changes those parameters deliberately.
+Observation M1-25-O2: `scripts/verify_db_roles.py` checks UPDATE denial and SELECT on the version
+table but not INSERT, DELETE or TRUNCATE denial; `DR` and `SQ` cover them.
 
 ### Known defects held as strict xfails
 
