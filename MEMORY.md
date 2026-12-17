@@ -17,15 +17,32 @@ Date every environment fact. Delete entries that stop being true; do not append 
 - **Sibling projects in the same portfolio:** LedgerGuard, ReconPilot. AgentPay reuses
   LedgerGuard's stack choices but shares no code with either.
 
-## Current state (2026-12-16)
+## Current state (2026-12-17)
 
-- **Milestone:** M0 in progress.
-- **Done:** read-only assessment; environment inventory; governance files
-  (`AGENTS.md`, `MEMORY.md`, `DECISIONS.md`, `WORKFLOWS.md`, `STANDARDS.md`,
-  `SKILLS_MCP_AUDIT.md`, `AGENT_ROLES.md`, `.claude/agents/*`, `references/`, `docs/TASKS.md`);
-- **Not done:** no source code, no Compose file, no Makefile, no migrations, no tests, no CI.
-  The repository on GitHub is public: never commit local paths, account details, or secrets.
-- **Next:** `docs/TASKS.md` → M0-05 onward.
+- **Milestone:** M0 complete locally on branch `m0/foundation`; waiting for the first CI run on GitHub
+  (M0-11 check). Report: `docs/reports/M0.md`. `main` holds only the governance scaffold.
+- **Exists:** governance files and five subagents; `docs/PRD.md`, `ARCHITECTURE.md`, `FAILURE_MATRIX.md`,
+  `SECURITY.md`, `TESTING.md`; API skeleton (`/healthz`, `/readyz`, problem+json, JSON logs with
+  redaction, correlation IDs); Compose stack and Makefile; Alembic baseline (revision `cc84b7d51d61`,
+  schema `agentpay`, roles `agentpay_migrator` / `agentpay_app`, ADR-054); CI workflow (ADR-055);
+  Testcontainers integration harness. Suite: 188 passed, 8 strict xfails (D2a/D2b, task M1-15).
+- **No business tables exist yet.** M1 starts with identity.
+- **Before M1 starts:** answer the M1 rows in `DECISIONS.md` → "Open questions" (Q1/G9, Q2, G12).
+- The repository on GitHub is public: never commit local paths, account details, or secrets.
+
+## Local stack (checked 2026-12-17)
+
+- Compose project `agentpay` (`compose.yaml` at the root); volumes `agentpay_postgres-data`, `agentpay_redpanda-data`.
+- Images: `postgres:16.14-alpine`, `redis:7.4.12-alpine`, `redpandadata/redpanda:v26.3.2`, API on `python:3.12.16-slim`.
+- Memory limits: postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (`--memory=1G --smp=1`), api 512 MiB.
+- Host ports, all on 127.0.0.1: **API 8080**, Postgres 5432, **Redis 6380**, Redpanda 9092.
+  8000 and 6379 are taken on the development machine by other local projects (another
+  uvicorn process and the LedgerGuard Redis). A host-run API pointed at 6379 would report ready falsely.
+- Other projects' containers (LedgerGuard, about 2.5 GiB) run on the same Docker host. Only touch `agentpay-*`.
+- Postgres roles are created by an init script, which runs only on an empty volume. After changing
+  `infra/postgres/bootstrap-roles.sh`, re-run it standalone or `docker compose down -v` (deletes local data).
+- Integration tests need Docker; set `AGENTPAY_TEST_REQUIRE_DOCKER=1` so a missing daemon errors instead of skipping.
+- `Settings` reads `.env` (environment variables win). Test fixtures isolate from it.
 
 ## Assessment findings (2026-12-16)
 

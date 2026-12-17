@@ -1,0 +1,89 @@
+# SECURITY.md — Threat model and controls
+
+> **Ownership:** written by `architect` in M0 (task M0-07). From M1 onward `qa` owns this file
+> (`AGENT_ROLES.md`): QA adds rows, links tests as they are written, and records results.
+
+Source: plan §9 (threats and controls), A1–A2, A14–A16, A21–A23, §8 (tool boundary).
+Architecture and trust boundaries: `docs/ARCHITECTURE.md` §5. Failure and race cases:
+`docs/FAILURE_MATRIX.md`. OWASP API Security Top 10 (2023) mapping: `STANDARDS.md` §2.
+It is kept there and not copied here.
+
+**Status: skeleton.** The first tests exist (M0-12): the database role split
+(`tests/integration/test_db_roles.py`) and log redaction (`tests/security/test_log_redaction.py`,
+with known gaps held as strict xfails) and readiness fail-closed (`tests/security/test_readiness_fail_closed.py`). "planned: ..." is the intended test file,
+not evidence that a control works. A control counts as verified only when its test has been
+run and the command and result are recorded (`AGENTS.md` rule 6).
+
+This is a simulation. There is no real money, card data, bank credential, or payment token to
+protect. The assets below are the simulated authority to spend and the integrity of its record.
+
+## Assets
+
+| ID | Asset | Why it matters |
+| --- | --- | --- |
+| A-1 | Agent machine credentials | Whoever holds one can request purchases as that agent |
+| A-2 | Human approver identity and session | Approves purchases above the threshold |
+| A-3 | Policy versions | Define what an agent may buy |
+| A-4 | Budget buckets and reservations | The spending limit itself |
+| A-5 | One-time authorization grants | Turn an approved request into an execution |
+| A-6 | Execution results | The durable record of what was "bought" |
+| A-7 | Audit trail | Evidence of who did what |
+| A-8 | Tenant data in general | Isolation between tenants |
+| A-9 | Server secrets: credential pepper, grant hashing key, DB roles, signing keys | Compromise defeats the hashing and auth controls |
+
+## Threat model
+
+One row per plan §9 threat. Where a plan bullet names several threats, it is split into rows.
+ADR numbers refer to `DECISIONS.md`.
+
+| ID | Threat | Asset | Control | ADR | Milestone | Test planned |
+| --- | --- | --- | --- | --- | --- | --- |
+| T-01 | Stolen or leaked agent credential | A-1, A-4 | High-entropy opaque credential; only a keyed hash with server-side pepper stored; shown once; expiry, revocation, scopes, last-used; never logged. Damage bounded by scopes, policy, budget, and human approval above the threshold | 014, 015 | M1 | planned: `tests/security/test_credential_lifecycle.py` (expired, revoked, rotated, wrong scope) |
+| T-02 | Credential rotation or revocation race | A-1 | Rotation and revocation are single transactions; the verifier reads credential status from PostgreSQL on each request; no window where both old and new credentials fail open | 015 | M1 | planned: `tests/security/test_rotation_revocation_race.py` |
+| T-03 | Cross-tenant read or write | A-8 | `tenant_id` from the authenticated principal only; body `tenant_id` / `agent_id` never trusted; every repository call takes `tenant_id`; misses return not-found | 014, 016 | M1, then every milestone for its own endpoints | planned: `tests/security/test_cross_tenant_access.py` |
+| T-04 | Cross-tenant approval | A-2, A-4 | Approver's tenant and role verified against the purchase request's tenant under the row lock | 016, 035 | M4 | planned: `tests/security/test_cross_tenant_approval.py` |
+| T-05 | Cross-tenant event leakage | A-8 | Every event carries `tenant_id`; consumers scope effects by it; no external subscriber before webhooks, which are per tenant | 016, 038 | M6 (M8 if webhooks) | planned: `tests/security/test_event_tenant_scoping.py` |
+| T-06 | Agent scope escalation | A-1, A-3 | Scopes checked per endpoint; agents cannot call approval, policy administration, credential administration, or internal endpoints; grant issuance only when backend preconditions pass | 015, 035 | M1 (scopes), M4 (human endpoints) | planned: `tests/security/test_scope_enforcement.py` |
+| T-07 | Confused deputy: the trusted tool adapter performs an action the LLM should not reach | A-1, A-3 | Adapter exposes only `create_purchase_request`, `get_purchase_status`, `list_agent_allowed_merchants`; its credential carries only the scopes those need; every call is re-validated by the API | 036 | M8 | planned: `tests/security/test_tool_adapter_boundary.py` |
+| T-08 | Prompt injection in the user's request | A-3, A-4 | The LLM has no tool that changes policy, approves, or executes; output parsed into a strict schema; the server re-validates amount, currency, merchant, and lengths | 008, 036 | M8 | planned: `tests/security/test_prompt_injection_user_text.py` |
+| T-09 | Prompt injection in merchant descriptions | A-3, A-4 | Same as T-08; merchant descriptions are data, never instructions; `list_agent_allowed_merchants` is read-only and policy-filtered | 036 | M8 | planned: `tests/security/test_prompt_injection_merchant_text.py` |
+| T-10 | Malicious tool arguments and schema abuse | A-4, A-8 | Server-side validation: positive integer `amount_minor`, supported `currency`, merchant ID format, length limits, unknown fields rejected; clients cannot set `status`, `tenant_id`, `agent_id` | 017, 036 | M2 (API), M8 (tool schemas) | planned: `tests/security/test_purchase_schema_abuse.py` |
+| T-11 | Concurrent overspending / reservation races | A-4 | Bucket row `SELECT ... FOR UPDATE`; counters and reservation in one transaction; check constraints; Redis not involved | 021, 022 | M3 | planned: `tests/concurrency/test_budget_100_concurrent.py` |
+| T-12 | Idempotency key reused with an altered payload | A-4 | Key scoped to `(tenant, agent, operation, key)`; canonical request hash; different hash → 409; unique constraint resolves races | 023 | M2 | planned: `tests/concurrency/test_idempotency_conflict.py` |
+| T-13 | Approval impersonation | A-2 | Human tokens verified by a separate verifier; agent credentials rejected on every human endpoint; client role claims never trusted alone | 009, 035 | M4 (M7 for the console) | planned: `tests/security/test_approval_impersonation.py` |
+| T-14 | Self-approval by an agent (directly or via the LLM) | A-2, A-4 | Same as T-13; no approval tool exists in the agent runtime | 035, 036 | M4, M8 | planned: `tests/security/test_agent_cannot_approve.py` |
+| T-15 | Policy update while approval is pending | A-3, A-4 | Purchases store the policy version and snapshot; approval re-evaluates current policy; stale approvals are never honoured | 026, 027 | M4 | planned: `tests/failure/test_policy_change_while_pending.py` |
+| T-16 | Grant theft or leakage | A-5 | ≥256-bit random grant; only a hash stored; raw grant returned once to the trusted execution adapter; never logged or put in spans; bound to tenant, agent, purchase, merchant, amount, currency; usable only with the bound agent's credential | 029 | M5 | planned: `tests/security/test_grant_binding.py` |
+| T-17 | Grant replay | A-5, A-6 | One-time claim `ISSUED → CLAIMED`; a claimed grant cannot start a second execution; retries must use the original execution key | 029, 030 | M5 | planned: `tests/security/test_grant_replay.py` |
+| T-18 | Use of an expired grant | A-5 | Expiry checked in the same conditional update as the claim | 029 | M5 | planned: `tests/failure/test_grant_expiry_vs_execute.py` |
+| T-19 | Concurrent grant consumption | A-5, A-6 | Conditional claim; one `execution_id`; one simulator effect | 029, 030 | M5 | planned: `tests/concurrency/test_grant_concurrent_consume.py` |
+| T-20 | Simulator retry and duplicate execution | A-4, A-6 | Durable `execution_id`; simulator dedupes on it; fenced settlement; no network call inside a transaction | 030, 031, 032 | M5 | planned: `tests/failure/test_worker_crash_after_simulator_success.py` |
+| T-21 | Forged or replayed event messages | A-6, A-8 | Broker reachable only on the internal network; consumers validate schema and version; dedupe by `event_id`; effects guarded by state transitions, so a replayed event cannot repeat an effect. Residual risk: no broker authentication in MVP | 005, 038 | M6 | planned: `tests/security/test_forged_event_rejected.py` |
+| T-22 | Forged or replayed webhook messages | A-6 | Only if webhooks are built: signature, timestamp, replay window | decision in M8-05 | M8 (conditional) | planned: `tests/security/test_webhook_signature_replay.py` |
+| T-23 | Rate-limit bypass | A-1, A-4 | Limits keyed by the authenticated principal, not by headers the client controls; fail closed on sensitive endpoints when Redis is down | 034 | M6 | planned: `tests/security/test_rate_limit.py` |
+| T-24 | Oversized payloads and unbounded lists | Service availability | Request-size limits; pagination caps. No task in `docs/TASKS.md` builds the size limit yet (`docs/ARCHITECTURE.md` gap G13) | — | M1 (proposed) | planned: `tests/security/test_oversized_payload.py` |
+| T-25 | Sensitive log or trace leakage | A-1, A-2, A-5 | Redaction of credentials, grants, human tokens, and prompt content in logs, spans, and error bodies; log-capture test after a full flow | 015 | M1 (credentials), M5 (grants), M6 (spans) | `tests/security/test_log_redaction.py` (formatter level, M0-12). Fixed (M0 QA re-verification): `agent_credential`, `access_token`, `refresh_token`, `raw_grant`, `bearer_token` are redacted. Open defects (strict xfails): camelCase spellings of multi-word fragments (`privateKey`, `databaseUrl`, ...) and 32-hex secrets under `grant_id` / `credential_id` are logged. Free-text messages and exception tracebacks are not redacted. Full-flow log capture still planned |
+| T-26 | Secret exposure | A-9 | Secrets from environment or secret manager; `.env` never committed; gitleaks in CI; hosted secrets from SSM | 013, 046 | M0 (CI scan, `.gitignore`), M9 (hosted) | planned: CI secret-scan job (M0-11) |
+| T-27 | LLM sees secrets (A23) | A-1, A-5, A-9 | The trusted tool adapter holds credentials; model input never contains credentials, grants, DB credentials, or human tokens | 036 | M8 | planned: `tests/security/test_credential_not_in_model_input.py` |
+
+## Controls (plan §9)
+
+| Control | Threats | Milestone | Verified by |
+| --- | --- | --- | --- |
+| Machine and human identities are separate principals | T-06, T-13, T-14 | M1, M4 | planned: agent-on-human-endpoint tests |
+| Least-privilege scopes; tenant and resource ownership checked on every call | T-03, T-04, T-06 | M1 onward | planned: cross-tenant and scope suites |
+| Only hashes of credentials and grants stored; secrets in environment / secret manager | T-01, T-16, T-26 | M1, M5 | planned: hash-never-equals-raw tests; DB scan after a full flow |
+| Rate limits on sensitive endpoints; request-size limits | T-23, T-24 | M6 (rate limits), size limit unassigned | planned |
+| Redaction of secrets and sensitive values in logs and traces | T-25 | M1, M5, M6 | planned: log-capture test |
+| TLS in hosted environments; secure cookie and session settings for the console | T-13 | M9 (TLS), M7 (cookies) | planned |
+| Append-only audit: application role may insert and select, not update or delete; migrations use a separate privileged role | INV-8 | M0 (roles, M0-10), M1 (audit table grants) | `tests/integration/test_db_roles.py` (role split, M0-12). Fixed (M0 QA re-verification): neither role can connect to `postgres` or `template1` or has TEMPORARY on any database; a database created later is closed by re-running bootstrap (tested). Audit-table grants planned for M1 |
+| Fail closed if identity, policy, grant, or approval verification cannot complete | T-01, T-13, T-16 | M1, M4, M5 | planned: dependency-down tests per verifier |
+| Synthetic identifiers only; no real PAN, CVV, bank credentials, or payment tokens | — | All | Review; gitleaks |
+
+## Open items
+
+- `docs/ARCHITECTURE.md` gaps G7 (lost grant-issuance response), G9 (principal for tenant
+  creation and policy administration), G12 (audit for unauthenticated failures), and G13
+  (no task for request-size limits) have security consequences and are not yet decided.
+- T-21 residual risk: the MVP broker has no client authentication. Acceptable only while it is
+  reachable on the internal Compose network alone; revisit before hosting (M9).

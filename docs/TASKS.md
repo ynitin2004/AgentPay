@@ -22,15 +22,15 @@ MVP is M0–M6 and ends with tag `v0.1.0`. M7–M9 start only after that.
 | [x] M0-02 | CO | Governance files, five agent definitions, `references/`, this task list | Files exist; plan hash matches |
 | [x] M0-03 | USER | Decide ADR-044 (make), 045 (k6), 046 (quality tools), 047 (Python pin), 048 (git host/CI) | Statuses updated in `DECISIONS.md` |
 | [x] M0-04 | DEP | `git init`, `.gitignore` (including `.env`), `.python-version`, `pyproject.toml` with uv, dependency groups | `uv sync` succeeds on Python 3.12 |
-| [ ] M0-05 | ARC | `docs/ARCHITECTURE.md`: topology, module boundaries, request/approval/execution paths, diagram from plan §4 | Matches plan §4; reviewed against `references/agentpay_hld.png` |
-| [ ] M0-06 | DES | `docs/PRD.md`: product outcome, actors, MVP scope and deferred scope from plan §3 | Every MVP item in plan §3 appears |
-| [ ] M0-07 | ARC | `docs/FAILURE_MATRIX.md` skeleton from plan §10 failure list; `docs/SECURITY.md` threat list from plan §9 (QA owns it afterwards) | Every plan §9 threat and §10 failure has a row with milestone |
-| [ ] M0-08 | DEV | Repository skeleton for what M0 needs only: `apps/api` with `/healthz` and `/readyz`, settings, structured logging, problem+json error handler | Unit tests for health and error format pass |
-| [ ] M0-09 | DEP | Compose: PostgreSQL 16, Redis, Redpanda (memory capped), API; `Makefile` targets `up`, `down`, `test`, `check`, `migrate` | `make up` then `/readyz` reports all three dependencies reachable |
-| [ ] M0-10 | DEV | Alembic baseline (empty schema, separate migration role and application role) | `upgrade head` / `downgrade base` / `upgrade head` clean |
-| [ ] M0-11 | DEP | CI: lint, types, import boundaries, unit tests, migration check, secret scan, dependency audit | CI green on a PR |
-| [ ] M0-12 | QA | `docs/TESTING.md`: tiers, how to run, Testcontainers setup; one integration test proving the harness works | `make test` green from a clean clone |
-| [ ] M0-13 | CO | Milestone report `docs/reports/M0.md`; update `MEMORY.md` | Gate G3 |
+| [x] M0-05 | ARC | `docs/ARCHITECTURE.md`: topology, module boundaries, request/approval/execution paths, diagram from plan §4 | Matches plan §4; reviewed against `references/agentpay_hld.png` |
+| [x] M0-06 | DES | `docs/PRD.md`: product outcome, actors, MVP scope and deferred scope from plan §3 | Every MVP item in plan §3 appears |
+| [x] M0-07 | ARC | `docs/FAILURE_MATRIX.md` skeleton from plan §10 failure list; `docs/SECURITY.md` threat list from plan §9 (QA owns it afterwards) | Every plan §9 threat and §10 failure has a row with milestone |
+| [x] M0-08 | DEV | Repository skeleton for what M0 needs only: `apps/api` with `/healthz` and `/readyz`, settings, structured logging, problem+json error handler | Unit tests for health and error format pass |
+| [x] M0-09 | DEP | Compose: PostgreSQL 16, Redis, Redpanda (memory capped), API; `Makefile` targets `up`, `down`, `test`, `check`, `migrate` | `make up` then `/readyz` reports all three dependencies reachable |
+| [x] M0-10 | DEV | Alembic baseline (empty schema, separate migration role and application role) | `upgrade head` / `downgrade base` / `upgrade head` clean |
+| [~] M0-11 | DEP | CI: lint, types, import boundaries, unit tests, migration check, secret scan, dependency audit | CI green on a PR — workflow done and every step run locally; awaiting first push |
+| [x] M0-12 | QA | `docs/TESTING.md`: tiers, how to run, Testcontainers setup; one integration test proving the harness works | `make test` green from a clean clone |
+| [~] M0-13 | CO | Milestone report `docs/reports/M0.md`; update `MEMORY.md` | Gate G3 |
 
 ## M1 — Identity (week 2)
 
@@ -48,6 +48,11 @@ MVP is M0–M6 and ends with tag `v0.1.0`. M7–M9 start only after that.
 | [ ] M1-07 | QA | Security suite: expired, revoked, rotated, wrong scope, missing header, malformed, body-supplied `tenant_id`, cross-tenant read/write for every endpoint | All rejected; audit rows present |
 | [ ] M1-08 | QA | Log-capture test: no raw credential in logs or DB after a full flow | Passes |
 | [ ] M1-09 | QA | Rotation/revocation race test | One consistent outcome; no window where both old and new fail open |
+| [ ] M1-11 | DEV | Request-size limit on the API (G13) | Oversized payload returns 413 problem+json |
+| [ ] M1-12 | DEV | `/readyz` checks a real login as the application role and the migration head, not only TCP (M0 QA D8) | Wrong app password or unmigrated DB → 503 |
+| [ ] M1-13 | DEV | Redact secrets in exception text and tracebacks before logging (M0 QA D9) | Log-capture test with a secret inside an exception |
+| [ ] M1-14 | DEV | Baseline revokes PUBLIC EXECUTE on functions in schema `agentpay` by default (M0 QA D10) | Integration test: app role cannot execute a migrator function unless granted |
+| [ ] M1-15 | DEV | Finish log redaction before any credential is logged (M0 QA D2a/D2b): normalise camelCase keys; accept `grant_id`/`credential_id` only as canonical hyphenated UUIDs; narrow over-redaction (`authorization_status`, `grant_expires_at`, `prompt_tokens`) without leaking | The 8 strict xfails in `tests/security/test_log_redaction.py` pass and are unmarked |
 | [ ] M1-10 | CO | Milestone report | Gate G3 |
 
 ## M2 — Policies and purchase requests (weeks 3–4)
@@ -67,7 +72,7 @@ MVP is M0–M6 and ends with tag `v0.1.0`. M7–M9 start only after that.
 | [ ] M2-08 | DEV | List and detail endpoints, tenant-scoped, paginated | Integration tests |
 | [ ] M2-09 | QA | Decision-matrix integration tests: every hard-deny reason, threshold boundary values, expired policy, suspended agent | All pass |
 | [ ] M2-10 | QA | Concurrency tests 2 and 3 (plan §10): same key same payload → one request; same key different payload → 409 | Pass, asserted from the database |
-| [ ] M2-11 | DEV | Idempotency janitor (24 h) | Unit test with a fake clock |
+| [ ] M2-11 | DEV + DEP | Idempotency janitor (24 h); add the worker process to Compose (G14) | Unit test with a fake clock; janitor runs in the stack |
 | [ ] M2-12 | CO | Milestone report | Gate G3 |
 
 ## M3 — Budget reservation (week 5)
@@ -143,6 +148,7 @@ MVP is M0–M6 and ends with tag `v0.1.0`. M7–M9 start only after that.
 | [ ] M6-08 | QA | Failure-injection suite: Redpanda down, Redis down, publisher crash after produce, consumer crash after commit, restart with pending work, PostgreSQL rollback | Each row of `docs/FAILURE_MATRIX.md` has a passing test |
 | [ ] M6-09 | QA | Recovery drill: kill components mid-load, restart, run reconciliation | Zero unreconciled rows |
 | [ ] M6-10 | DEP | Benchmarks: hot path, reservation at several concurrency levels, duplicate storm, grant contention, outbox drain | `docs/BENCHMARK.md` with raw output |
+| [ ] M6-12 | DEP | Alert rules: outbox backlog age/count (A20), DLQ count, reconciliation mismatch (G13) | Rule fires in a drill |
 | [ ] M6-11 | CO + USER | Milestone report; gate G4; tag `v0.1.0` | User approves the tag |
 
 ---
@@ -185,6 +191,7 @@ MVP is M0–M6 and ends with tag `v0.1.0`. M7–M9 start only after that.
 | --- | --- | --- | --- |
 | [ ] M9-01 | USER | Approve AWS spend and the hosted target | Explicit go-ahead |
 | [ ] M9-02 | DEP | EC2 + Compose + Caddy TLS; secrets from SSM; hosted human auth | Smoke test of the synthetic flow |
+| [ ] M9-08 | DEP | Hosted hardening keyed on `environment`: disable `/docs` and `/openapi.json`, enforce TLS-only settings (M0 QA D6) | Hosted config test |
 | [ ] M9-03 | DEP | PostgreSQL backup and a restore drill that is actually run | Drill log committed |
 | [ ] M9-04 | DEP | Final benchmark run on documented hardware | `docs/BENCHMARK.md` final |
 | [ ] M9-05 | QA | Full gate G4 on the release commit; clean-clone run by following the README only | Passes |

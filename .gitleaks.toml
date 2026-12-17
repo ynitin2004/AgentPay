@@ -1,0 +1,16 @@
+# gitleaks configuration: the default rule set plus one allowlisted literal.
+#
+# `agentpay-local-only` is the fixed local-development PostgreSQL password (ADR-053/054). It
+# appears in compose.yaml, the Makefile, .env.example, and the CI workflow, and protects only
+# loopback-bound local containers and CI service containers. It is allowlisted as an exact
+# secret value; nothing else is, and no path is excluded.
+
+title = "AgentPay Gateway gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Local-only development password (ADR-053/054); not a secret"
+regexTarget = "secret"
+regexes = ['''^agentpay-local-only$''']

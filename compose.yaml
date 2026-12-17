@@ -1,0 +1,132 @@
+# AgentPay Gateway — local development stack.
+#
+#   docker compose up -d --build --wait     (or: make up)
+#   docker compose down                     (or: make down; named volumes are kept)
+#
+# LOCAL DEVELOPMENT ONLY. The PostgreSQL credentials below (superuser, migration role,
+# application role) default to fixed, non-secret local values (ADR-053; see .env.example). Never reuse them anywhere else. The hosted target (M9)
+# takes credentials from a secret manager, not from this file.
+#
+# Every published port binds to 127.0.0.1 only. Host ports can be changed with the
+# *_PUBLISHED_PORT variables (in a .env file next to this one, or in the shell).
+#
+# Memory limits (Docker on the development machine has about 7.6 GiB):
+#   postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (Seastar --memory 1G), api 512 MiB.
+
+name: agentpay
+
+services:
+  postgres:
+    image: postgres:16.14-alpine
+    environment:
+      # Superuser for local development only. infra/postgres/bootstrap-roles.sh uses it once,
+      # on an empty data directory, to create the migration role (agentpay_migrator) and the
+      # application role (agentpay_app). Alembic then runs as the migration role and the API
+      # connects as the application role; neither uses this superuser.
+      POSTGRES_USER: ${POSTGRES_USER:-agentpay}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentpay-local-only}
+      POSTGRES_DB: ${POSTGRES_DB:-agentpay}
+      AGENTPAY_POSTGRES_MIGRATION_PASSWORD: ${AGENTPAY_POSTGRES_MIGRATION_PASSWORD:-agentpay-local-only}
+      AGENTPAY_POSTGRES_APP_PASSWORD: ${AGENTPAY_POSTGRES_APP_PASSWORD:-agentpay-local-only}
+    ports:
+      - "127.0.0.1:${POSTGRES_PUBLISHED_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      # Init scripts run only when the data directory is empty. After changing the script,
+      # recreate the volume: docker compose down -v (this deletes local data).
+      - ./infra/postgres/bootstrap-roles.sh:/docker-entrypoint-initdb.d/10-bootstrap-roles.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    mem_limit: 1g
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4.12-alpine
+    # Rate limits and short-lived coordination only (ADR-004): no persistence, and refuse writes
+    # rather than silently evict when full.
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 192mb
+      - --maxmemory-policy
+      - noeviction
+    ports:
+      - "127.0.0.1:${REDIS_PUBLISHED_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    mem_limit: 256m
+    restart: unless-stopped
+
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v26.3.2
+    # Single node, dev-container mode. Containers reach it at redpanda:9092; the host reaches
+    # it at localhost:${REDPANDA_PUBLISHED_PORT:-9092} through the external listener.
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      - --reserve-memory=0M
+      - --overprovisioned
+      - --default-log-level=warn
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:${REDPANDA_PUBLISHED_PORT:-9092}
+    ports:
+      - "127.0.0.1:${REDPANDA_PUBLISHED_PORT:-9092}:19092"
+    volumes:
+      - redpanda-data:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -Eq 'Healthy:.+true'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    mem_limit: 1536m
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agentpay-api:local
+    environment:
+      AGENTPAY_ENVIRONMENT: local
+      AGENTPAY_LOG_LEVEL: ${AGENTPAY_LOG_LEVEL:-INFO}
+      AGENTPAY_API_HOST: 0.0.0.0
+      AGENTPAY_API_PORT: "8000"
+      AGENTPAY_POSTGRES_HOST: postgres
+      AGENTPAY_POSTGRES_PORT: "5432"
+      AGENTPAY_POSTGRES_DB: ${POSTGRES_DB:-agentpay}
+      # The API connects as the application role only (DML, no DDL).
+      AGENTPAY_POSTGRES_APP_PASSWORD: ${AGENTPAY_POSTGRES_APP_PASSWORD:-agentpay-local-only}
+      AGENTPAY_REDIS_HOST: redis
+      AGENTPAY_REDIS_PORT: "6379"
+      AGENTPAY_REDPANDA_BOOTSTRAP_SERVERS: redpanda:9092
+    ports:
+      - "127.0.0.1:${API_PUBLISHED_PORT:-8080}:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    mem_limit: 512m
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  redpanda-data:
