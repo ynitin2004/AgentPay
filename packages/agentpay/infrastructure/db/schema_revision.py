@@ -28,10 +28,16 @@ class SchemaRevisionStatus:
     BEHIND = "behind"
     """One row naming an earlier known revision; a revision this code needs is missing."""
     UNKNOWN = "unknown"
-    """One row naming a revision this code does not know: the database is ahead (a
-    migrate-then-deploy rollout) or diverged. Ready, but logged (ADR-071)."""
+    """One row naming a well-shaped revision (12 lower-case hex characters) this code does not
+    know: the database is ahead (a migrate-then-deploy rollout) or diverged. Ready, but logged
+    (ADR-071, ADR-075)."""
     INVALID = "invalid"
-    """Zero rows, several rows, or a row that is not a single string."""
+    """Zero rows, several rows, a row that is not a single string, or a string that is not 12
+    lower-case hex characters (ADR-075). Not ready, and the value is never logged."""
+
+
+_REVISION_LENGTH = 12
+_REVISION_CHARACTERS = frozenset("0123456789abcdef")
 
 
 def schema_revision_status(
@@ -42,6 +48,8 @@ def schema_revision_status(
         return SchemaRevisionStatus.INVALID
     (revision,) = rows[0]
     if not isinstance(revision, str):
+        return SchemaRevisionStatus.INVALID
+    if len(revision) != _REVISION_LENGTH or not _REVISION_CHARACTERS.issuperset(revision):
         return SchemaRevisionStatus.INVALID
     if revision == known[-1]:
         return SchemaRevisionStatus.CURRENT

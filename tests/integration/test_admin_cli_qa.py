@@ -495,13 +495,15 @@ def test_revoking_a_human_never_seen_records_nothing_and_sets_no_flag(
 ) -> None:
     result = _run_cli(postgres, *_set_admin(subject, "--revoke"))
 
-    _assert_exit(result, 0)
-    assert result.stdout.startswith("unchanged, already cleared: platform_admin")
+    # ADR-074: a revoke never creates the principal; an unknown human is refused.
+    _assert_exit(result, 1)
+    assert (
+        "refused: no human principal has that issuer and subject, so there is no flag to "
+        "clear; nothing was changed"
+    ) in result.stderr
+    assert result.stdout == ""
     assert _security_events(app, subject) == []
-    # Spec as written (DATA_MODEL §9.10 "upsert and lock the principal as above"): the row is
-    # created with no flag. Reported to the coordinator as a design observation, not asserted
-    # as desired behaviour beyond "no authority and no record".
-    assert all(platform_admin is False for _, platform_admin, _, _ in _principal(app, subject))
+    assert _principal(app, subject) == []
 
 
 # --- domain and database agree on issuer and subject -----------------------------------------

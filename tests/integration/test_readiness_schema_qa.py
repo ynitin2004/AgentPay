@@ -451,20 +451,43 @@ def test_several_rows_are_503_whatever_they_hold(
     assert _records(caplog, UNRECOGNISED_LOG) == []
 
 
-# ADR-071 classes any single string not in KNOWN_SCHEMA_REVISIONS as "ahead". These are the
-# near-misses of a real revision ID; they are ready by that rule (QA observation M1-25-O1).
+# ADR-075 narrows ADR-071: only a well-shaped revision (12 lower-case hex characters) that is
+# not in KNOWN_SCHEMA_REVISIONS is "ahead". Near-misses of a real revision ID are invalid
+# (QA observation M1-25-O1).
 @pytest.mark.parametrize(
     "stored",
     [
-        "ffffffffffff",
         "f" * 32,
         "",
         " " + EXPECTED_SCHEMA_REVISION,
         EXPECTED_SCHEMA_REVISION.upper(),
         "abc\nreadiness ok",
     ],
-    ids=["hex", "max-length", "empty", "padded-head", "upper-head", "newline"],
+    ids=["max-length", "empty", "padded-head", "upper-head", "newline"],
 )
+def test_a_malformed_stored_revision_is_503_and_never_logged(
+    postgres: PostgresInstance,
+    client_for: Probe,
+    fresh_database: str,
+    caplog: pytest.LogCaptureFixture,
+    stored: str,
+) -> None:
+    _migrate(postgres, fresh_database, "upgrade", "head")
+    with postgres.connect_migrator(fresh_database) as migrator:
+        migrator.execute("UPDATE public.alembic_version SET version_num = %s", (stored,))
+
+    response = _get(client_for(fresh_database), caplog)
+
+    _assert_503_without_leak(response, caplog, postgres)
+    assert _error_types(caplog) == ["SchemaRevisionInvalidError"]
+    assert _records(caplog, UNRECOGNISED_LOG) == []
+    if stored:  # every text contains the empty string
+        for record in caplog.records:
+            assert stored not in f"{record.getMessage()} {record.__dict__!r}"
+            assert repr(stored) not in f"{record.getMessage()} {record.__dict__!r}"
+
+
+@pytest.mark.parametrize("stored", ["ffffffffffff"], ids=["hex"])
 def test_an_unknown_stored_revision_is_ready_and_warns_once_per_probe_with_it(
     postgres: PostgresInstance,
     client_for: Probe,

@@ -1,8 +1,10 @@
 """Set or clear a human's platform-admin flag (admin CLI ``set-platform-admin [--revoke]``;
 ADR-057, ADR-064, ADR-065; DATA_MODEL §9.10, §11.2).
 
-One transaction: upsert and lock the principal; if the flag already has the wanted value,
-commit with no record; otherwise update it and write ``platform_admin_granted`` or
+One transaction. A grant upserts and locks the principal; a revoke only locks an existing
+one and never inserts, and a revoke for an issuer and subject with no principal row is
+refused with nothing written (ADR-074). If the flag already has the wanted value, commit with
+no record; otherwise update it and write ``platform_admin_granted`` or
 ``platform_admin_revoked`` to ``security_events``, which commits with the change. The flag
 belongs to no tenant, so the record is a platform-level security event, not tenant audit
 (ADR-064). The row names the human by issuer and subject and has no request columns.
@@ -14,7 +16,7 @@ import uuid
 from dataclasses import dataclass
 
 from agentpay.application.admin_principals import upsert_and_lock_principal
-from agentpay.application.errors import InvariantViolationError
+from agentpay.application.errors import AdminCommandRefusedError, InvariantViolationError
 from agentpay.application.ports import Clock, IdGenerator, SecurityEventCounter
 from agentpay.application.security_events import record_security_event
 from agentpay.application.unit_of_work import UnitOfWorkFactory
@@ -50,7 +52,8 @@ class SetPlatformAdmin:
     def __call__(
         self, *, issuer: str, subject: str, platform_admin: bool, correlation_id: str
     ) -> PlatformAdminChange:
-        """Raises ``InvalidHumanIdentifierError`` before any transaction opens."""
+        """Raises ``InvalidHumanIdentifierError`` before any transaction opens, and
+        ``AdminCommandRefusedError`` for a revoke of a human with no principal row."""
         check_human_identifier(issuer, "issuer")
         check_human_identifier(subject, "subject")
         reason = (
@@ -60,7 +63,16 @@ class SetPlatformAdmin:
         )
         now = self._clock.now()
         with self._uow_factory() as uow:
-            principal = upsert_and_lock_principal(uow, self._ids, issuer, subject, now)
+            if platform_admin:
+                principal = upsert_and_lock_principal(uow, self._ids, issuer, subject, now)
+            else:
+                existing = uow.human_principals.lock(issuer, subject)
+                if existing is None:
+                    raise AdminCommandRefusedError(
+                        "no human principal has that issuer and subject, so there is no flag "
+                        "to clear"
+                    )
+                principal = existing
             if principal.platform_admin is platform_admin:
                 uow.commit()
                 return PlatformAdminChange(principal.id, platform_admin, changed=False)

@@ -14,8 +14,11 @@ tenant's audit as ``operator`` (ADR-064); ``set-platform-admin`` writes
 ADR-065). The record commits with the change or not at all.
 
 The tenant must already exist (``POST /v1/tenants``, by a platform admin); this CLI creates
-human principals only. Bootstrap: ``set-platform-admin`` for the first operator, then create
-the tenant over HTTP, then ``grant-role``.
+human principals only, and only through ``grant-role`` or ``set-platform-admin`` without
+``--revoke``. ``set-platform-admin --revoke`` for an issuer and subject with no principal row
+is refused: exit 1, nothing created and nothing recorded (ADR-074). Bootstrap:
+``set-platform-admin`` for the first operator, then create the tenant over HTTP, then
+``grant-role``.
 
 Exit status: 0 on success, including a re-run that changed nothing; 1 on any failure,
 including a failed record write, after which nothing was committed; 2 on a usage error.

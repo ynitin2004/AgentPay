@@ -60,6 +60,14 @@ def test_known_revisions_hold_no_duplicate() -> None:
     assert len(set(KNOWN_SCHEMA_REVISIONS)) == len(KNOWN_SCHEMA_REVISIONS)
 
 
+@pytest.mark.parametrize("revision", KNOWN_SCHEMA_REVISIONS)
+def test_every_known_revision_has_the_shape_readiness_accepts(revision: str) -> None:
+    # ADR-075: a known revision of any other shape would read as invalid and never be ready.
+    assert len(revision) == 12
+    assert set(revision) <= set("0123456789abcdef")
+    assert schema_revision_status([(revision,)]) != SchemaRevisionStatus.INVALID
+
+
 def test_the_module_imports_nothing() -> None:
     # ADR-071: the running process learns the expected revision without Alembic or migrations/.
     source = Path(schema_revision.__file__).read_text(encoding="utf-8")
@@ -84,9 +92,19 @@ def test_one_row_at_an_earlier_known_revision_is_behind(revision: str) -> None:
     assert schema_revision_status([(revision,)], KNOWN) == SchemaRevisionStatus.BEHIND
 
 
-@pytest.mark.parametrize("revision", ["dddddddddddd", "CCCCCCCCCCCC", "cccccccccccc ", ""])
-def test_one_row_at_a_revision_not_in_the_tuple_is_unknown(revision: str) -> None:
+@pytest.mark.parametrize("revision", ["dddddddddddd", "0123456789ab"])
+def test_one_row_at_a_well_shaped_revision_not_in_the_tuple_is_unknown(revision: str) -> None:
     assert schema_revision_status([(revision,)], KNOWN) == SchemaRevisionStatus.UNKNOWN
+
+
+@pytest.mark.parametrize(
+    "revision",
+    ["CCCCCCCCCCCC", "cccccccccccc ", "", "f" * 32, "abc\nx", "cccccccccccg"],
+    ids=["upper", "space-padded", "empty", "hex-32", "newline", "non-hex"],
+)
+def test_one_row_that_is_not_12_lower_case_hex_characters_is_invalid(revision: str) -> None:
+    # ADR-075: checked before the tuple, so a malformed value is never "ahead".
+    assert schema_revision_status([(revision,)], KNOWN) == SchemaRevisionStatus.INVALID
 
 
 @pytest.mark.parametrize(
