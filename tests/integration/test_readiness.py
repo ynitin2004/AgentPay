@@ -1,27 +1,35 @@
 """GET /readyz against real sockets: a live PostgreSQL and ports where nothing listens.
 
 The ``postgres`` check logs in as the application role (M1-12); a closed port, a wrong
-password, and a database the role may not connect to each make it fail. Redis and Redpanda are
-TCP reachability only, so their containers are not started: they would test the same TCP
-connect against a different listener, and Redpanda alone needs more memory than the rest of
-this tier.
+password, and a database the role may not connect to each make it fail. On that connection it
+reads the stored schema revision (ADR-071): an unmigrated or behind database fails, a database
+ahead of this code is ready with a warning. Those cases run in ``fresh_database`` so the
+session database stays at head. Redis and Redpanda are TCP reachability only, so their
+containers are not started: they would test the same TCP connect against a different listener,
+and Redpanda alone needs more memory than the rest of this tier.
 """
 
 from __future__ import annotations
 
 import logging
 import socket
+import time
 from collections.abc import Callable, Iterator
 
 import httpx2 as httpx
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 
+from agentpay.infrastructure.db.schema_revision import (
+    EXPECTED_SCHEMA_REVISION,
+    KNOWN_SCHEMA_REVISIONS,
+)
 from agentpay.infrastructure.readiness import dependency_readiness_checks
 from agentpay.infrastructure.settings import Settings
 from apps.api.app import create_app
 
-from .conftest import PostgresInstance
+from .conftest import DATABASE, PostgresInstance
 
 pytestmark = pytest.mark.integration
 
@@ -202,3 +210,179 @@ def test_an_unmigrated_database_makes_readyz_503(
     settings = _settings(postgres, postgres_db=fresh_database)
 
     _assert_only_postgres_unavailable(client_for(settings, {"postgres"}).get("/readyz"))
+
+
+# --- ADR-071 / M1-25: the stored schema revision -------------------------------------------
+
+PREVIOUS_REVISION = KNOWN_SCHEMA_REVISIONS[-2]
+UNRECOGNISED_REVISION = "ffffffffffff"
+UNRECOGNISED_LOG = "readiness.schema_revision_unrecognised"
+PROBE_APPLICATION_NAME = "agentpay-readiness"
+
+
+def _migrate(postgres: PostgresInstance, database: str, target: str) -> None:
+    result = postgres.alembic("upgrade", target, database=database)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def _unreachable_error_types(caplog: pytest.LogCaptureFixture) -> list[object]:
+    return [
+        getattr(r, "error_type", None)
+        for r in caplog.records
+        if r.getMessage() == "readiness.dependency_unreachable"
+    ]
+
+
+def _probe(
+    client_for: ClientFactory,
+    postgres: PostgresInstance,
+    database: str,
+    caplog: pytest.LogCaptureFixture,
+) -> httpx.Response:
+    client = client_for(_settings(postgres, postgres_db=database), {"postgres"})
+    with caplog.at_level(logging.DEBUG):
+        return client.get("/readyz")
+
+
+def test_the_session_database_is_at_the_expected_revision_and_ready(
+    postgres: PostgresInstance, client_for: ClientFactory, caplog: pytest.LogCaptureFixture
+) -> None:
+    with postgres.connect_app() as connection:
+        stored = connection.execute("SELECT version_num FROM public.alembic_version").fetchall()
+
+    response = _probe(client_for, postgres, DATABASE, caplog)
+
+    assert stored == [(EXPECTED_SCHEMA_REVISION,)]
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready", "dependencies": {"postgres": "reachable"}}
+    assert not [r for r in caplog.records if r.getMessage() == UNRECOGNISED_LOG]
+
+
+def test_a_bootstrapped_but_unmigrated_database_is_503_for_the_missing_table(
+    postgres: PostgresInstance,
+    client_for: ClientFactory,
+    fresh_database: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    response = _probe(client_for, postgres, fresh_database, caplog)
+
+    _assert_only_postgres_unavailable(response)
+    assert _unreachable_error_types(caplog) == ["UndefinedTable"]
+
+
+def test_a_database_one_revision_behind_is_503(
+    postgres: PostgresInstance,
+    client_for: ClientFactory,
+    fresh_database: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Before the ADR-071 revision the application role may not read the version table at all.
+    _migrate(postgres, fresh_database, PREVIOUS_REVISION)
+
+    response = _probe(client_for, postgres, fresh_database, caplog)
+
+    _assert_only_postgres_unavailable(response)
+    assert _unreachable_error_types(caplog) == ["InsufficientPrivilege"]
+
+
+@pytest.mark.parametrize("revision", KNOWN_SCHEMA_REVISIONS[:-1])
+def test_a_stored_revision_rewritten_to_an_earlier_known_one_is_503(
+    postgres: PostgresInstance,
+    client_for: ClientFactory,
+    fresh_database: str,
+    caplog: pytest.LogCaptureFixture,
+    revision: str,
+) -> None:
+    # The grant stays, so this reaches the row comparison rather than a permission error.
+    _migrate(postgres, fresh_database, "head")
+    with postgres.connect_migrator(fresh_database) as migrator:
+        migrator.execute("UPDATE public.alembic_version SET version_num = %s", (revision,))
+
+    response = _probe(client_for, postgres, fresh_database, caplog)
+
+    _assert_only_postgres_unavailable(response)
+    assert _unreachable_error_types(caplog) == ["SchemaRevisionBehindError"]
+
+
+@pytest.mark.parametrize(
+    "rows", [[], [EXPECTED_SCHEMA_REVISION, UNRECOGNISED_REVISION]], ids=["zero", "two"]
+)
+def test_a_version_table_without_exactly_one_row_is_503(
+    postgres: PostgresInstance,
+    client_for: ClientFactory,
+    fresh_database: str,
+    caplog: pytest.LogCaptureFixture,
+    rows: list[str],
+) -> None:
+    _migrate(postgres, fresh_database, "head")
+    with postgres.connect_migrator(fresh_database) as migrator:
+        migrator.execute("DELETE FROM public.alembic_version")
+        for revision in rows:
+            migrator.execute("INSERT INTO public.alembic_version VALUES (%s)", (revision,))
+
+    response = _probe(client_for, postgres, fresh_database, caplog)
+
+    _assert_only_postgres_unavailable(response)
+    assert _unreachable_error_types(caplog) == ["SchemaRevisionInvalidError"]
+
+
+def test_a_database_ahead_of_this_code_is_ready_and_warns_with_the_revision(
+    postgres: PostgresInstance,
+    client_for: ClientFactory,
+    fresh_database: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A later revision this code has not seen, as in a migrate-then-deploy rollout. Isolated in
+    # its own database so the session database stays at head.
+    _migrate(postgres, fresh_database, "head")
+    with postgres.connect_migrator(fresh_database) as migrator:
+        migrator.execute(
+            "UPDATE public.alembic_version SET version_num = %s", (UNRECOGNISED_REVISION,)
+        )
+
+    response = _probe(client_for, postgres, fresh_database, caplog)
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ready", "dependencies": {"postgres": "reachable"}}
+    warnings = [r for r in caplog.records if r.getMessage() == UNRECOGNISED_LOG]
+    assert [r.levelno for r in warnings] == [logging.WARNING]
+    assert getattr(warnings[0], "schema_revision", None) == UNRECOGNISED_REVISION
+    assert _unreachable_error_types(caplog) == []
+
+
+def test_a_blocked_revision_read_is_cancelled_by_the_statement_timeout(
+    postgres: PostgresInstance,
+    client_for: ClientFactory,
+    fresh_database: str,
+    superuser: psycopg.Connection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A migration holding ACCESS EXCLUSIVE on the version table blocks the probe's SELECT.
+    # The probe must give up within the readiness timeout and leave no session waiting.
+    _migrate(postgres, fresh_database, "head")
+    with postgres.connect_migrator(fresh_database) as migrator:
+        migrator.autocommit = False
+        migrator.execute("LOCK TABLE public.alembic_version IN ACCESS EXCLUSIVE MODE")
+        try:
+            response = _probe(client_for, postgres, fresh_database, caplog)
+            waiting = _wait_for_no_probe_sessions(superuser, fresh_database, seconds=5)
+        finally:
+            migrator.rollback()
+
+    _assert_only_postgres_unavailable(response)
+    assert waiting == 0, f"{waiting} readiness sessions still waiting on the lock"
+
+
+def _wait_for_no_probe_sessions(
+    superuser: psycopg.Connection, database: str, seconds: float
+) -> int:
+    deadline = time.monotonic() + seconds
+    while True:
+        row = superuser.execute(
+            "SELECT count(*) FROM pg_stat_activity WHERE application_name = %s AND datname = %s",
+            (PROBE_APPLICATION_NAME, database),
+        ).fetchone()
+        count = int(row[0]) if row is not None else -1
+        if count == 0 or time.monotonic() >= deadline:
+            return count
+        time.sleep(0.1)
