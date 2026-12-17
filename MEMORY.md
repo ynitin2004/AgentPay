@@ -19,8 +19,8 @@ Date every environment fact. Delete entries that stop being true; do not append 
 
 ## Current state (2026-12-17)
 
-- **Milestone:** M0 complete locally on branch `m0/foundation`; waiting for the first CI run on GitHub
-  (M0-11 check). Report: `docs/reports/M0.md`. `main` holds only the governance scaffold.
+- **Milestone:** M0 complete and merged (PR #1, `main` at `28e3f6d`, CI green). Report: `docs/reports/M0.md`.
+  M1 (identity) in progress on branch `m1/identity`.
 - **Exists:** governance files and five subagents; `docs/PRD.md`, `ARCHITECTURE.md`, `FAILURE_MATRIX.md`,
   `SECURITY.md`, `TESTING.md`; API skeleton (`/healthz`, `/readyz`, problem+json, JSON logs with
   redaction, correlation IDs); Compose stack and Makefile; Alembic baseline (revision `cc84b7d51d61`,

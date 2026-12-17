@@ -28,31 +28,38 @@ MVP is M0–M6 and ends with tag `v0.1.0`. M7–M9 start only after that.
 | [x] M0-08 | DEV | Repository skeleton for what M0 needs only: `apps/api` with `/healthz` and `/readyz`, settings, structured logging, problem+json error handler | Unit tests for health and error format pass |
 | [x] M0-09 | DEP | Compose: PostgreSQL 16, Redis, Redpanda (memory capped), API; `Makefile` targets `up`, `down`, `test`, `check`, `migrate` | `make up` then `/readyz` reports all three dependencies reachable |
 | [x] M0-10 | DEV | Alembic baseline (empty schema, separate migration role and application role) | `upgrade head` / `downgrade base` / `upgrade head` clean |
-| [~] M0-11 | DEP | CI: lint, types, import boundaries, unit tests, migration check, secret scan, dependency audit | CI green on a PR — workflow done and every step run locally; awaiting first push |
+| [x] M0-11 | DEP | CI: lint, types, import boundaries, unit tests, migration check, secret scan, dependency audit | CI green on a PR — PR #1, all five jobs passed |
 | [x] M0-12 | QA | `docs/TESTING.md`: tiers, how to run, Testcontainers setup; one integration test proving the harness works | `make test` green from a clean clone |
-| [~] M0-13 | CO | Milestone report `docs/reports/M0.md`; update `MEMORY.md` | Gate G3 |
+| [x] M0-13 | CO | Milestone report `docs/reports/M0.md`; update `MEMORY.md` | Gate G3 |
 
 ## M1 — Identity (week 2)
 
 **Gate:** expired, revoked, and wrong-scope credentials are rejected; cross-tenant negative tests pass; raw secrets are never persisted or logged.
-**ADRs:** 014, 015, 016, 035.
+**ADRs:** 014, 015, 016, 035, 056, 057, 058, 059; 060–064 *Proposed* (M1-20). Human login moved here from M4 (ADR-056).
+**Design:** `docs/DATA_MODEL.md` (tables, privileges, hashing, JWT, transactions; section numbers below), `docs/ARCHITECTURE.md` §15, `docs/FAILURE_MATRIX.md` F-25 to F-39.
+**Order:** M1-20 → M1-03 → M1-04 → M1-18 → M1-05 → M1-16 → M1-06 → M1-17; M1-11, M1-12, M1-13, M1-14 independent; QA M1-07, M1-08, M1-09, M1-19 after M1-06. M1-18 precedes M1-05 because agent authentication writes security events.
 
 | ID | Role | Task | Check |
 | --- | --- | --- | --- |
-| [ ] M1-01 | DES | API spec: tenants, agents, credential rotate/revoke (plan §7), scopes list, error codes | Spec complete per `design` checklist |
-| [ ] M1-02 | ARC | Data model: `tenants`, `agents`, `agent_credentials`, `audit_events` (append-only permissions); hashing scheme with pepper | `docs/DATA_MODEL.md` updated |
-| [ ] M1-03 | DEV | Domain + migrations for the four tables | Migration check passes |
-| [ ] M1-04 | DEV | Credential issue (shown once), keyed hash, expiry, rotation, revocation, last-used | Unit tests: hash never equals raw; rotation invalidates old |
-| [ ] M1-05 | DEV | Agent auth dependency: resolve tenant + agent + scopes from the Authorization header; scope enforcement | Unit tests per rejection reason |
-| [ ] M1-06 | DEV | Tenant and agent endpoints; audit record for every security-sensitive action | Integration tests pass |
+| [x] M1-01 | DES | API spec: tenants, agents, credential rotate/revoke (plan §7), scopes list, error codes | Spec complete per `design` checklist |
+| [x] M1-02 | ARC | Data model for the seven M1 tables (`tenants`, `agents`, `agent_credentials`, `human_principals`, `tenant_memberships`, `audit_events`, `security_events`), privileges (append-only audit), keyed hash with pepper, JWT verification, transaction boundaries, lock order, failure rows; ADR-060 to 064 drafted | `docs/DATA_MODEL.md` created |
+| [x] M1-20 | USER | Accept or reject ADR-060 (credential hash and pepper), 061 (JWT verifier, ES256, PyJWT), 062 (data-model conventions, UUIDv7), 063 (auth-path writes, identity lock order), 064 (operator audit, platform events, `prometheus_client`). Blocks M1-03 | Statuses updated in `DECISIONS.md` |
+| [ ] M1-03 | DEV | One Alembic revision creating the seven M1 tables with every constraint, index, the terminal-state trigger, and the privilege changes (DATA_MODEL §3–§4); SQLAlchemy Core tables in `packages/agentpay/infrastructure/db/tables.py`. Files: `migrations/versions/*_m1_identity.py`, `infrastructure/db/tables.py`, `tests/integration/test_identity_schema.py` | `make migrate-check` passes and `test_identity_schema.py`, connected as `agentpay_app`, shows each constraint and privilege in DATA_MODEL §3–§4 rejecting a violating statement (including UPDATE and DELETE on `audit_events` and `security_events`) |
+| [ ] M1-04 | DEV | Credential lifecycle (DATA_MODEL §5, §8, §9.2–§9.5): `domain/principals.py`; `identity` (credentials, scopes, agents, names); `audit` (actions, records); `application` (ports, unit of work, repository protocols; register, rotate, update, revoke, get, list use cases); `infrastructure` (keyring and pepper settings with fail-closed startup, UoW, repositories with constraint mapping, UUIDv7, secret generator); import-linter contracts for `identity`, `audit`, `application` | Unit and Testcontainers tests: the stored hash never equals or contains the raw secret and depends on the credential ID; after rotation the old credential fails verification and the new one passes; a missing pepper stops startup |
+| [ ] M1-05 | DEV | Agent authentication (DATA_MODEL §5.3, §7, §9.6): `authenticate_agent` use case, `apps/api/auth.py` dependency, `last_used_at` and re-hash updates, scope enforcement, `GET /v1/agents/me`, a test-only scoped route (ADR-059 (6)) | Unit tests per rejection reason R1–R8, R11, R16, each asserting status, code, and the security or audit row written |
+| [ ] M1-06 | DEV | Tenant and agent endpoints (API_SPEC §6.3–§6.9), body validation after authentication, keyset cursor (DATA_MODEL §9.9), `record_rejection` for R12–R18 (§9.8). Files: `apps/api/routers/tenants.py`, `apps/api/routers/agents.py`, transport schemas, application use cases from M1-04 | Integration tests: every route in API_SPEC §10 returns the documented success response and writes the §9 audit action in the same transaction |
 | [ ] M1-07 | QA | Security suite: expired, revoked, rotated, wrong scope, missing header, malformed, body-supplied `tenant_id`, cross-tenant read/write for every endpoint | All rejected; audit rows present |
 | [ ] M1-08 | QA | Log-capture test: no raw credential in logs or DB after a full flow | Passes |
 | [ ] M1-09 | QA | Rotation/revocation race test | One consistent outcome; no window where both old and new fail open |
 | [ ] M1-11 | DEV | Request-size limit on the API (G13) | Oversized payload returns 413 problem+json |
 | [ ] M1-12 | DEV | `/readyz` checks a real login as the application role and the migration head, not only TCP (M0 QA D8) | Wrong app password or unmigrated DB → 503 |
-| [ ] M1-13 | DEV | Redact secrets in exception text and tracebacks before logging (M0 QA D9) | Log-capture test with a secret inside an exception |
+| [~] M1-13 | DEV | Secrets cannot reach logs by construction: a `Secret` value type in `domain` (str/repr/format/JSON → `[REDACTED]`, explicit `reveal()`) used for raw credentials, grants, peppers and DB passwords; the formatter redacts any `Secret` at any depth, scrubs free-text patterns (libpq `password=`, `Authorization: Bearer`, `access_token=`, URL fragments) in values, messages and exception text; segment rules accept digit suffixes and common abbreviations (M0 QA D9; M1 QA N1–N4) | The 19 strict xfails in `tests/security/test_log_redaction.py` pass and are unmarked; log-capture test with a secret inside an exception |
 | [ ] M1-14 | DEV | Baseline revokes PUBLIC EXECUTE on functions in schema `agentpay` by default (M0 QA D10) | Integration test: app role cannot execute a migrator function unless granted |
-| [ ] M1-15 | DEV | Finish log redaction before any credential is logged (M0 QA D2a/D2b): normalise camelCase keys; accept `grant_id`/`credential_id` only as canonical hyphenated UUIDs; narrow over-redaction (`authorization_status`, `grant_expires_at`, `prompt_tokens`) without leaking | The 8 strict xfails in `tests/security/test_log_redaction.py` pass and are unmarked |
+| [x] M1-15 | DEV | Finish log redaction before any credential is logged (M0 QA D2a/D2b): normalise camelCase keys; accept `grant_id`/`credential_id` only as canonical hyphenated UUIDs; narrow over-redaction (`authorization_status`, `grant_expires_at`, `prompt_tokens`) without leaking | The 8 strict xfails in `tests/security/test_log_redaction.py` pass and are unmarked |
+| [ ] M1-16 | DEV | Human auth (ADR-056/057/061, DATA_MODEL §6, §9.7): PyJWT dependency, `infrastructure/jwt_verifier.py` (ES256 pinned, issuer, audience, expiry, leeway), JWT settings, `authenticate_human` use case reading `human_principals` and `tenant_memberships`, role checks in `identity.check_access`, `scripts/dev_jwt.py` (keypair, mint; refuses in hosted) | Unit tests per JWT rejection reason in DATA_MODEL §6, plus a valid token carrying role, tenant, scope, and `platform_admin` claims that gains no authority |
+| [ ] M1-17 | DEV | Admin CLI `scripts/agentpay_admin.py` with `grant-role` (`tenant_admin`, `approver`) and `set-platform-admin [--revoke]` (ADR-059 (2), ADR-065, DATA_MODEL §9.10), through application use cases as the application role | Integration test: each command run twice leaves one principal, one membership, and exactly one audit or security-event row; granting a second tenant fails with no change |
+| [ ] M1-18 | DEV | `security_events` writer and reasons (ADR-058/064, DATA_MODEL §3.7, §11.2): repository, `SecurityEventCounter` port, `observability/metrics.py` with `prometheus_client` | Unknown-credential test writes a row with no secret in it and increments `agentpay_security_events_total{reason="unknown_credential"}` |
+| [ ] M1-19 | QA | Human-vs-agent separation: agent credential on human endpoints, human token on agent endpoints, forged role claims, tenant-A admin on tenant B, non-platform-admin creating tenants | All rejected |
 | [ ] M1-10 | CO | Milestone report | Gate G3 |
 
 ## M2 — Policies and purchase requests (weeks 3–4)
@@ -103,7 +110,7 @@ MVP is M0–M6 and ends with tag `v0.1.0`. M7–M9 start only after that.
 | --- | --- | --- | --- |
 | [ ] M4-01 | DES | API spec: approvals queue, approve, deny, with human identity and idempotency; what the approver sees | Spec complete |
 | [ ] M4-02 | ARC | Human principal model and local JWT verifier design; `approvals` table; revalidation rules as a decision table (policy now denies / threshold changed / unchanged) | Docs updated; ADR if anything new |
-| [ ] M4-03 | DEV | Human auth dependency (local JWT verifier), tenant-scoped approver role | Unit tests |
+| [ ] M4-03 | DEV | Reuse M1 human auth for approval endpoints; `approver` role checks | Unit tests |
 | [ ] M4-04 | DEV | Approve/deny use cases: lock request + reservation, re-evaluate current policy and expiry, persist approval + audit atomically; deny releases | Integration tests |
 | [ ] M4-05 | DEV | Request expiry while pending → `EXPIRED`, reservation released | Integration test |
 | [ ] M4-06 | QA | Agent credential on every human endpoint; human from tenant A on tenant B's request; human without the approver role | All rejected |

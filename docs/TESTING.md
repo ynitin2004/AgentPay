@@ -150,12 +150,27 @@ the defect is fixed, so the marker must then be removed. Current list:
 
 | Test | Defect |
 | --- | --- |
-| `tests/security/test_log_redaction.py::test_camel_case_spellings_of_multi_word_fragments_are_redacted` | multi-word fragments are matched only in `snake_case`: `privateKey`, `signingKey`, `accessKey`, `encryptionKey`, `databaseUrl`, `connectionString` are logged in clear |
-| `tests/security/test_log_redaction.py::test_identifier_keys_redact_a_bare_hex_secret` | the UUID exception for `grant_id` / `credential_id` accepts any 32-hex-digit string, so a 128-bit hex secret under those keys is logged |
+| `tests/security/test_secret_and_text_scrubbing.py::test_scrub_text_handles_long_chains_of_pairs` | `scrub_text` recurses once per `name=value` pair whose value contains `=`; about 400 pairs (`a=a=a=...`, ~800 characters) raise `RecursionError`, which `StreamHandler.emit` re-raises out of the log call |
+| `tests/security/test_secret_and_text_scrubbing.py::test_a_crafted_path_is_answered_and_logged` | the same through the API: an unauthenticated `GET /a=a=a=...` (500 pairs) makes the access-log call raise; the exception escapes the app after the 404 and the request is not logged |
+| `tests/security/test_secret_and_text_scrubbing.py::test_scrub_text_is_fast_on_a_long_token_like_string` | the URL-userinfo pattern is unanchored, so scrubbing is quadratic in a long alphanumeric run (50,000 letters 2.3 s, 200,000 letters 33 s), on the synchronous logging path |
+| `tests/security/test_secret_and_text_scrubbing.py::test_secret_getstate_does_not_expose_the_value` | `Secret(raw).__getstate__()` returns `(None, {'_value': raw})` (Python 3.11+ `object.__getstate__` reads slots) |
+| `tests/security/test_secret_and_text_scrubbing.py::test_command_line_password_flags_are_scrubbed` | `--password S` and `--password=S` (a logged argv) keep the secret |
+| `tests/security/test_secret_and_text_scrubbing.py::test_header_and_yaml_style_lines_are_scrubbed` | unquoted `Name: value` lines (`password: S`, `X-Api-Key: S`) and cookie headers (`Cookie: sid=S`, `Set-Cookie: sid=S`) keep the secret |
+| `tests/security/test_secret_and_text_scrubbing.py::test_basic_credentials_outside_a_header_are_scrubbed` | `Basic <base64>` is scrubbed only after an `Authorization` header name |
 
-Fixed and now asserted normally (M0 QA re-verification): `agentpay_app` creating TEMP tables
-in the `postgres` database (D1), and redaction of `agent_credential`, `access_token`,
-`refresh_token`, `raw_grant`, `bearer_token` (D2).
+Fixed and now asserted normally:
+
+- M0 QA re-verification: `agentpay_app` creating TEMP tables in the `postgres` database (D1);
+  redaction of `agent_credential`, `access_token`, `refresh_token`, `raw_grant`,
+  `bearer_token` (D2).
+- M1-15 QA verification: camelCase multi-word names (`privateKey`, `signingKey`, `accessKey`,
+  `encryptionKey`, `databaseUrl`, `connectionString`) (D2a); `grant_id` / `credential_id` keep
+  only canonical hyphenated UUIDs, so 32-hex, braced, `urn:uuid:`, padded, and mixed-case
+  spellings are redacted (D2b).
+- M1-13 QA verification (QA N1-N4 from M1-15): digit-suffixed names (`access_token2`,
+  `pass1`), abbreviations (`privKey`, `ssh_key`, `pem`, `conn_str`), non-URL free text
+  (libpq conninfo, `Authorization: Bearer` line, bare `access_token=`, `#access_token=`
+  fragment), and dataclass / set / bytes values.
 
 ## 5. Rules
 
