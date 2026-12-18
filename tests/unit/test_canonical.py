@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import unicodedata
+import uuid
 from decimal import Decimal
 from typing import Any
 
@@ -13,8 +14,11 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from agentpay.domain.canonical import (
+    APPROVAL_ACTION_HASH_PREFIX,
     POLICY_DOCUMENT_HASH_PREFIX,
     REQUEST_HASH_PREFIX,
+    approval_request_hash,
+    canonical_approval_action,
     canonical_bytes,
     policy_content_hash,
     request_hash,
@@ -237,3 +241,132 @@ def test_hash_domains_are_separated() -> None:
 def test_policy_document_must_have_exactly_canonical_keys(document: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         policy_content_hash(document)
+
+
+# --- approval request hash (DATA_MODEL §18.3, ADR-106) ---------------------------------------
+
+REQUEST_ID = "0b6f1c2e-3a4d-4e5f-8a9b-1c2d3e4f5a6b"
+_APPROVAL_PREFIX_LITERAL = b"agentpay.approval-action.v1\x00"
+
+
+def test_approval_prefix_is_the_documented_bytes_and_distinct() -> None:
+    assert _APPROVAL_PREFIX_LITERAL == APPROVAL_ACTION_HASH_PREFIX
+    assert len({APPROVAL_ACTION_HASH_PREFIX, REQUEST_HASH_PREFIX, POLICY_DOCUMENT_HASH_PREFIX}) == 3
+
+
+# Known-answer vectors, built from literal bytes rather than from canonical_bytes, so a change
+# in the helper also shows here.
+
+
+def test_approval_hash_known_answer_no_note() -> None:
+    expected = _APPROVAL_PREFIX_LITERAL + (
+        b'{"note":null,"request_id":"0b6f1c2e-3a4d-4e5f-8a9b-1c2d3e4f5a6b"}'
+    )
+    digest = approval_request_hash(request_id=REQUEST_ID, note=None)
+    assert len(digest) == 32
+    assert digest == hashlib.sha256(expected).digest()
+    assert digest.hex() == "b61e63ac527471fe34ce94b44c1040efa2f992d8c7bad1bc49af41e39ba8ef48"
+
+
+def test_approval_hash_known_answer_non_ascii_note() -> None:
+    expected = _APPROVAL_PREFIX_LITERAL + (
+        b'{"note":"Approved \xe2\x80\x94 within Q4 budget",'
+        b'"request_id":"0b6f1c2e-3a4d-4e5f-8a9b-1c2d3e4f5a6b"}'
+    )
+    digest = approval_request_hash(
+        request_id=uuid.UUID(REQUEST_ID), note="Approved \u2014 within Q4 budget"
+    )
+    assert digest == hashlib.sha256(expected).digest()
+    assert digest.hex() == "cb73868fef63226492de5a1e6480cfdbcb15fd31eb35ff58882a7dd1b82ae157"
+
+
+def test_approval_hash_known_answer_nfd_note_and_json_escape() -> None:
+    expected = _APPROVAL_PREFIX_LITERAL + (
+        b'{"note":"caf\xc3\xa9 \\"ok\\"","request_id":"00000000-0000-4000-8000-000000000001"}'
+    )
+    digest = approval_request_hash(
+        request_id="00000000-0000-4000-8000-000000000001", note='cafe\u0301 "ok"'
+    )
+    assert digest == hashlib.sha256(expected).digest()
+    assert digest.hex() == "abadf1708a1617326750f78dba03fee268c6aba8c4ebda145568a6f6c768734d"
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        REQUEST_ID,
+        REQUEST_ID.upper(),
+        REQUEST_ID.replace("-", ""),
+        "{" + REQUEST_ID + "}",
+        "urn:uuid:" + REQUEST_ID,
+        uuid.UUID(REQUEST_ID),
+    ],
+)
+def test_uuid_spelling_does_not_change_approval_hash(spelling: str | uuid.UUID) -> None:
+    assert approval_request_hash(request_id=spelling, note="x") == approval_request_hash(
+        request_id=REQUEST_ID, note="x"
+    )
+    assert canonical_approval_action(request_id=spelling, note=None)["request_id"] == REQUEST_ID
+
+
+def test_body_absent_empty_object_and_no_note_member_hash_equal() -> None:
+    # The transport maps an absent body, ``{}`` and a body without ``note`` to note=None.
+    def note_of(body: dict[str, str] | None) -> str | None:
+        return None if body is None else body.get("note")
+
+    bodies: tuple[dict[str, str] | None, ...] = (None, {}, {"other": "ignored by the hash"})
+    hashes = {approval_request_hash(request_id=REQUEST_ID, note=note_of(body)) for body in bodies}
+    assert hashes == {approval_request_hash(request_id=REQUEST_ID, note=None)}
+
+
+def test_empty_note_and_absent_note_differ() -> None:
+    # Validation refuses "", but the hash must not equate it with absence.
+    assert approval_request_hash(request_id=REQUEST_ID, note="") != approval_request_hash(
+        request_id=REQUEST_ID, note=None
+    )
+
+
+@pytest.mark.parametrize("bad", ["", "not-a-uuid", REQUEST_ID[:-1], REQUEST_ID + "0"])
+def test_approval_hash_refuses_non_uuid_request_id(bad: str) -> None:
+    with pytest.raises(ValueError):
+        approval_request_hash(request_id=bad, note=None)
+
+
+@pytest.mark.parametrize(
+    ("request_id", "note"),
+    [(int(uuid.UUID(REQUEST_ID)), None), (REQUEST_ID.encode(), None), (REQUEST_ID, 1)],
+)
+def test_approval_hash_refuses_wrong_types(request_id: object, note: object) -> None:
+    with pytest.raises(TypeError):
+        approval_request_hash(request_id=request_id, note=note)  # type: ignore[arg-type]
+
+
+_notes = st.none() | nfc_text
+
+
+@given(st.uuids(), _notes, st.uuids(), _notes)
+def test_approval_hash_equal_iff_same_request_and_same_stored_note(
+    first_id: uuid.UUID, first_note: str | None, second_id: uuid.UUID, second_note: str | None
+) -> None:
+    same = first_id == second_id and first_note == second_note
+    first = approval_request_hash(request_id=first_id, note=first_note)
+    second = approval_request_hash(request_id=second_id, note=second_note)
+    assert (first == second) is same
+
+
+@given(st.uuids(), nfc_text, st.data())
+def test_any_note_change_changes_approval_hash(
+    request_id: uuid.UUID, note: str, data: st.DataObject
+) -> None:
+    other = data.draw(nfc_text.filter(lambda text: text != note))
+    assert approval_request_hash(request_id=request_id, note=note) != approval_request_hash(
+        request_id=request_id, note=other
+    )
+
+
+@given(st.uuids(), st.text(_TEXT_CHARS, max_size=40))
+def test_nfc_and_nfd_notes_hash_equal(request_id: uuid.UUID, note: str) -> None:
+    nfd = unicodedata.normalize("NFD", note)
+    assert approval_request_hash(request_id=request_id, note=nfd) == approval_request_hash(
+        request_id=request_id, note=unicodedata.normalize("NFC", note)
+    )

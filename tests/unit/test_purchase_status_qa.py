@@ -16,21 +16,20 @@ from agentpay.domain.purchase import (
 )
 
 S = PurchaseStatus
-# DATA_MODEL §16.6. CANCELLED's trigger is undecided (M4-01), so no edge reaches it yet.
+# From M4 the domain table equals the database trigger's (DATA_MODEL §18.4, ADR-107):
+# APPROVED -> EXPIRED is added; the M5 edges (AUTHORIZED, EXECUTING, ...) return with M5's
+# trigger change. CANCELLED stays unreachable (ADR-103).
 ALLOWED = {
     (S.PENDING_APPROVAL, S.APPROVED),
     (S.PENDING_APPROVAL, S.DENIED),
     (S.PENDING_APPROVAL, S.EXPIRED),
-    (S.APPROVED, S.AUTHORIZED),
-    (S.AUTHORIZED, S.EXECUTING),
-    (S.EXECUTING, S.SUCCEEDED),
-    (S.EXECUTING, S.FAILED),
+    (S.APPROVED, S.EXPIRED),
 }
 TERMINAL = {S.DENIED, S.SUCCEEDED, S.FAILED, S.EXPIRED, S.CANCELLED}
 
 
 @pytest.mark.parametrize(("source", "target"), list(itertools.product(S, S)))
-def test_every_pair_matches_section_16_6(source: PurchaseStatus, target: PurchaseStatus) -> None:
+def test_every_pair_matches_section_18_4(source: PurchaseStatus, target: PurchaseStatus) -> None:
     assert can_transition(source, target) is ((source, target) in ALLOWED)
 
 
