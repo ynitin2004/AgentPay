@@ -29,6 +29,9 @@ from agentpay.domain.principals import ActorType
 _CORRELATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", re.ASCII)
 _CREDENTIAL_MARKER = "agp_"
 """ADR-069: a correlation ID never contains this, in any letter case."""
+_ACTORS_WITHOUT_ID = frozenset({ActorType.OPERATOR, ActorType.SYSTEM})
+"""Mirrors ``audit_events_actor_id_matches_type`` (ADR-096). Neither is a principal that
+authenticated, so neither can be a security-event principal."""
 
 
 def _require_aware(value: datetime, what: str) -> None:
@@ -54,14 +57,17 @@ def audit_timestamp(value: datetime) -> str:
 
 @dataclass(frozen=True, slots=True)
 class Actor:
-    """Who performed an action. Only the operator (the CLI) has no ID (ADR-064)."""
+    """Who performed an action. Only the operator (the CLI, ADR-064) and the system (a
+    background job, ADR-096) have no ID."""
 
     actor_type: ActorType
     actor_id: uuid.UUID | None
 
     def __post_init__(self) -> None:
-        if (self.actor_type is ActorType.OPERATOR) != (self.actor_id is None):
-            raise ValueError("an actor ID is required exactly when the actor is not the operator")
+        if (self.actor_type in _ACTORS_WITHOUT_ID) != (self.actor_id is None):
+            raise ValueError(
+                "an actor ID is required exactly when the actor is not the operator or the system"
+            )
 
     @classmethod
     def agent(cls, agent_id: uuid.UUID) -> Actor:
@@ -74,6 +80,10 @@ class Actor:
     @classmethod
     def operator(cls) -> Actor:
         return cls(ActorType.OPERATOR, None)
+
+    @classmethod
+    def system(cls) -> Actor:
+        return cls(ActorType.SYSTEM, None)
 
 
 def _require_plain_json(value: Any, path: str) -> None:
@@ -373,7 +383,7 @@ class SecurityEventRecord:
         self._check_types()
         _require_aware(self.created_at, "created_at")
         _require_correlation_id(self.correlation_id)
-        if self.principal_type is ActorType.OPERATOR:
+        if self.principal_type in _ACTORS_WITHOUT_ID:
             raise ValueError("a security event principal is an agent or a human")
         if (self.human_issuer is None) != (self.human_subject is None):
             raise ValueError("human issuer and subject are recorded together or not at all")
