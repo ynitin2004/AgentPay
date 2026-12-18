@@ -404,6 +404,29 @@ def test_a_request_denied_after_the_candidate_read_is_skipped_and_counters_move_
                 " WHERE id = %s AND status = 'PENDING_APPROVAL'",
                 (NOW, raced.request_id),
             )
+            # A deny writes its approval row in the same transaction (§18.8 step 8); without it
+            # reconciliation (d) rightly reports a human-approval request denied by nobody.
+            approver = uuid.uuid4()
+            _insert(conn, "human_principals", {"id": approver,
+                                               "issuer": "https://issuer.example.test",
+                                               "subject": f"req-expiry-{approver.hex[:12]}",
+                                               "created_at": EARLIEST,
+                                               "updated_at": EARLIEST})  # fmt: skip
+            _insert(conn, "tenant_memberships", {"id": uuid.uuid4(),
+                                                 "tenant_id": tenant.tenant_id,
+                                                 "human_principal_id": approver,
+                                                 "tenant_admin": False, "approver": True,
+                                                 "created_at": EARLIEST,
+                                                 "updated_at": EARLIEST})  # fmt: skip
+            _insert(conn, "approvals", {"id": uuid.uuid4(), "tenant_id": tenant.tenant_id,
+                                        "agent_id": tenant.agent_id,
+                                        "purchase_request_id": raced.request_id,
+                                        "approver_id": approver, "action": "DENY",
+                                        "outcome": "DENIED", "note": None,
+                                        "revalidation_decision": None,
+                                        "revalidation_reason_codes": None,
+                                        "revalidation_policy_version_id": None,
+                                        "decided_at": NOW})  # fmt: skip
 
     store.on_first_batch = deny
 

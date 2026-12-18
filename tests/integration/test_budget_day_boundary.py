@@ -183,8 +183,8 @@ class World:
         )
         return row
 
-    def reconciled(self) -> None:
-        assert_reconciled(self.engine, since=SINCE, tenant_id=self.env.tenant_id)
+    def reconciled(self, now: datetime | None = None) -> None:
+        assert_reconciled(self.engine, since=SINCE, tenant_id=self.env.tenant_id, now=now)
 
 
 def zoned_engine(settings: Settings, zone: str) -> sa.Engine:
@@ -379,8 +379,24 @@ def test_a_reservation_made_on_d_and_settled_or_expired_on_d_plus_one_changes_on
         store, FixedClock(janitor_at), UuidV7Generator(), correlation_id="qa-m3-09"
     )
 
-    assert (expiry.expired, expiry.failed, expiry.busy) == (1, 0, 0)
+    # From M4 the pass is request-driven (ADR-109): the committed request is still APPROVED and
+    # due (only M5's settle moves a request on), so it expires as a request too, with its
+    # COMMITTED hold and both counters untouched (§18.9 E2). The commit stays a direct
+    # commit_reservation call: no M4 path commits spend.
+    assert (expiry.expired, expiry.failed, expiry.busy, expiry.skipped) == (2, 0, 0, 0)
     assert world.counters() == {D: (0, 2_000_000), NEXT: (1_000_000, 0)}
+    requests = world.env.rows(
+        "SELECT r.id, r.status, a.metadata ->> 'reservation_status' AS hold"
+        " FROM agentpay.purchase_requests r LEFT JOIN agentpay.audit_events a"
+        " ON a.resource_id = r.id AND a.action = 'purchase_request.expired'"
+        " WHERE r.tenant_id = %s",
+        world.env.tenant_id,
+    )
+    assert {str(row["id"]): (row["status"], row["hold"]) for row in requests} == {
+        committed["request_id"]: ("EXPIRED", "COMMITTED"),
+        expiring["request_id"]: ("EXPIRED", "EXPIRED"),
+        today["request_id"]: ("APPROVED", None),
+    }
     expired = world.reservation(expiring["request_id"])
     assert expired is not None
     assert (expired["status"], expired["budget_period"]) == ("EXPIRED", D)
@@ -401,7 +417,7 @@ def test_a_reservation_made_on_d_and_settled_or_expired_on_d_plus_one_changes_on
     assert fits["decision"] == "REQUIRE_HUMAN_APPROVAL"
     assert fits["reservation"]["budget_period"] == NEXT.isoformat()
     assert world.counters() == {D: (0, 2_000_000), NEXT: (5_000_000, 0)}
-    world.reconciled()
+    world.reconciled(now=janitor_at)
 
 
 # ---- F-60: insufficient budget is a DENY, never an approval request -------------------------

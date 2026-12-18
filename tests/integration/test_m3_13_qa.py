@@ -6,8 +6,10 @@ ADR-097: a reservation is born ``HELD`` and a row that has left ``HELD`` refuses
 when it writes the same values; ``HELD -> terminal`` still works and still moves the counters.
 
 ADR-098: a database error while expiring one reservation rolls back that reservation only, is
-counted ``failed``, is logged at ERROR with the reservation id and SQLSTATE and no row values,
-and the pass goes on to other tenants. Any other exception still ends the pass.
+counted ``failed``, is logged at ERROR with the id and SQLSTATE and no row values, and the pass
+goes on to other tenants. Any other exception still ends the pass. From M4 (ADR-109) the pass
+is request-driven: the unit rolled back is the request with its hold, and the log line is
+``expiry_janitor.expiry_failed`` with the ``purchase_request_id``.
 
 Committed rows are left consistent with their buckets, so unscoped reconciliation elsewhere stays
 clean; the janitor only ever sees this module's tenants.
@@ -28,7 +30,6 @@ import sqlalchemy as sa
 from psycopg import errors, sql
 
 from agentpay.application.expire_reservations import (
-    ExpiredReservation,
     ExpiryCandidate,
     ExpiryResult,
     expire_reservations,
@@ -239,7 +240,12 @@ class Clock:
 
 class TenantsStore:
     """The SQL store, offering only the given tenants' candidates; optionally raising a
-    non-database error in ``release_reserved`` for one reservation."""
+    non-database error for one purchase request after every write of its expiry (request,
+    reservation and bucket) has run, when its ``purchase_request.expired`` audit row is added.
+
+    M4 (ADR-109) made the pass request-driven and its transaction a ``UnitOfWork``; the M3
+    store interface (``expire_if_due``/``release_reserved``) is gone. Raising at the last write
+    instead of after the reservation update makes the rollback check stronger, not weaker."""
 
     def __init__(
         self,
@@ -269,21 +275,44 @@ class TenantsStore:
             yield _Exploding(tx, self._explode_on)
 
 
-class _Exploding:
+class _ExplodingAudit:
     def __init__(self, inner: Any, explode_on: uuid.UUID | None) -> None:
         self._inner = inner
         self._explode_on = explode_on
 
-    def expire_if_due(self, candidate: ExpiryCandidate, now: datetime) -> Any:
-        return self._inner.expire_if_due(candidate, now)
-
-    def release_reserved(self, reservation: ExpiredReservation, now: datetime) -> None:
-        if reservation.reservation_id == self._explode_on:
+    def add(self, record: Any) -> None:
+        if record.resource_id == self._explode_on and record.action == "purchase_request.expired":
             raise RuntimeError("not a database error")
-        self._inner.release_reserved(reservation, now)
+        self._inner.add(record)
 
-    def add_audit(self, record: Any) -> None:
-        self._inner.add_audit(record)
+
+class _Exploding:
+    """The unit of work with its audit repository wrapped; everything else is the real one."""
+
+    def __init__(self, inner: Any, explode_on: uuid.UUID | None) -> None:
+        self._inner = inner
+        self.audit_events = _ExplodingAudit(inner.audit_events, explode_on)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def request_statuses(conn: psycopg.Connection, ids: list[uuid.UUID]) -> list[str]:
+    """The purchase requests' statuses, in the order of ``ids``."""
+    rows = dict(
+        conn.execute(
+            "SELECT id, status FROM agentpay.purchase_requests WHERE id = ANY(%s)", (ids,)
+        ).fetchall()
+    )
+    return [rows[i] for i in ids]
+
+
+def audit_count(conn: psycopg.Connection, tenant_id: uuid.UUID) -> int:
+    row = conn.execute(
+        "SELECT count(*) FROM agentpay.audit_events WHERE tenant_id = %s", (tenant_id,)
+    ).fetchone()
+    assert row is not None
+    return int(row[0])
 
 
 def run(store: Any, batch_size: int = 500) -> ExpiryResult:
@@ -328,19 +357,22 @@ def test_a_db_error_on_one_reservation_is_failed_logged_without_values_and_other
         assert result.stopped_early is False
         assert statuses(app, [bad.id]) == {bad.id: "HELD"}
         assert statuses(app, [g.id for g in good]) == {g.id: "EXPIRED" for g in good}
+        # M4: the request moves with its hold or not at all.
+        assert request_statuses(app, [bad.purchase_request_id]) == ["APPROVED"]
+        assert request_statuses(app, [g.purchase_request_id for g in good]) == ["EXPIRED"] * 2
         assert poisoned.counters(period=CREATED.date()) == (1, 0)  # rolled back
         assert healthy.counters(period=CREATED.date()) == (0, 0)
-        failures = [
-            r for r in caplog.records if r.getMessage() == "reservation_janitor.expiry_failed"
-        ]
+        assert audit_count(app, poisoned.tenant_id) == 0
+        # From M4 (ADR-109) the pass is request-driven: the failure names the request.
+        failures = [r for r in caplog.records if r.getMessage() == "expiry_janitor.expiry_failed"]
         assert len(failures) == 1
         [record] = failures
         assert record.levelno == logging.ERROR
-        assert record.__dict__["reservation_id"] == str(bad.id)
+        assert record.__dict__["purchase_request_id"] == str(bad.purchase_request_id)
         assert record.__dict__["sqlstate"] == "23514"
         assert record.exc_info is None and record.exc_text is None
         everything = " ".join(str(value) for value in record.__dict__.values())
-        secrets = (POISON_AMOUNT, poisoned.tenant_id, poisoned.agent_id, bad.purchase_request_id)
+        secrets = (POISON_AMOUNT, poisoned.tenant_id, poisoned.agent_id, bad.id)
         for value in secrets:
             assert str(value) not in everything
         # Nothing else logged anywhere carries the poisoned amount or the driver's message.
@@ -360,8 +392,9 @@ def test_a_db_error_on_one_reservation_is_failed_logged_without_values_and_other
         repaired = run(store, batch_size)
     assert (repaired.expired, repaired.failed) == (1, 0)
     assert statuses(app, [bad.id]) == {bad.id: "EXPIRED"}
+    assert request_statuses(app, [bad.purchase_request_id]) == ["EXPIRED"]
     for tenant in (poisoned.tenant_id, healthy.tenant_id):
-        assert_reconciled(engine, since=EARLIEST, tenant_id=tenant)
+        assert_reconciled(engine, since=EARLIEST, tenant_id=tenant, now=NOW)
 
 
 def test_a_non_database_error_ends_the_pass_and_rolls_back_that_reservation(
@@ -371,18 +404,23 @@ def test_a_non_database_error_ends_the_pass_and_rolls_back_that_reservation(
     agent.bucket(created_at=CREATED, reserved=100 + 200)
     first = agent.reservation(100, created_at=CREATED, expires_at=DUE - timedelta(minutes=5))
     second = agent.reservation(200, created_at=CREATED, expires_at=DUE)
-    store = TenantsStore(SqlReservationExpiryStore(engine), {agent.tenant_id}, first.id)
+    store = TenantsStore(
+        SqlReservationExpiryStore(engine), {agent.tenant_id}, first.purchase_request_id
+    )
 
     with pytest.raises(RuntimeError, match="not a database error"):
         run(store)
 
     assert statuses(app, [first.id, second.id]) == {first.id: "HELD", second.id: "HELD"}
+    assert request_statuses(app, [first.purchase_request_id, second.purchase_request_id]) == [
+        "APPROVED",
+        "APPROVED",
+    ]
     assert agent.counters(period=CREATED.date()) == (300, 0)
-    audit = app.execute(
-        "SELECT count(*) FROM agentpay.audit_events WHERE tenant_id = %s", (agent.tenant_id,)
-    ).fetchone()
-    assert audit == (0,)
+    assert audit_count(app, agent.tenant_id) == 0
 
     cleanup = run(TenantsStore(SqlReservationExpiryStore(engine), {agent.tenant_id}))
     assert (cleanup.expired, cleanup.failed) == (2, 0)
-    assert_reconciled(engine, since=EARLIEST, tenant_id=agent.tenant_id)
+    assert statuses(app, [first.id, second.id]) == {first.id: "EXPIRED", second.id: "EXPIRED"}
+    assert agent.counters(period=CREATED.date()) == (0, 0)
+    assert_reconciled(engine, since=EARLIEST, tenant_id=agent.tenant_id, now=NOW)
