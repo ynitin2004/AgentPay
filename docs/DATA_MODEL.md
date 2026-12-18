@@ -1686,7 +1686,7 @@ The 2 s idempotency lock timeout, the 500-row batch and the 24 h retention are c
 | Layer | M2 content |
 | --- | --- |
 | `agentpay.domain` | `purchase.py`: `PurchaseStatus` (full plan §6 set), `Decision`, `ReasonCode` (catalogue order), transition table (§16.6). `canonical.py`: §16.7 helpers and both hashes. `money.py` exists (M2-03) |
-| `agentpay.policy` (pure; added to the purity contract's `source_modules` by the task that creates it) | `document.py`: `PolicyDocument`, `CurrencyLimits`, validation (API_SPEC §13.1), canonical form. `evaluation.py`: `evaluate(request, agent_status, policy_version_or_none, now) -> PolicyDecision` (decision, reason codes, version ID), API_SPEC §13.3–§13.4 |
+| `agentpay.policy` (pure; added to the purity contract's `source_modules` by the task that creates it) | `document.py`: `PolicyDocument`, `CurrencyLimit`, validation (API_SPEC §13.1), `canonical_form`. `evaluation.py`: `evaluate_policy(proposal=, agent_suspended=, policy=, now=) -> PolicyEvaluation` (decision, reason codes, version ID), API_SPEC §13.3–§13.4. Agent status arrives as a bool because the layers contract keeps `agentpay.policy` independent of `agentpay.identity`; the use case maps `AgentStatus.SUSPENDED` to it |
 | `agentpay.application` | Use cases `create_policy_version`, `get_current_policy`, `list_policy_versions`, `create_purchase_request`, `list_purchase_requests`, `get_purchase_request`, `purge_idempotency_records`; repository protocols for the five tables; UoW attributes |
 | `agentpay.infrastructure` | `db/tables.py` additions; repositories with the §16.14 mapping; `schema_revision.KNOWN_SCHEMA_REVISIONS` gains the M2 revision (ADR-071) |
 | `apps/api` | Routers `policies.py`, `purchase_requests.py`; strict-integer transport schemas |
