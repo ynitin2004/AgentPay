@@ -291,6 +291,27 @@ def test_the_credential_rule_runs_after_nfc_normalisation() -> None:
         normalize_name("x" + ACUTE + "agp_")
 
 
+@pytest.mark.parametrize(
+    "inserted",
+    [0x00AD, 0x200D, 0x200B, 0x2060],
+    ids=["soft-hyphen", "zwj", "zwsp", "word-joiner"],
+)
+def test_an_invisible_character_inside_the_credential_prefix_does_not_hide_it(
+    inserted: int,
+) -> None:
+    # ADR-090 (QA-M2-13-O1): default-ignorable code points render as nothing, so a reader
+    # still sees agp_ and the check removes them first.
+    for value in ("ag" + chr(inserted) + "p_", "my agp" + chr(inserted) + "_key bot"):
+        with pytest.raises(InvalidNameError) as info:
+            normalize_name(value)
+        assert "agp" not in str(info.value).casefold()
+
+
+def test_removing_ignorables_for_the_prefix_check_does_not_change_the_stored_name() -> None:
+    value = "ag" + chr(0x200D) + "p bot"
+    assert normalize_name(value) == value
+
+
 @pytest.mark.parametrize("value", ["agp", "agp-bot", "ag_p", "a gp_", "agp bot_", "agpx_"])
 def test_names_near_agp_underscore_are_allowed(value: str) -> None:
     assert normalize_name(value) == value

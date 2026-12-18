@@ -335,7 +335,12 @@ _MAX_MINOR = "9007199254740991"
 def _merchant_list_check(column: str, *, at_least_one: bool) -> str:
     # Character-class backstop only; the slug pattern, uniqueness and order are agentpay.policy's.
     # An empty array has array_ndims NULL, so it reaches the ELSE branch.
-    joined_matches = f"array_to_string({column}, ',') ~ '^[a-z0-9-]{{1,64}}(,[a-z0-9-]{{1,64}})*$'"
+    # QA-M2-04a-1: the elements are joined with ',' for the pattern, so an element holding ','
+    # would read as two slugs; the empty-delimiter join refuses any ',' inside an element.
+    joined_matches = (
+        f"strpos(array_to_string({column}, ''), ',') = 0"
+        f" AND array_to_string({column}, ',') ~ '^[a-z0-9-]{{1,64}}(,[a-z0-9-]{{1,64}})*$'"
+    )
     if at_least_one:
         body = (
             f"cardinality({column}) BETWEEN 1 AND 100"

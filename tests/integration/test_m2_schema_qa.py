@@ -809,7 +809,7 @@ def test_the_policy_layer_refuses_a_merchant_id_containing_a_comma(merchant: str
 # QA-M2-04a-1 (Low): DATA_MODEL §16.3 says "Elements cannot contain ',', so joining is safe", but
 # the CHECK joins with ',' and tests the joined string, so {"a,b"} passes as two well-formed
 # slugs. agentpay.policy refuses it (test above), so only a writer that bypasses it is affected.
-@pytest.mark.xfail(strict=True, reason="QA-M2-04a-1: merchant-list CHECK accepts ',' in an element")
+# Fixed in place in f4472ce48603 (unreleased): the CHECK also refuses ',' inside an element.
 @pytest.mark.parametrize("column", ["allowed_merchants", "blocked_merchants"])
 def test_the_database_refuses_a_comma_inside_a_merchant_element(world: World, column: str) -> None:
     a = world.agents["a1"]

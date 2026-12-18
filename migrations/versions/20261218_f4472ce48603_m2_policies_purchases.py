@@ -96,12 +96,14 @@ CREATE TABLE agentpay.policy_versions (
       cardinality(allowed_merchants) BETWEEN 1 AND 100
       AND array_lower(allowed_merchants, 1) = 1
       AND array_position(allowed_merchants, NULL) IS NULL
+      AND strpos(array_to_string(allowed_merchants, ''), ',') = 0
       AND array_to_string(allowed_merchants, ',') ~ '^[a-z0-9-]{1,64}(,[a-z0-9-]{1,64})*$') END),
   CONSTRAINT policy_versions_blocked_merchants_valid CHECK (
       CASE WHEN array_ndims(blocked_merchants) > 1 THEN false ELSE (
       cardinality(blocked_merchants) <= 100
       AND array_position(blocked_merchants, NULL) IS NULL
       AND (cardinality(blocked_merchants) = 0 OR (array_lower(blocked_merchants, 1) = 1
+           AND strpos(array_to_string(blocked_merchants, ''), ',') = 0
            AND array_to_string(blocked_merchants, ',') ~ '^[a-z0-9-]{1,64}(,[a-z0-9-]{1,64})*$')))
       END),
   CONSTRAINT policy_versions_merchant_lists_disjoint CHECK (

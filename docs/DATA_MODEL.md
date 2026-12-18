@@ -1239,19 +1239,22 @@ CREATE TABLE agentpay.policy_versions (
   CONSTRAINT policy_versions_valid_until_sane CHECK (
       valid_until IS NULL OR (isfinite(valid_until) AND valid_until > created_at)),
   -- Character-class backstop only: the full slug pattern (no edge hyphen), uniqueness and
-  -- sort order are enforced in agentpay.policy. Elements cannot contain ',', so joining is safe.
+  -- sort order are enforced in agentpay.policy. The empty-delimiter strpos refuses ',' inside an
+  -- element (QA-M2-04a-1), so the ','-joined pattern sees exactly one slug per element.
   -- An empty array has array_ndims NULL, reaches ELSE, and fails the cardinality bound.
   CONSTRAINT policy_versions_allowed_merchants_valid CHECK (
       CASE WHEN array_ndims(allowed_merchants) > 1 THEN false ELSE (
       cardinality(allowed_merchants) BETWEEN 1 AND 100
       AND array_lower(allowed_merchants, 1) = 1
       AND array_position(allowed_merchants, NULL) IS NULL
+      AND strpos(array_to_string(allowed_merchants, ''), ',') = 0
       AND array_to_string(allowed_merchants, ',') ~ '^[a-z0-9-]{1,64}(,[a-z0-9-]{1,64})*$') END),
   CONSTRAINT policy_versions_blocked_merchants_valid CHECK (
       CASE WHEN array_ndims(blocked_merchants) > 1 THEN false ELSE (
       cardinality(blocked_merchants) <= 100
       AND array_position(blocked_merchants, NULL) IS NULL
       AND (cardinality(blocked_merchants) = 0 OR (array_lower(blocked_merchants, 1) = 1
+           AND strpos(array_to_string(blocked_merchants, ''), ',') = 0
            AND array_to_string(blocked_merchants, ',') ~ '^[a-z0-9-]{1,64}(,[a-z0-9-]{1,64})*$'))) END),
   CONSTRAINT policy_versions_merchant_lists_disjoint CHECK (NOT (allowed_merchants && blocked_merchants))
 );
