@@ -26,6 +26,8 @@ so a name that passes here never trips a ``CHECK`` and becomes a 500:
   be encoded as UTF-8, so it would fail at the driver as a 500); bidirectional controls, which
   reorder what a reviewer reads; and the Hangul fillers, which render blank but are letters, so
   the edge rule above does not see them (QA-M1-04-2).
+- Rejected anywhere (ADR-089): ``agp_`` in any letter case, after NFKC folding, so a stored
+  name can never hold an agent credential. The message does not repeat the value.
 """
 
 from __future__ import annotations
@@ -63,7 +65,16 @@ def normalize_name(value: str) -> str:
         raise InvalidNameError(
             "name must not start or end with whitespace or an invisible character"
         )
+    if _CREDENTIAL_PREFIX in unicodedata.normalize("NFKC", name).casefold():
+        raise InvalidNameError("name must not contain the agent credential prefix")
     return name
+
+
+# ADR-089 (QA-M1-O1). Judged on the NFKC case fold of the NFC name: stricter than the database
+# CHECK (``name !~* 'agp_'``), which sees only the stored NFC text, so a refused name never
+# reaches it, and a compatibility look-alike (full-width letters, U+FF3F, U+FE4D-U+FE4F) that
+# a reader would take for the prefix is refused too. The name is still stored as NFC.
+_CREDENTIAL_PREFIX = "agp_"
 
 
 def _without_trailing_modifiers(name: str) -> str:
