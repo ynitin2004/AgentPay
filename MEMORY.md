@@ -22,11 +22,12 @@ Date every environment fact. Delete entries that stop being true; do not append 
 - **Milestone:** M0 complete and merged (PR #1, `main` at `28e3f6d`, CI green). Report: `docs/reports/M0.md`.
   M1 (identity) merged to `main` (PR #2). Report: `docs/reports/M1.md`.
   M2 (policies, purchase requests) merged to `main` (PR #3). Report: `docs/reports/M2.md`.
-  M3 (budget reservation) complete on branch `m3/budgets` (2026-12-18): all M3 tasks ticked,
-  CI green on `e70102c` (run 50288612232). Not merged to `main`: needs the user's approval
-  (open a PR from `m3/budgets`). Report: `docs/reports/M3.md`. Next: M4 (human approvals).
-  Migrations head: `69a91957fb9a` on branch `m4/03` (M4-03: approvals, request `expires_at`,
-  human idempotency records; M3 was `f86fd9327d90`, M2 `f4472ce48603`). A worker process
+  M3 (budget reservation) merged to `main` (PR #4, `1067d0b`). Report: `docs/reports/M3.md`.
+  M4 (human approvals) complete on branch `m4/approvals` (2026-12-18), all tasks ticked; not
+  merged to `main` until the user merges the PR. Report: `docs/reports/M4.md`. Next: M5
+  (grants and execution), deferred by the user until they ask for it.
+  Migrations head: `69a91957fb9a` (M4: approvals, request `expires_at`, human idempotency
+  records; M3 was `f86fd9327d90`, M2 `f4472ce48603`). A worker process
   (`apps/worker`) runs in Compose: idempotency cleanup and reservation expiry.
 - **Exists:** governance files and five subagents; `docs/PRD.md`, `ARCHITECTURE.md`, `FAILURE_MATRIX.md`,
   `SECURITY.md`, `TESTING.md`; API skeleton (`/healthz`, `/readyz`, problem+json, JSON logs with

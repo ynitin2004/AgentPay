@@ -159,7 +159,7 @@ The old M4-03 ("reuse M1 human auth, approver role checks") is part of M4-11: `H
 | [x] M4-07 | QA | Policy or agent changed while pending: each row A2–A15 of DATA_MODEL §18.7 over HTTP, plus deny under each change (F-13, F-69, F-70, F-71) | Outcomes, reservation, counters, approval row and audit match the table; reconciliation empty (pass B) |
 | [x] M4-08 | QA | Concurrency test 5 (C-5, F-66): concurrent approve/approve, approve/deny, deny/deny on many requests; approve/deny racing the expiry janitor at the deadline (F-67); same key concurrently (F-62) | One valid transition per request; one approval row; reservation released or expired at most once; counters and reconciliation (a)–(d) clean (pass A) |
 | [x] M4-09 | QA | State-machine property test: random sequences of create, approve, deny, janitor ticks, clock moves, policy `PUT`s and agent suspend/revoke through the endpoints and the janitor; plus direct-SQL reopen attempts (F-76) | No terminal request or reservation is reopened; every observed transition is in the §18.4 table; counters equal the model; reconciliation empty (pass B) |
-| [ ] M4-10 | CO | Milestone report | Gate G3 |
+| [x] M4-10 | CO | Milestone report | Gate G3 |
 
 ## M5 — Grants and execution (week 8)
 
@@ -168,6 +168,8 @@ The old M4-03 ("reuse M1 human auth, approver role checks") is part of M4-11: `H
 
 | ID | Role | Task | Check |
 | --- | --- | --- | --- |
+| [ ] M5-00a | DEV + QA | M4 review L-1: `validate_note` refuses U+2028, U+2029 and U+FFF9–U+FFFB so it matches the database `[[:cntrl:]]` CHECK on glibc | Parity test: every note the validator accepts is stored, none gives a 500 |
+| [ ] M5-00b | ARC + DEV | M4 review L-2: grant issuance re-checks the request deadline, so an approve that committed after `expires_at` can never get a grant | Test: approved past the deadline → no grant |
 | [ ] M5-01 | DES | API spec: issue grant, execute (202 + `execution_id`), get execution, revoke grant; simulator API | Spec complete |
 | [ ] M5-02 | ARC | Grant and execution state machines; atomic claim; worker recovery sequence for each crash point | Failure-matrix rows complete |
 | [ ] M5-03 | DEV | `authorization_grants`: 256-bit token, hash stored, binding, expiry, revoke | Unit tests |
