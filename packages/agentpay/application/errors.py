@@ -114,6 +114,14 @@ class IdempotencyInProgressError(ApplicationError):
     code = "idempotency_in_progress"
 
 
+class BudgetBusyError(ApplicationError):
+    """The agent's budget bucket could not be locked within the lock timeout (DATA_MODEL
+    §17.5 steps 5a-5b, §17.13; ADR-095 (5)). Everything rolled back, the key is not consumed;
+    the caller retries (``503``, ``Retry-After: 1``)."""
+
+    code = "budget_busy"
+
+
 class CredentialNoLongerValidError(ApplicationError):
     """The identity re-check inside a create transaction (ADR-083) found the agent revoked or
     the presenting credential revoked or expired since authentication: ``401``. ``reason`` is

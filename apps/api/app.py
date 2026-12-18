@@ -51,7 +51,7 @@ from agentpay.infrastructure.readiness import (
     check_readiness,
     dependency_readiness_checks,
 )
-from agentpay.infrastructure.settings import Settings
+from agentpay.infrastructure.settings import DEFAULT_RESERVATION_TTL_SECONDS, Settings
 from agentpay.observability.metrics import AuthenticationMetrics
 from apps.api.auth import AgentAuthentication, AgentAuthServices, HumanAccess, ReaderAccess
 from apps.api.errors import install_error_handlers
@@ -151,13 +151,20 @@ def purchase_services(
     uow_factory: UnitOfWorkFactory,
     record_failures: RejectionRecordFailureCounter,
     counter: SecurityEventCounter,
+    *,
+    reservation_ttl_seconds: int = DEFAULT_RESERVATION_TTL_SECONDS,
 ) -> PurchaseServices:
-    """Wire the purchase-request use cases (DATA_MODEL §16.8, API_SPEC §6.14)."""
+    """Wire the purchase-request use cases (DATA_MODEL §16.8, §17.5, API_SPEC §6.14). The
+    process entrypoint passes ``Settings.reservation_ttl_seconds``; the default is ADR-094's."""
     clock = SystemClock()
     ids = UuidV7Generator()
     return PurchaseServices(
         create_purchase_request=CreatePurchaseRequest(
-            uow_factory, clock, ids, render_purchase_request
+            uow_factory,
+            clock,
+            ids,
+            render_purchase_request,
+            reservation_ttl_seconds=reservation_ttl_seconds,
         ),
         list_purchase_requests=ListPurchaseRequests(uow_factory),
         get_purchase_request=GetPurchaseRequest(uow_factory),

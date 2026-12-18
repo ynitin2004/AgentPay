@@ -32,6 +32,7 @@ from agentpay.application.create_purchase_request import (
     check_idempotency_key,
 )
 from agentpay.application.errors import (
+    BudgetBusyError,
     CredentialNoLongerValidError,
     IdempotencyInProgressError,
     IdempotencyKeyConflictError,
@@ -45,6 +46,7 @@ from agentpay.audit.actions import AuditAction, ResourceType
 from agentpay.audit.records import Actor
 from agentpay.domain.canonical import policy_content_hash, request_hash
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
+from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason
 from agentpay.identity.rejections import AuthFailureReason
@@ -53,6 +55,8 @@ from agentpay.identity.scopes import Scope
 NOW = datetime(2026, 12, 18, 10, 0, tzinfo=UTC)
 MAX_WIRE = 2**53 - 1
 KEY = "key-0001"
+TTL = 3600
+DAILY_LIMIT = 15_000_000
 
 
 class FakeClock:
@@ -78,6 +82,15 @@ def _render(view: PurchaseRequestView) -> bytes:
             "reason_codes": [code.value for code in view.reason_codes],
             "policy_version": view.policy_version,
             "description": view.description,
+            "reservation": (
+                None
+                if view.reservation is None
+                else {
+                    "status": view.reservation.status.value,
+                    "budget_period": view.reservation.budget_period.isoformat(),
+                    "expires_at": view.reservation.expires_at.isoformat(),
+                }
+            ),
         },
         sort_keys=True,
     ).encode()
@@ -113,7 +126,9 @@ class World:
             self.renders += 1
             return _render(view)
 
-        self.create = CreatePurchaseRequest(self.store.factory, self.clock, RandomIds(), render)
+        self.create = CreatePurchaseRequest(
+            self.store.factory, self.clock, RandomIds(), render, reservation_ttl_seconds=TTL
+        )
 
     def agent(
         self, status: AgentStatus = AgentStatus.ACTIVE, tenant_id: uuid.UUID | None = None
@@ -153,6 +168,7 @@ class World:
         valid_until: datetime | None = None,
         blocked: tuple[str, ...] = (),
         agent_id: uuid.UUID | None = None,
+        daily: int = DAILY_LIMIT,
     ) -> uuid.UUID:
         admin = AdminContext(
             tenant_id=self.tenant_id, actor=Actor.human(uuid.uuid4()), correlation_id="cid-adm"
@@ -166,7 +182,7 @@ class World:
             admin,
             target,
             PolicyDraft(
-                limits=(PolicyLimitInput("INR", maximum, threshold, 15_000_000),),
+                limits=(PolicyLimitInput("INR", maximum, threshold, daily),),
                 allowed_merchants=("merchant-flipkart-demo", "merchant-amazon-demo"),
                 blocked_merchants=blocked,
                 valid_until=valid_until,
@@ -180,6 +196,12 @@ class World:
 
     def records(self) -> list:  # type: ignore[type-arg]
         return list(self.store.state.idempotency_records.values())
+
+    def reservations(self) -> list:  # type: ignore[type-arg]
+        return list(self.store.state.spending_reservations.values())
+
+    def buckets(self) -> list:  # type: ignore[type-arg]
+        return list(self.store.state.budget_buckets.values())
 
     def audit(self, action: AuditAction) -> list:  # type: ignore[type-arg]
         return [r for r in self.store.state.audit if r.action is action]
@@ -259,6 +281,26 @@ def test_each_decision_is_stored_with_version_snapshot_audit_and_response(
     assert (record.created_at, record.expires_at) == (NOW, NOW + IDEMPOTENCY_RETENTION)
     body = json.loads(result.body)
     assert (body["decision"], body["policy_version"]) == (decision.value, 1)
+    reservations = world.reservations()
+    if decision is Decision.DENY:
+        # ADR-093: a policy DENY takes no bucket lock and holds nothing.
+        assert reservations == [] and world.buckets() == []
+        assert world.store.bucket_locks == 0
+        assert body["reservation"] is None
+    else:
+        [reservation] = reservations
+        assert (reservation.purchase_request_id, reservation.amount_minor) == (row.id, amount)
+        assert reservation.status is ReservationStatus.HELD
+        assert reservation.budget_period == NOW.date()
+        assert reservation.expires_at == NOW + timedelta(seconds=TTL)
+        [bucket] = world.buckets()
+        assert (bucket.reserved_minor, bucket.committed_minor) == (amount, 0)
+        assert bucket.limit_minor == DAILY_LIMIT
+        assert body["reservation"] == {
+            "status": "HELD",
+            "budget_period": "2026-12-18",
+            "expires_at": (NOW + timedelta(seconds=TTL)).isoformat(),
+        }
     [audit] = world.audit(AuditAction.PURCHASE_REQUEST_CREATED)
     assert audit.actor == Actor.agent(world.agent_id)
     assert (audit.resource_type, audit.resource_id) == (ResourceType.PURCHASE_REQUEST, row.id)
@@ -270,6 +312,8 @@ def test_each_decision_is_stored_with_version_snapshot_audit_and_response(
         "merchant_id": "merchant-flipkart-demo",
         "amount_minor": amount,
         "currency": "INR",
+        "reservation_id": None if not reservations else str(reservations[0].id),
+        "budget_period": None if not reservations else "2026-12-18",
     }
     assert world.store.lock_timeouts == [LOCK_TIMEOUT_MILLISECONDS]
     assert world.store.commits == 2  # the policy PUT, then this creation
@@ -334,6 +378,159 @@ def test_the_version_current_at_creation_is_the_one_recorded(world: World) -> No
     by_version = {row.policy_version_id: row for row in world.purchases()}
     assert by_version[first].decision is Decision.DENY
     assert by_version[second].decision is Decision.REQUIRE_HUMAN_APPROVAL
+
+
+# ---- budget step (DATA_MODEL §17.5, ADR-092 to ADR-095) --------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("used", "amount", "fits"),
+    [
+        (DAILY_LIMIT - 1_000_000, 1_000_000, True),  # exactly the limit: inclusive
+        (DAILY_LIMIT - 1_000_000, 1_000_001, False),  # limit + 1
+    ],
+)
+def test_budget_boundary_is_inclusive(world: World, used: int, amount: int, fits: bool) -> None:
+    world.policy()
+    world.create(world.context, "fill", _draft(amount_minor=used // 2))
+    world.create(world.context, "fill-2", _draft(amount_minor=used - used // 2))
+
+    result = world.create(world.context, KEY, _draft(amount_minor=amount))
+
+    row = world.store.state.purchase_requests[result.request_id]
+    [bucket] = world.buckets()
+    body = json.loads(result.body)
+    if fits:
+        assert (row.decision, row.reason_codes) == (Decision.AUTHORIZE, (ReasonCode.WITHIN_POLICY,))
+        assert bucket.reserved_minor == DAILY_LIMIT
+        assert body["reservation"]["status"] == "HELD"
+    else:
+        assert (row.decision, row.status, row.reason_codes) == (
+            Decision.DENY,
+            PurchaseStatus.DENIED,
+            (ReasonCode.DAILY_LIMIT_EXCEEDED,),
+        )
+        assert bucket.reserved_minor == used
+        assert body["reservation"] is None
+        assert len(world.reservations()) == 2
+
+
+def test_insufficient_budget_above_threshold_is_deny_never_pending_approval(world: World) -> None:
+    # F-60, ADR-093: AMOUNT_ABOVE_APPROVAL_THRESHOLD is dropped; nothing is held.
+    world.policy(daily=3_000_000)
+
+    result = world.create(world.context, KEY, _draft(amount_minor=3_000_001))
+
+    row = world.store.state.purchase_requests[result.request_id]
+    assert (row.decision, row.status, row.reason_codes) == (
+        Decision.DENY,
+        PurchaseStatus.DENIED,
+        (ReasonCode.DAILY_LIMIT_EXCEEDED,),
+    )
+    assert world.reservations() == []
+    [audit] = world.audit(AuditAction.PURCHASE_REQUEST_CREATED)
+    assert (audit.metadata["reservation_id"], audit.metadata["budget_period"]) == (None, None)
+
+
+def test_pending_approval_holds_budget(world: World) -> None:
+    world.policy()
+
+    result = world.create(world.context, KEY, _draft(amount_minor=6_499_900))
+
+    row = world.store.state.purchase_requests[result.request_id]
+    assert row.status is PurchaseStatus.PENDING_APPROVAL
+    [reservation] = world.reservations()
+    assert (reservation.purchase_request_id, reservation.status) == (
+        row.id,
+        ReservationStatus.HELD,
+    )
+    assert world.buckets()[0].reserved_minor == 6_499_900
+
+
+def test_policy_deny_with_exhausted_budget_reports_only_policy_codes(world: World) -> None:
+    world.policy(daily=2_000_000)
+    world.create(world.context, "fill", _draft(amount_minor=2_000_000))
+    locks = world.store.bucket_locks
+
+    result = world.create(world.context, KEY, _draft(amount_minor=8_000_001))
+
+    row = world.store.state.purchase_requests[result.request_id]
+    assert row.reason_codes == (ReasonCode.AMOUNT_EXCEEDS_TRANSACTION_MAX,)
+    assert world.store.bucket_locks == locks
+
+
+def test_limit_change_applies_on_the_next_request(world: World) -> None:
+    # ADR-092: the judged version's limit decides; the bucket records the admitted limit.
+    world.policy(daily=2_000_000)
+    world.create(world.context, "a", _draft(amount_minor=2_000_000))
+    denied = world.create(world.context, "b", _draft(amount_minor=1))
+    assert world.store.state.purchase_requests[denied.request_id].decision is Decision.DENY
+
+    world.policy(daily=3_000_000)
+    raised = world.create(world.context, "c", _draft(amount_minor=1_000_000))
+
+    assert world.store.state.purchase_requests[raised.request_id].decision is Decision.AUTHORIZE
+    [bucket] = world.buckets()
+    assert (bucket.limit_minor, bucket.reserved_minor) == (3_000_000, 3_000_000)
+
+    world.policy(daily=1_000_000)
+    lowered = world.create(world.context, "d", _draft(amount_minor=1))
+
+    assert world.store.state.purchase_requests[lowered.request_id].reason_codes == (
+        ReasonCode.DAILY_LIMIT_EXCEEDED,
+    )
+    # A lowered limit never rewrites the bucket or the holds already made.
+    [bucket] = world.buckets()
+    assert (bucket.limit_minor, bucket.reserved_minor) == (3_000_000, 3_000_000)
+    assert len(world.reservations()) == 2
+
+
+def test_bucket_is_the_utc_day_of_the_evaluation_instant(world: World) -> None:
+    world.policy()
+    world.clock.value = datetime(2026, 12, 18, 23, 59, 59, 999_999, tzinfo=UTC)
+    world.create(world.context, "a", _draft())
+    world.clock.value = datetime(2026, 12, 19, 0, 0, tzinfo=UTC)
+    world.create(world.context, "b", _draft())
+
+    periods = sorted(b.budget_period for b in world.buckets())
+    assert [str(p) for p in periods] == ["2026-12-18", "2026-12-19"]
+
+
+def test_budget_busy_creates_nothing_and_leaves_the_key_reusable(world: World) -> None:
+    world.policy()
+    world.store.bucket_lock_failure = BudgetBusyError()
+    commits = world.store.commits
+
+    with pytest.raises(BudgetBusyError):
+        world.create(world.context, KEY, _draft())
+
+    assert world.purchases() == [] and world.records() == [] and world.reservations() == []
+    assert world.audit(AuditAction.PURCHASE_REQUEST_CREATED) == []
+    assert world.store.commits == commits
+    world.store.bucket_lock_failure = None
+    assert not world.create(world.context, KEY, _draft()).replayed
+    assert len(world.reservations()) == 1
+
+
+def test_replay_never_reserves_twice(world: World) -> None:
+    world.policy()
+    first = world.create(world.context, KEY, _draft())
+    locks = world.store.bucket_locks
+
+    again = world.create(world.context, KEY, _draft())
+
+    assert again.replayed and again.body == first.body
+    assert len(world.reservations()) == 1
+    assert world.buckets()[0].reserved_minor == 2_000_000
+    assert world.store.bucket_locks == locks
+
+
+@pytest.mark.parametrize("ttl", [299, 86_401, 0, True])
+def test_reservation_ttl_outside_the_range_is_refused_at_wiring(world: World, ttl: int) -> None:
+    with pytest.raises(ValueError, match="reservation_ttl_seconds"):
+        CreatePurchaseRequest(
+            world.store.factory, world.clock, RandomIds(), _render, reservation_ttl_seconds=ttl
+        )
 
 
 # ---- idempotency -----------------------------------------------------------------------------
@@ -452,12 +649,17 @@ def test_a_failure_after_the_claim_leaves_nothing_and_the_key_reusable(world: Wo
     def broken(view: PurchaseRequestView) -> bytes:
         raise RuntimeError("renderer failed")
 
-    failing = CreatePurchaseRequest(world.store.factory, world.clock, RandomIds(), broken)
+    failing = CreatePurchaseRequest(
+        world.store.factory, world.clock, RandomIds(), broken, reservation_ttl_seconds=TTL
+    )
     with pytest.raises(RuntimeError):
         failing(world.context, KEY, _draft())
 
     assert world.purchases() == [] and world.records() == []
     assert world.audit(AuditAction.PURCHASE_REQUEST_CREATED) == []
+    # F-52: the reservation and the counter roll back with everything else.
+    assert world.reservations() == []
+    assert all(b.reserved_minor == 0 for b in world.store.state.budget_buckets.values())
     assert not world.create(world.context, KEY, _draft()).replayed
 
 

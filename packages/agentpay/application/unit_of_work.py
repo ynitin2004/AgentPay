@@ -14,6 +14,7 @@ from typing import Protocol, Self
 from agentpay.application.repositories import (
     AgentRepository,
     AuditEventRepository,
+    BudgetBucketRepository,
     CredentialRepository,
     HumanPrincipalRepository,
     IdempotencyRecordRepository,
@@ -21,6 +22,7 @@ from agentpay.application.repositories import (
     PurchaseRequestRepository,
     SecurityEventRepository,
     SpendingPolicyRepository,
+    SpendingReservationRepository,
     TenantMembershipRepository,
     TenantRepository,
 )
@@ -53,6 +55,12 @@ class UnitOfWork(Protocol):
 
     @property
     def idempotency_records(self) -> IdempotencyRecordRepository: ...
+
+    @property
+    def budget_buckets(self) -> BudgetBucketRepository: ...
+
+    @property
+    def spending_reservations(self) -> SpendingReservationRepository: ...
 
     @property
     def audit_events(self) -> AuditEventRepository: ...

@@ -67,7 +67,7 @@ def test_catalogue_matches_data_model() -> None:
         "currency",
         "budget_period",
     }
-    # DATA_MODEL §16.12.
+    # DATA_MODEL §16.12, plus §17.11 (M3).
     assert METADATA_KEYS[AuditAction.PURCHASE_REQUEST_CREATED] == {
         "decision",
         "reason_codes",
@@ -75,6 +75,8 @@ def test_catalogue_matches_data_model() -> None:
         "merchant_id",
         "amount_minor",
         "currency",
+        "reservation_id",
+        "budget_period",
     }
     assert METADATA_KEYS[AuditAction.PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT] == {
         "idempotency_key_sha256"

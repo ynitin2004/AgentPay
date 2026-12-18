@@ -57,7 +57,15 @@ def check_reservation(
     """
     if not isinstance(amount, PurchaseAmount):
         raise TypeError("amount must be a PurchaseAmount")
-    if committed + reserved + amount <= limit:
+    for name, value in (("reserved", reserved), ("committed", committed), ("limit", limit)):
+        if not isinstance(value, Money):
+            raise TypeError(f"{name} must be Money")
+        # compare() raises MoneyError(CURRENCY_MISMATCH); no FX (plan §2).
+        value.compare(amount)
+    # Plain ints, not Money addition: a sum above BIGINT_MAX cannot be a Money, but it is
+    # still a well-defined "does not fit" (QA M3-05a-D1).
+    total = committed.amount_minor + reserved.amount_minor + amount.amount_minor
+    if total <= limit.amount_minor:
         return _FITS
     return _EXCEEDED
 

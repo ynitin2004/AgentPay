@@ -127,12 +127,6 @@ def test_admission_at_bigint_limit_exact() -> None:
     assert fits(0, BIGINT_MAX - 1, 1, BIGINT_MAX)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=MoneyError,
-    reason="QA M3-05a-D1: counters + amount above 2**63-1 raise MoneyError(AMOUNT_OUT_OF_RANGE) "
-    "from Money.__add__ instead of returning DAILY_LIMIT_EXCEEDED",
-)
 def test_admission_sum_overflow_is_a_refusal_not_an_exception() -> None:
     # The sum cannot fit under any BIGINT limit, so the only correct answer is "does not fit".
     assert not fits(BIGINT_MAX, 0, 1, BIGINT_MAX)

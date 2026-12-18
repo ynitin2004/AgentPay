@@ -67,7 +67,10 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             uow_factory, metrics.rejection_record_failures, metrics.security_events
         ),
         purchases=purchase_services(
-            uow_factory, metrics.rejection_record_failures, metrics.security_events
+            uow_factory,
+            metrics.rejection_record_failures,
+            metrics.security_events,
+            reservation_ttl_seconds=settings.reservation_ttl_seconds,
         ),
     )
 
