@@ -24,6 +24,7 @@ from agentpay.application.errors import (
     AgentNameConflictError,
     CredentialHashCollisionError,
     CredentialRotationConflictError,
+    PolicyVersionConflictError,
     TenantNameConflictError,
 )
 from agentpay.application.repositories import (
@@ -31,6 +32,8 @@ from agentpay.application.repositories import (
     CredentialRow,
     HumanAuthorityRow,
     HumanPrincipalRow,
+    PolicyVersionRow,
+    SpendingPolicyRow,
     TenantMembershipRow,
     TenantRow,
 )
@@ -66,6 +69,8 @@ class IdentityState:
     human_principals: dict[uuid.UUID, HumanPrincipalRow] = field(default_factory=dict)
     memberships: dict[uuid.UUID, MembershipRow] = field(default_factory=dict)
     tenants: dict[uuid.UUID, TenantRow] = field(default_factory=dict)
+    spending_policies: dict[uuid.UUID, SpendingPolicyRow] = field(default_factory=dict)
+    policy_versions: dict[uuid.UUID, PolicyVersionRow] = field(default_factory=dict)
 
     def seed_tenant(self, tenant_id: uuid.UUID) -> None:
         """Add an ``ACTIVE`` tenant with a name unique to its ID, for tests that need only
@@ -86,6 +91,8 @@ class IdentityState:
             dict(self.human_principals),
             dict(self.memberships),
             dict(self.tenants),
+            dict(self.spending_policies),
+            dict(self.policy_versions),
         )
 
 
@@ -134,6 +141,12 @@ class FakeAgents:
     def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
         row = self._s.agents.get(agent_id)
         return row if row is not None and row.tenant_id == tenant_id else None
+
+    def lock_shared(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        return self.lock(tenant_id, agent_id)
+
+    def get(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        return self.lock(tenant_id, agent_id)
 
     def update(
         self,
@@ -434,6 +447,90 @@ class FakeTenantMemberships:
         return False
 
 
+class FakeSpendingPolicies:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def _find(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> SpendingPolicyRow | None:
+        return next(
+            (
+                row
+                for row in self._s.spending_policies.values()
+                if row.tenant_id == tenant_id and row.agent_id == agent_id
+            ),
+            None,
+        )
+
+    def add_if_absent(self, policy: SpendingPolicyRow) -> bool:
+        if self._find(policy.tenant_id, policy.agent_id) is not None:
+            return False
+        self._s.spending_policies[policy.id] = policy
+        return True
+
+    def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> SpendingPolicyRow | None:
+        return self._find(tenant_id, agent_id)
+
+    def advance(
+        self, tenant_id: uuid.UUID, policy_id: uuid.UUID, *, expected_version: int, now: datetime
+    ) -> bool:
+        row = self._s.spending_policies.get(policy_id)
+        if row is None or row.tenant_id != tenant_id or row.current_version != expected_version:
+            return False
+        self._s.spending_policies[policy_id] = dataclasses.replace(
+            row, current_version=expected_version + 1, updated_at=now
+        )
+        return True
+
+
+class FakePolicyVersions:
+    """Insert and read only, as the database grants (PR-4)."""
+
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, version: PolicyVersionRow) -> None:
+        if not version.limits:
+            raise AssertionError("a version is inserted with its limits (DM-9)")
+        for other in self._s.policy_versions.values():
+            if other.policy_id == version.policy_id and other.version == version.version:
+                raise PolicyVersionConflictError(version.version)
+        self._s.policy_versions[version.id] = version
+
+    def current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> PolicyVersionRow | None:
+        policy = FakeSpendingPolicies(self._s).lock(tenant_id, agent_id)
+        if policy is None:
+            return None
+        return next(
+            (
+                row
+                for row in self._s.policy_versions.values()
+                if row.policy_id == policy.id and row.version == policy.current_version
+            ),
+            None,
+        )
+
+    def list_versions(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        *,
+        before_version: int | None,
+        limit: int,
+    ) -> list[PolicyVersionRow]:
+        rows = sorted(
+            (
+                row
+                for row in self._s.policy_versions.values()
+                if row.tenant_id == tenant_id
+                and row.agent_id == agent_id
+                and (before_version is None or row.version < before_version)
+            ),
+            key=lambda row: row.version,
+            reverse=True,
+        )
+        return rows[:limit]
+
+
 class FakeUnitOfWork:
     def __init__(self, store: IdentityStore) -> None:
         self._store = store
@@ -443,6 +540,8 @@ class FakeUnitOfWork:
         self.credentials = FakeCredentials(self._work, store.credential_writes)
         self.human_principals = FakeHumanPrincipals(self._work)
         self.tenant_memberships = FakeTenantMemberships(self._work)
+        self.spending_policies = FakeSpendingPolicies(self._work)
+        self.policy_versions = FakePolicyVersions(self._work)
         self.audit_events = FakeAuditEvents(self._work)
         self.security_events = FakeSecurityEvents(self._work)
         self._committed = False

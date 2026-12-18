@@ -1,4 +1,5 @@
-"""The agent-list keyset cursor (DATA_MODEL §9.9, API_SPEC §1.5, ADR-065).
+"""The agent-list and policy-history keyset cursors (DATA_MODEL §9.9, API_SPEC §1.5, §6.13,
+ADR-065).
 
 base64url without padding of the compact JSON
 ``{"v":1,"c":"<created_at, RFC 3339 UTC, microseconds, Z>","i":"<agent_id>","s":<status|null>}``.
@@ -66,6 +67,33 @@ def decode_agent_cursor(cursor: str, status: AgentStatus | None) -> tuple[dateti
     if issued_for != expected:
         _refuse("issued for a different filter")
     return created_at, agent_id
+
+
+_VERSION_KEYS = frozenset({"v", "n"})
+_MAX_POLICY_VERSION = 2**31 - 1
+"""``policy_versions.version`` is a PostgreSQL ``integer``."""
+
+
+def encode_policy_version_cursor(version: int) -> str:
+    """The policy-history cursor (API_SPEC §6.13) that resumes strictly below ``version``:
+    base64url of ``{"v":1,"n":<version>}``. History has no filters, so none is bound."""
+    text = json.dumps({"v": CURSOR_VERSION, "n": version}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(text.encode("ascii")).decode("ascii").rstrip("=")
+
+
+def decode_policy_version_cursor(cursor: str) -> int:
+    """The version position, or ``InvalidCursorError``. An agent-list cursor has other keys
+    and is refused."""
+    payload = _payload(cursor)
+    if set(payload) != _VERSION_KEYS:
+        _refuse("unexpected keys")
+    version = payload["v"]
+    if type(version) is not int or version != CURSOR_VERSION:
+        _refuse("unsupported version")
+    position = payload["n"]
+    if type(position) is not int or not 1 <= position <= _MAX_POLICY_VERSION:
+        _refuse("bad position")
+    return position
 
 
 def _refuse(why: str) -> NoReturn:

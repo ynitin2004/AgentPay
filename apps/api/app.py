@@ -14,9 +14,12 @@ from agentpay.application.authenticate_agent import AuthenticateAgent
 from agentpay.application.authenticate_human import AuthenticateHuman
 from agentpay.application.authenticate_request import AuthenticateAgentRequest
 from agentpay.application.authentication_rejections import AuthenticationRejections
+from agentpay.application.create_policy_version import CreatePolicyVersion
 from agentpay.application.create_tenant import CreateTenant
 from agentpay.application.get_agent import GetAgent
+from agentpay.application.get_current_policy import GetCurrentPolicy
 from agentpay.application.list_agents import ListAgents
+from agentpay.application.list_policy_versions import ListPolicyVersions
 from agentpay.application.ports import (
     AUTHENTICATION_UNAVAILABLE_PRINCIPAL_TYPES,
     AuthenticationUnavailableCause,
@@ -51,8 +54,9 @@ from apps.api.health import ReadinessProbe, health_router
 from apps.api.middleware import RequestContextMiddleware
 from apps.api.request_size import RequestBodyLimitMiddleware
 from apps.api.routers.agents import agents_router
+from apps.api.routers.policies import policies_router
 from apps.api.routers.tenants import tenants_router
-from apps.api.services import IdentityAdminServices
+from apps.api.services import IdentityAdminServices, PolicyServices
 
 
 def readiness_probe(checks: Sequence[ReadinessCheck], timeout_seconds: float) -> ReadinessProbe:
@@ -120,18 +124,35 @@ def identity_admin_services(
     )
 
 
+def policy_services(
+    uow_factory: UnitOfWorkFactory,
+    record_failures: RejectionRecordFailureCounter,
+    counter: SecurityEventCounter,
+) -> PolicyServices:
+    """Wire the policy use cases (DATA_MODEL §16.9, API_SPEC §6.11-§6.13)."""
+    clock = SystemClock()
+    ids = UuidV7Generator()
+    return PolicyServices(
+        create_policy_version=CreatePolicyVersion(uow_factory, clock, ids),
+        get_current_policy=GetCurrentPolicy(uow_factory, clock),
+        list_policy_versions=ListPolicyVersions(uow_factory, clock),
+        record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
+    )
+
+
 def create_app(
     settings: Settings,
     readiness_checks: Sequence[ReadinessCheck] | None = None,
     agent_auth: AgentAuthServices | None = None,
     identity_admin: IdentityAdminServices | None = None,
+    policies: PolicyServices | None = None,
 ) -> FastAPI:
     """Build the API. ``readiness_checks`` defaults to ``dependency_readiness_checks``.
 
     ``agent_auth`` is what every endpoint authenticates with; without it they answer
     ``503 authentication_unavailable`` (fail closed). The human-only endpoints also need
-    ``identity_admin`` and fail closed the same way without it. The process entrypoint always
-    supplies both.
+    ``identity_admin`` (tenants and agents) or ``policies`` (policy endpoints) and fail closed
+    the same way without it. The process entrypoint always supplies all three.
 
     Raises ``ValueError`` if ``readiness_checks`` is empty: ``/readyz`` must check at least one
     dependency, or it would report ready with nothing verified.
@@ -155,4 +176,6 @@ def create_app(
             AgentAuthentication(agent_auth).principal, human_access.tenant_admin, identity_admin
         )
     )
+    policy_access = HumanAccess(agent_auth if policies is not None else None)
+    app.include_router(policies_router(policy_access.tenant_admin, policies))
     return app

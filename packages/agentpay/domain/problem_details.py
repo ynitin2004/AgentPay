@@ -40,6 +40,9 @@ class ProblemCode(StrEnum):
     AGENT_REVOKED = "agent_revoked"
     CREDENTIAL_ROTATION_CONFLICT = "credential_rotation_conflict"
     PAYLOAD_TOO_LARGE = "payload_too_large"
+    # M2 policy endpoints (API_SPEC §2.2, §6.11-§6.13).
+    POLICY_NOT_FOUND = "policy_not_found"
+    POLICY_VERSION_CONFLICT = "policy_version_conflict"
 
 
 _TITLES: dict[ProblemCode, str] = {
@@ -66,6 +69,8 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.AGENT_REVOKED: "Agent revoked",
     ProblemCode.CREDENTIAL_ROTATION_CONFLICT: "Credential rotation conflict",
     ProblemCode.PAYLOAD_TOO_LARGE: "Payload too large",
+    ProblemCode.POLICY_NOT_FOUND: "Policy not found",
+    ProblemCode.POLICY_VERSION_CONFLICT: "Policy version conflict",
 }
 
 

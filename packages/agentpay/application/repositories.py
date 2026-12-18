@@ -1,10 +1,12 @@
-"""Repository protocols for the identity tables (DATA_MODEL §3, §14).
+"""Repository protocols for the identity tables (DATA_MODEL §3, §14) and the M2 policy tables
+(DATA_MODEL §16.3, §16.15).
 
 Every tenant-owned method takes ``tenant_id``, except the two ``find_for_authentication``
 methods, which are how the tenant is learned (DATA_MODEL §9.6, §9.7), and the admin CLI's
 ``TenantMembershipRepository.lock_for_principal`` (§9.10). Methods named ``lock*`` take
-``SELECT ... FOR UPDATE`` row locks, in the order human principals -> memberships and
-agents -> credentials (ADR-063, DATA_MODEL §10).
+``SELECT ... FOR UPDATE`` row locks (``lock_shared``: ``FOR SHARE``), in the order human
+principals -> memberships and agents -> credentials -> spending policies (ADR-063, ADR-088,
+DATA_MODEL §10, §16.10).
 Conditional updates return whether a row changed, so a stale caller sees ``False`` instead of a
 silent success.
 """
@@ -84,6 +86,17 @@ class AgentRepository(Protocol):
 
     def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
         """``SELECT ... FOR UPDATE`` the agent in the tenant; ``None`` if it is not there."""
+        ...
+
+    def lock_shared(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        """``SELECT ... FOR SHARE`` the agent in the tenant; ``None`` if it is not there.
+
+        Keeps rotate, revoke and update (``FOR UPDATE``) out until commit while other share
+        holders run in parallel (policy ``PUT``, purchase creation; DATA_MODEL §16.10)."""
+        ...
+
+    def get(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        """The agent in the tenant, unlocked; ``None`` if it is not there."""
         ...
 
     def update(
@@ -252,6 +265,100 @@ class TenantMembershipRepository(Protocol):
     ) -> bool:
         """Set the role's flag and ``updated_at`` if the flag is not already set. Role flags
         only go from ``false`` to ``true`` in M1 (DATA_MODEL §8.3)."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class SpendingPolicyRow:
+    """One ``spending_policies`` row: the agent's policy and its current version number."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    current_version: int
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyLimitRow:
+    """One ``policy_limits`` row of a version (integer minor units, DATA_MODEL §16.3)."""
+
+    currency: str
+    per_transaction_max_minor: int
+    approval_threshold_minor: int
+    daily_limit_minor: int
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyVersionRow:
+    """One immutable ``policy_versions`` row with its ``policy_limits`` rows.
+
+    ``limits`` is ordered by currency and the merchant lists in code-point order, the order
+    of the canonical document (DATA_MODEL §16.7 (2))."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    policy_id: uuid.UUID
+    version: int
+    limits: tuple[PolicyLimitRow, ...]
+    allowed_merchants: tuple[str, ...]
+    blocked_merchants: tuple[str, ...]
+    valid_until: datetime | None
+    content_hash: bytes
+    created_by: uuid.UUID
+    effective_at: datetime
+    created_at: datetime
+
+    def __repr__(self) -> str:
+        return f"PolicyVersionRow(id={self.id!s}, version={self.version})"
+
+
+class SpendingPolicyRepository(Protocol):
+    """``spending_policies``: the per-agent serialisation point of a policy ``PUT`` (§16.9).
+    Nothing deletes a policy; only ``current_version`` and ``updated_at`` ever change."""
+
+    def add_if_absent(self, policy: SpendingPolicyRow) -> bool:
+        """``INSERT ... ON CONFLICT ON CONSTRAINT spending_policies_agent_key DO NOTHING``;
+        ``True`` if this row was inserted. Waits on a concurrent uncommitted insert for the
+        same agent, then returns ``False`` if that one committed."""
+        ...
+
+    def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> SpendingPolicyRow | None:
+        """``SELECT ... FOR UPDATE`` the agent's policy; ``None`` if the agent has none."""
+        ...
+
+    def advance(
+        self, tenant_id: uuid.UUID, policy_id: uuid.UUID, *, expected_version: int, now: datetime
+    ) -> bool:
+        """``current_version = expected_version + 1`` if it is still ``expected_version``."""
+        ...
+
+
+class PolicyVersionRepository(Protocol):
+    """``policy_versions`` and ``policy_limits``: insert and read only (PR-4)."""
+
+    def add(self, version: PolicyVersionRow) -> None:
+        """Insert the version and one ``policy_limits`` row per limit. Raises
+        ``PolicyVersionConflictError`` if the version number is taken
+        (``policy_versions_policy_version_key``, DATA_MODEL §16.14)."""
+        ...
+
+    def current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> PolicyVersionRow | None:
+        """The version ``spending_policies.current_version`` points at; ``None`` if the agent
+        has no policy."""
+        ...
+
+    def list_versions(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        *,
+        before_version: int | None,
+        limit: int,
+    ) -> list[PolicyVersionRow]:
+        """Version descending, strictly below ``before_version`` when given."""
         ...
 
 

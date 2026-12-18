@@ -43,6 +43,34 @@ class CredentialRotationConflictError(ApplicationError):
     code = "credential_rotation_conflict"
 
 
+class PolicyVersionConflictError(ApplicationError):
+    """A policy ``PUT`` whose ``base_version`` is not the agent's current version and whose
+    document differs from the current one (ADR-082). ``current_version`` is ``None`` when the
+    agent has no policy; after a bypassed lock (``policy_versions_policy_version_key``) it is
+    the version found to exist, a lower bound of the current one (DATA_MODEL §16.14)."""
+
+    code = "policy_version_conflict"
+
+    def __init__(self, current_version: int | None) -> None:
+        super().__init__("policy version conflict")
+        self.current_version = current_version
+
+
+class PolicyNotFoundError(ApplicationError):
+    """The agent exists in the caller's tenant but has no policy version yet."""
+
+    code = "policy_not_found"
+
+
+class InvalidPolicyError(ValueError):
+    """A policy document that breaks API_SPEC §13.1 (``422 validation_error``). ``field`` is
+    the body field it concerns; the message never echoes caller input."""
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
 class AuthenticationUnavailableError(ApplicationError):
     """Verification cannot complete; fail closed (``503``).
 
