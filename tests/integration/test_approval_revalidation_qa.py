@@ -800,6 +800,15 @@ def test_a4_pending_request_without_a_held_reservation_is_a_500_and_changes_noth
         " WHERE id = %s",
         (world.clock.current, hold["id"]),
     )
+    # The bucket counter is released with it, so only the request/hold pair is corrupt and later
+    # tests that reconcile every bucket do not trip over this tenant.
+    superuser.execute(
+        "UPDATE agentpay.budget_buckets b SET reserved_minor = b.reserved_minor - r.amount_minor"
+        " FROM agentpay.spending_reservations r WHERE r.id = %s"
+        " AND b.tenant_id = r.tenant_id AND b.agent_id = r.agent_id"
+        " AND b.budget_period = r.budget_period AND b.currency = r.currency",
+        (hold["id"],),
+    )
     before = world.state()
     audit_before = tenant_audit_count(world)
     response = world.act(action, request_id, key="corrupt")

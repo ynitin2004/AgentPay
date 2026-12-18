@@ -529,6 +529,16 @@ def test_a4_pending_request_without_a_held_reservation_is_an_invariant_violation
             " WHERE purchase_request_id = %s",
             (NOW, request_id),
         )
+        # Release the bucket counter too, as a real release would: only the request/reservation
+        # pair is corrupt, so later tests that reconcile every bucket do not see this one.
+        migrator.execute(
+            "UPDATE agentpay.budget_buckets b"
+            " SET reserved_minor = b.reserved_minor - r.amount_minor"
+            " FROM agentpay.spending_reservations r WHERE r.purchase_request_id = %s"
+            " AND b.tenant_id = r.tenant_id AND b.agent_id = r.agent_id"
+            " AND b.budget_period = r.budget_period AND b.currency = r.currency",
+            (request_id,),
+        )
     before = world.snapshot()
     call = world.approve if action == "approve" else world.deny
     with pytest.raises(InvariantViolationError):

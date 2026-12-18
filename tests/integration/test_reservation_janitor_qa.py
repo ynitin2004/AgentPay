@@ -90,8 +90,10 @@ def run_pass(
 
 @pytest.fixture
 def drained(store: SqlReservationExpiryStore, engine: sa.Engine) -> None:
-    """Expire every row already due at NOW, so this test's counts are its own."""
-    run_pass(store, correlation_id="qa-drain")
+    """Expire every row already due at NOW + 1 µs, the latest instant this file's passes use, so
+    a test's counts are its own. Other files share this fixed clock and can leave a hold due at
+    exactly NOW + 1 µs, which a drain at NOW would leave for a later pass to count."""
+    run_pass(store, NOW + timedelta(microseconds=1), correlation_id="qa-drain")
     assert_reconciled(engine, since=SINCE)
 
 
