@@ -443,7 +443,8 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     (
         "purchase_requests",
         "purchase_requests_reason_codes_valid",
-        {"decision": "DENY", "status": "DENIED", "reason_codes": ["DAILY_LIMIT_EXCEEDED"]},
+        # DAILY_LIMIT_EXCEEDED joined the catalogue in f86fd9327d90 (test_m3_schema.py).
+        {"decision": "DENY", "status": "DENIED", "reason_codes": ["BUDGET_EXCEEDED"]},
     ),
     (
         "purchase_requests",
@@ -575,6 +576,8 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
 ]
 # Reported only once purchase_requests_decision_status_m2 is out of the way (see below).
 SHADOWED = {"purchase_requests_status_valid", "purchase_requests_decision_valid"}
+# Added to an M2 table by a later revision; its rejection cases live with that revision's tests.
+ADDED_LATER = {"purchase_requests_daily_limit_alone"}  # f86fd9327d90, test_m3_schema.py
 
 
 @pytest.mark.parametrize(
@@ -599,7 +602,7 @@ def test_every_m2_check_constraint_has_a_rejection_case(migrator: psycopg.Connec
             (SCHEMA, list(M2_TABLES)),
         )
     }
-    assert declared == {constraint for _, constraint, _ in CHECK_CASES} | SHADOWED
+    assert declared == {constraint for _, constraint, _ in CHECK_CASES} | SHADOWED | ADDED_LATER
 
 
 @pytest.mark.parametrize(
@@ -1089,7 +1092,7 @@ def test_upgrade_downgrade_upgrade_changes_exactly_the_m2_objects(
         assert _catalog(conn) == before
         assert _versions(conn) == [PREVIOUS_REVISION]
 
-    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade M2 again")
+    _ok(postgres.alembic("upgrade", M2_REVISION, database=db), "upgrade M2 again")
     with postgres.connect_migrator(db) as conn:
         assert _catalog(conn) == after
 
