@@ -230,6 +230,9 @@ def test_a_due_held_reservation_expires_and_releases_its_amount_once(
     store: SqlReservationExpiryStore, agent: Agent
 ) -> None:
     agent.bucket(reserved=1_500, committed=2_000)
+    # The committed 2 000 is a real COMMITTED reservation, so the bucket reconciles (§17.9 (a))
+    # for any later unscoped check in the same process.
+    committed = agent.reservation(2_000, status="COMMITTED", expires_at=DUE)
     due = agent.reservation(1_000, expires_at=DUE)
     not_due = agent.reservation(500, expires_at=NOT_DUE)
 
@@ -238,6 +241,7 @@ def test_a_due_held_reservation_expires_and_releases_its_amount_once(
     assert first.expired >= 1
     assert agent.reservation_row(due) == ("EXPIRED", NOW)
     assert agent.reservation_row(not_due) == ("HELD", None)
+    assert agent.reservation_row(committed) == ("COMMITTED", DUE)
     assert agent.counters() == (500, 2_000)  # committed untouched: expiry is not a commit
     updated_at = agent.conn.execute(
         "SELECT updated_at FROM agentpay.budget_buckets WHERE tenant_id = %s",
@@ -249,6 +253,11 @@ def test_a_due_held_reservation_expires_and_releases_its_amount_once(
 
     assert agent.counters() == (500, 2_000)
     assert len(agent.audit_rows()) == 1
+    # Release the not-due hold as a settle would: a HELD row due at NOW + 1 µs would otherwise
+    # be expired by a later module's pass at that instant and change its exact counts.
+    with agent.conn.transaction():
+        settle(agent.conn, agent, not_due, "RELEASED")
+    assert agent.counters() == (0, 2_000)
 
 
 def test_expiry_writes_a_reservation_expired_audit_row_with_actor_system(
