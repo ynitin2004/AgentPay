@@ -508,7 +508,7 @@ locks rows in primary-key order with `SKIP LOCKED`.
 | Create purchase request | idempotency key → bucket (the request and reservation rows are new inserts) | M2, M3 |
 | Approve / deny | idempotency key → purchase request → reservation → bucket (deny only) | M4 |
 | Expire pending request (janitor) | purchase request (`SKIP LOCKED`) → reservation → bucket | M4 |
-| Expire reservation (janitor) | purchase request → reservation → bucket | M3 |
+| Expire reservation (janitor) | reservation → bucket in M3 (the application role cannot lock `purchase_requests` before M4 grants it `UPDATE`); from M4, purchase request → reservation → bucket ([DATA_MODEL §17.7, §17.8](DATA_MODEL.md)) | M3, M4 |
 | Issue grant | purchase request | M5 |
 | Execute claim | idempotency key → purchase request → grant | M5 |
 | Revoke grant | purchase request → grant (→ reservation → bucket if revocation releases; M5-02) | M5 |

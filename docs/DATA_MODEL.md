@@ -1731,7 +1731,7 @@ counter columns so bucket updates stay HOT-eligible).
 | BR-3 | One bucket per `(tenant, agent, currency, UTC day)` | `budget_buckets_key UNIQUE` | `INSERT ... ON CONFLICT DO NOTHING` |
 | BR-4 (INV-2) | A reservation belongs to exactly one purchase request, and a purchase request has at most one reservation | `spending_reservations_purchase_key UNIQUE (purchase_request_id)`; composite FK to the purchase | Inserted once, in the create transaction |
 | BR-5 | A reservation's tenant, agent, currency and amount equal its purchase's; its bucket is that agent's bucket for that currency and day | FK `(tenant_id, agent_id, purchase_request_id, currency, amount_minor) → purchase_requests`; FK `(tenant_id, agent_id, currency, budget_period) → budget_buckets_key` | Values copied from the validated proposal |
-| BR-6 (INV-3) | `HELD` leaves exactly once, to `COMMITTED`, `RELEASED` or `EXPIRED`; terminal never reopens | `BEFORE UPDATE` trigger `forbid_reservation_reopen`; `status`/`closed_at` consistency `CHECK`s; column grants | Conditional `UPDATE ... WHERE status = 'HELD'`; `domain.reservation` transition table |
+| BR-6 (INV-3) | `HELD` leaves exactly once, to `COMMITTED`, `RELEASED` or `EXPIRED`; terminal never reopens | `BEFORE INSERT OR UPDATE` trigger `forbid_reservation_reopen` (born `HELD`; terminal rows immutable, ADR-097); `status`/`closed_at` consistency `CHECK`s; column grants | Conditional `UPDATE ... WHERE status = 'HELD'`; `domain.reservation` transition table |
 | BR-7 | Bucket counters equal the sums of their reservations (`reserved` = Σ `HELD`, `committed` = Σ `COMMITTED`) | Cross-row: not a constraint | Counter change in the same transaction as the status change; reconciliation query §17.9 |
 | BR-8 | Expiry never happens before `expires_at` | `spending_reservations_expiry_not_early` | Janitor predicate `expires_at <= :now` |
 | BR-9 | A `DENY` purchase has no reservation; a non-`DENY` purchase created from M3 on has exactly one `HELD` (at creation) | Cross-table: not a constraint | Create transaction §17.5; reconciliation query §17.9 (b) |
@@ -1842,26 +1842,46 @@ filter by `tenant_id` as well (PR-1 rule); the unique index finds the row, the f
 
 #### Terminal-state trigger (BR-6)
 
-Column grants (§17.4) leave only `status` and `closed_at` writable; the trigger forbids any
-change to a row that has left `HELD`, and any status change other than out of `HELD`:
+Column grants (§17.4) leave only `status` and `closed_at` writable by the application. The
+trigger (ADR-097) binds every role, the table owner included, at both ends of BR-6:
+
+- **`INSERT`:** a reservation is born `HELD`. Any other status is refused
+  (`spending_reservations_created_held`), so no row can skip `HELD`; `closed_at IS NULL` then
+  follows from `spending_reservations_closed_iff_not_held`.
+- **`UPDATE`:** a row that has left `HELD` is immutable. Every `UPDATE` of it is refused
+  (`spending_reservations_terminal`), whatever columns it sets, even a write of the same values.
+  Settles never hit this: they filter `WHERE status = 'HELD'` (ADR-095 (2)), which matches no
+  terminal row. A `HELD` row may only leave to a terminal status, with `closed_at` set, by the
+  `CHECK`s above.
 
 ```sql
 CREATE FUNCTION agentpay.forbid_reservation_reopen() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-  IF OLD.status <> 'HELD'
-     AND (NEW.status IS DISTINCT FROM OLD.status OR NEW.closed_at IS DISTINCT FROM OLD.closed_at) THEN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status <> 'HELD' THEN
+      RAISE EXCEPTION 'reservation % must be created HELD, not %', NEW.id, NEW.status
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'spending_reservations_created_held';
+    END IF;
+  ELSIF OLD.status <> 'HELD' THEN
     RAISE EXCEPTION 'reservation % is %', OLD.id, OLD.status USING ERRCODE = 'check_violation',
           CONSTRAINT = 'spending_reservations_terminal';
   END IF;
   RETURN NEW;
 END $$;
-CREATE TRIGGER spending_reservations_forbid_reopen BEFORE UPDATE ON agentpay.spending_reservations
+CREATE TRIGGER spending_reservations_forbid_reopen
+  BEFORE INSERT OR UPDATE ON agentpay.spending_reservations
   FOR EACH ROW EXECUTE FUNCTION agentpay.forbid_reservation_reopen();
 REVOKE EXECUTE ON FUNCTION agentpay.forbid_reservation_reopen() FROM PUBLIC;
 ```
 
-`SECURITY INVOKER`, as §3.8.
+`SECURITY INVOKER`, as §3.8. A `NULL` status on `INSERT` passes the trigger (`NULL <> 'HELD'` is
+not true) and is refused by `NOT NULL`. Because a `BEFORE` trigger runs before `CHECK`s, an
+`INSERT` with a non-`HELD` status reports `spending_reservations_created_held`, not a `CHECK`
+name; the status and `closed_at` `CHECK`s are exercised through `UPDATE`s out of `HELD`.
+
+Not covered (accepted, ADR-097): the table owner can change non-status columns of a `HELD` row
+(the application cannot, by the column grants), and the owner can drop the trigger.
 
 #### Changes to existing tables (same revision)
 
