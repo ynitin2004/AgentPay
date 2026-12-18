@@ -571,6 +571,10 @@ class FakePurchaseRequests:
     def add(self, request: PurchaseRequestRow) -> None:
         if request.id in self._s.purchase_requests:
             raise AssertionError("purchase_requests_pkey")
+        if (request.decision is Decision.DENY) != (request.expires_at is None):
+            raise AssertionError("purchase_requests_expiry_presence")
+        if request.expires_at is not None and request.expires_at < request.created_at:
+            raise AssertionError("purchase_requests_expiry_valid")
         self._s.purchase_requests[request.id] = request
 
     def get(
@@ -638,6 +642,7 @@ class FakePurchaseRequests:
             ),
             created_at=row.created_at,
             updated_at=row.updated_at,
+            expires_at=row.expires_at,
         )
 
 

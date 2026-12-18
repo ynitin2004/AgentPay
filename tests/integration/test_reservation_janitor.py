@@ -105,7 +105,9 @@ class Agent:
                 "status": "APPROVED", "decision": "AUTHORIZE",
                 "reason_codes": ["WITHIN_POLICY"], "policy_version_id": self.version_id,
                 "policy_snapshot": Jsonb({"limits": []}), "request_hash": b"\x03" * 32,
-                "created_at": created_at, "updated_at": created_at})  # fmt: skip
+                "created_at": created_at, "updated_at": created_at,
+                # From 69a91957fb9a the request carries its reservation's deadline.
+                "expires_at": expires_at})  # fmt: skip
             _insert(self.conn, "spending_reservations", {
                 "id": reservation_id, "tenant_id": self.tenant_id, "agent_id": self.agent_id,
                 "purchase_request_id": purchase_id, "currency": "INR",

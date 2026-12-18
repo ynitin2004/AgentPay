@@ -16,6 +16,7 @@ import pytest
 import sqlalchemy as sa
 from fastapi.testclient import TestClient
 
+from agentpay.infrastructure.db.repositories import SqlPurchaseRequestRepository
 from agentpay.infrastructure.settings import Settings
 
 from .conftest import PostgresInstance
@@ -181,6 +182,45 @@ def test_a_pending_approval_holds_budget(env: Env) -> None:
     [reservation] = reservations(env)
     assert str(reservation["purchase_request_id"]) == body["request_id"]
     assert buckets(env)[0]["reserved_minor"] == 6_499_900
+
+
+def test_a_created_request_has_its_reservations_deadline_and_a_deny_has_none(
+    env: Env, engine: sa.Engine
+) -> None:
+    # DATA_MODEL §18.6, AP-7 (M4-03): one instant, written to both rows by the create
+    # transaction; NULL for a policy DENY and for a DAILY_LIMIT_EXCEEDED DENY (step 5c).
+    put_policy(env, limits(inr_daily=9_000_000), None)
+    pending = created(env.post(purchase(amount_minor=6_499_900), key="k-pending"))
+    authorized = created(env.post(purchase(amount_minor=2_000_000), key="k-authorized"))
+    policy_deny = created(env.post(purchase(amount_minor=9_000_000), key="k-policy-deny"))
+    budget_deny = created(env.post(purchase(amount_minor=1_000_000), key="k-budget-deny"))
+    assert (pending["status"], authorized["status"]) == ("PENDING_APPROVAL", "APPROVED")
+    assert policy_deny["reason_codes"] == ["AMOUNT_EXCEEDS_TRANSACTION_MAX"]
+    assert budget_deny["reason_codes"] == ["DAILY_LIMIT_EXCEEDED"]
+
+    deadlines = {
+        str(r["id"]): (r["expires_at"], r["reservation_expires_at"])
+        for r in env.rows(
+            "SELECT p.id, p.expires_at, r.expires_at AS reservation_expires_at"
+            " FROM agentpay.purchase_requests p LEFT JOIN agentpay.spending_reservations r"
+            " ON r.purchase_request_id = p.id AND r.tenant_id = p.tenant_id"
+            " WHERE p.tenant_id = %s",
+            env.tenant_id,
+        )
+    }
+
+    for body in (pending, authorized):
+        expires_at, reservation_expires_at = deadlines[body["request_id"]]
+        assert expires_at is not None and expires_at == reservation_expires_at
+    for body in (policy_deny, budget_deny):
+        assert deadlines[body["request_id"]] == (None, None)
+    # The purchase representation the read use cases get carries the stored value.
+    with engine.connect() as connection:
+        repository = SqlPurchaseRequestRepository(connection)
+        for body in (pending, authorized, policy_deny, budget_deny):
+            view = repository.get(env.tenant_id, uuid.UUID(body["request_id"]), agent_id=None)
+            assert view is not None
+            assert view.expires_at == deadlines[body["request_id"]][0]
 
 
 def test_a_limit_change_applies_on_the_next_request(env: Env) -> None:

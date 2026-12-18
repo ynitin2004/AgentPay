@@ -356,6 +356,8 @@ class CreatePurchaseRequest:
                 request_hash=record.request_hash,
                 created_at=now,
                 updated_at=now,
+                # DATA_MODEL §18.6: the reservation's deadline is the request's; DENY has none.
+                expires_at=None if decision is Decision.DENY else budget.expires_at,
             )
             uow.purchase_requests.add(row)
             reservation = None
@@ -620,4 +622,5 @@ def _view(
         ),
         created_at=row.created_at,
         updated_at=row.updated_at,
+        expires_at=row.expires_at,
     )

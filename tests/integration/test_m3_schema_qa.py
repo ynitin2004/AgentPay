@@ -27,6 +27,7 @@ from .conftest import SCHEMA, PostgresInstance
 
 pytestmark = pytest.mark.integration
 
+M4 = "69a91957fb9a"
 M3 = "f86fd9327d90"
 M2 = "f4472ce48603"
 NOW = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
@@ -105,6 +106,7 @@ class Seed:
     other_tenant: uuid.UUID
     other_agent: uuid.UUID
     versions: dict[uuid.UUID, uuid.UUID]
+    m4: bool = True
 
     def purchase(self, agent: uuid.UUID | None = None, **over: Any) -> dict[str, Any]:
         agent = agent or self.agent
@@ -115,7 +117,12 @@ class Seed:
                "reason_codes": ["WITHIN_POLICY"], "policy_version_id": self.versions[agent],
                "policy_snapshot": Jsonb({"limits": []}), "request_hash": b"\x07" * 32,
                "created_at": NOW, "updated_at": NOW}  # fmt: skip
-        return row | over
+        row = row | over
+        # From M4 (DATA_MODEL §18.3): the reservation's deadline (reservation_for's NOW + TTL)
+        # on a non-DENY row, NULL on a DENY. A seed on a pre-M4 revision has no such column.
+        if self.m4 and "expires_at" not in over:
+            row["expires_at"] = None if row["decision"] == "DENY" else NOW + TTL
+        return row
 
     def bucket(self, agent: uuid.UUID | None = None, **over: Any) -> dict[str, Any]:
         agent = agent or self.agent
@@ -151,7 +158,7 @@ class Seed:
         return r
 
 
-def _seed(conn: psycopg.Connection) -> Seed:
+def _seed(conn: psycopg.Connection, *, m4: bool = True) -> Seed:
     tenant, agent, agent2, other_tenant, other_agent, principal = (_id() for _ in range(6))
     for t in (tenant, other_tenant):
         _insert(conn, "tenants", {"id": t, "name": f"qa-{t.hex[:12]}", "status": "ACTIVE",
@@ -175,7 +182,7 @@ def _seed(conn: psycopg.Connection) -> Seed:
                                           "created_by": principal, "effective_at": NOW,
                                           "created_at": NOW})  # fmt: skip
         versions[a] = version
-    return Seed(conn, tenant, agent, agent2, other_tenant, other_agent, versions)
+    return Seed(conn, tenant, agent, agent2, other_tenant, other_agent, versions, m4)
 
 
 @pytest.fixture
@@ -778,8 +785,10 @@ def test_audit_accepts_system_actor_without_id_and_reservation_resource(seed: Se
              "audit_events_resource_type_valid")  # fmt: skip
 
 
-def test_known_schema_revisions_end_with_m3() -> None:
-    assert KNOWN_SCHEMA_REVISIONS[-2:] == (M2, M3)
+def test_known_schema_revisions_hold_m3_between_m2_and_m4() -> None:
+    # From M4-03 the head is M4 (test_m4_schema_qa.py checks it); M3 stays known, in order.
+    at = KNOWN_SCHEMA_REVISIONS.index(M3)
+    assert KNOWN_SCHEMA_REVISIONS[at - 1 : at + 2] == (M2, M3, M4)
 
 
 # ---- migration cycle -------------------------------------------------------------------------
@@ -809,14 +818,16 @@ def _ok(result: Any, what: str) -> None:
     assert result.returncode == 0, f"{what}: {result.returncode}\n{result.stdout}\n{result.stderr}"
 
 
-def test_head_is_m3_and_round_trip_on_an_empty_database(
+def test_m3_revision_round_trips_on_an_empty_database(
     postgres: PostgresInstance, fresh_database: str
 ) -> None:
+    # The head is M4 from M4-03; this cycle targets the M3 revision explicitly, as M3-03 did.
     db = fresh_database
-    heads = postgres.alembic("heads", database=db)
-    _ok(heads, "alembic heads")
-    assert heads.stdout.split()[0] == M3
-    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade head")
+    history = postgres.alembic("history", "-r", f"{M2}:{M4}", database=db)
+    _ok(history, "alembic history")
+    assert f"{M2} -> {M3}" in history.stdout
+    assert f"{M3} -> {M4}" in history.stdout
+    _ok(postgres.alembic("upgrade", M3, database=db), "upgrade M3")
     with postgres.connect_migrator(db) as m:
         assert _version(m) == [M3]
         assert _m3_objects(m) == (2, 1, 2, 1)
@@ -826,7 +837,7 @@ def test_head_is_m3_and_round_trip_on_an_empty_database(
         assert _m3_objects(m) == (0, 0, 0, 0)
     # The M2 rules are back: the M3-only values are refused again.
     with postgres.connect_app(db) as a, a.transaction(force_rollback=True):
-        s = _seed(a)
+        s = _seed(a, m4=False)
         _refused(a, lambda: _insert(a, "purchase_requests", s.purchase(
             decision="DENY", status="DENIED", reason_codes=["DAILY_LIMIT_EXCEEDED"])),
             "purchase_requests_reason_codes_valid")  # fmt: skip
@@ -838,13 +849,13 @@ def test_head_is_m3_and_round_trip_on_an_empty_database(
                  "audit_events_actor_type_valid")  # fmt: skip
         _refused(a, lambda: _insert(a, "audit_events", _audit(s, actor_type="operator")),
                  "audit_events_resource_type_valid")  # fmt: skip
-    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade head again")
+    _ok(postgres.alembic("upgrade", M3, database=db), "upgrade M3 again")
     with postgres.connect_migrator(db) as m:
         assert _version(m) == [M3]
         assert _m3_objects(m) == (2, 1, 2, 1)
     # Privileges survive the cycle (they are re-applied, not inherited from the first run).
     with postgres.connect_app(db) as a, a.transaction(force_rollback=True):
-        _probe_no_delete(_seed(a))
+        _probe_no_delete(_seed(a, m4=False))
 
 
 @pytest.mark.parametrize("kind", ["daily_limit", "system_actor", "reservation_resource"])
@@ -852,9 +863,9 @@ def test_downgrade_refuses_while_an_m3_only_value_is_stored(
     postgres: PostgresInstance, fresh_database: str, kind: str
 ) -> None:
     db = fresh_database
-    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade head")
+    _ok(postgres.alembic("upgrade", M3, database=db), "upgrade M3")
     with postgres.connect_app(db) as a, a.transaction():
-        s = _seed(a)
+        s = _seed(a, m4=False)
         if kind == "daily_limit":
             denied = s.purchase(
                 decision="DENY", status="DENIED", reason_codes=["DAILY_LIMIT_EXCEEDED"]

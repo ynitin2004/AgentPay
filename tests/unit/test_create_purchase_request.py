@@ -91,6 +91,7 @@ def _render(view: PurchaseRequestView) -> bytes:
                     "expires_at": view.reservation.expires_at.isoformat(),
                 }
             ),
+            "expires_at": None if view.expires_at is None else view.expires_at.isoformat(),
         },
         sort_keys=True,
     ).encode()
@@ -445,6 +446,45 @@ def test_pending_approval_holds_budget(world: World) -> None:
         ReservationStatus.HELD,
     )
     assert world.buckets()[0].reserved_minor == 6_499_900
+
+
+@pytest.mark.parametrize(
+    ("amount", "status"),
+    [(2_000_000, PurchaseStatus.APPROVED), (6_499_900, PurchaseStatus.PENDING_APPROVAL)],
+)
+def test_a_non_deny_request_has_its_reservations_deadline(
+    world: World, amount: int, status: PurchaseStatus
+) -> None:
+    # DATA_MODEL §18.6, AP-7: one instant, written to both rows.
+    world.policy()
+
+    result = world.create(world.context, KEY, _draft(amount_minor=amount))
+
+    row = world.store.state.purchase_requests[result.request_id]
+    [reservation] = world.reservations()
+    assert row.status is status
+    assert row.expires_at == reservation.expires_at == NOW + timedelta(seconds=TTL)
+    assert json.loads(result.body)["expires_at"] == (NOW + timedelta(seconds=TTL)).isoformat()
+
+
+@pytest.mark.parametrize(
+    ("daily", "amount", "reasons"),
+    [
+        (DAILY_LIMIT, 8_000_001, (ReasonCode.AMOUNT_EXCEEDS_TRANSACTION_MAX,)),
+        # A budget denial at step 5c is a DENY too, with no deadline.
+        (3_000_000, 3_000_001, (ReasonCode.DAILY_LIMIT_EXCEEDED,)),
+    ],
+)
+def test_a_deny_has_no_deadline(
+    world: World, daily: int, amount: int, reasons: tuple[ReasonCode, ...]
+) -> None:
+    world.policy(daily=daily)
+
+    result = world.create(world.context, KEY, _draft(amount_minor=amount))
+
+    row = world.store.state.purchase_requests[result.request_id]
+    assert (row.decision, row.reason_codes, row.expires_at) == (Decision.DENY, reasons, None)
+    assert json.loads(result.body)["expires_at"] is None
 
 
 def test_policy_deny_with_exhausted_budget_reports_only_policy_codes(world: World) -> None:

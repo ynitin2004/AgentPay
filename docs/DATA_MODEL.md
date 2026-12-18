@@ -2211,7 +2211,8 @@ data rewrite of append-only tables).
 
 ### 18.3 Tables and changes to existing tables
 
-One Alembic revision, `down_revision = "f86fd9327d90"`, owned by M4-03 (ADR-110). It creates one
+One Alembic revision, `69a91957fb9a` (`migrations/versions/20261218_69a91957fb9a_m4_approvals.py`),
+`down_revision = "f86fd9327d90"`, owned by M4-03 (ADR-110). It creates one
 table and changes three. Statement order in `upgrade()`:
 
 1. `tenant_memberships_tenant_principal_key`.

@@ -54,7 +54,9 @@ M2_TABLES = (
 )
 # Revision f86fd9327d90 (DATA_MODEL §17); their rules are tests/integration/test_m3_schema.py's.
 M3_TABLES = ("budget_buckets", "spending_reservations")
-SCHEMA_TABLES = ALL_TABLES + M2_TABLES + M3_TABLES
+# Revision 69a91957fb9a (DATA_MODEL §18); its rules are tests/integration/test_m4_schema.py's.
+M4_TABLES = ("approvals",)
+SCHEMA_TABLES = ALL_TABLES + M2_TABLES + M3_TABLES + M4_TABLES
 IDENTITY_REVISION = "18bb3aa4fb5a"
 FUNCTION_DEFAULT_REVISION = "da22c6d2308c"
 HARDENING_REVISION = "4f0ffc4a5b5a"
@@ -1313,6 +1315,7 @@ def test_the_only_functions_in_the_schema_are_the_migrations_own(
     ]
     assert sorted(functions) == [
         "agentpay.forbid_identity_reopen()",
+        "agentpay.forbid_purchase_request_reopen()",  # 69a91957fb9a
         "agentpay.forbid_reservation_reopen()",  # f86fd9327d90
     ]
 
@@ -1349,8 +1352,9 @@ def test_each_downgrade_removes_exactly_what_its_upgrade_added(
     _ok(postgres.alembic("upgrade", "head", database=db), "upgrade head")
     with postgres.connect_migrator(db) as conn:
         tables_and_indexes, functions, function_defaults = _objects(conn)
-        # forbid_identity_reopen and forbid_reservation_reopen (f86fd9327d90).
-        assert functions == 2
+        # forbid_identity_reopen, forbid_reservation_reopen (f86fd9327d90) and
+        # forbid_purchase_request_reopen (69a91957fb9a).
+        assert functions == 3
         assert function_defaults == 1
         assert tables_and_indexes > len(ALL_TABLES)
 
@@ -1367,11 +1371,11 @@ def test_each_downgrade_removes_exactly_what_its_upgrade_added(
         ).fetchone()
         assert row == (0,)
 
-    # To head, where the counts were taken: f4472ce48603 and f86fd9327d90 add relations (and
-    # the second a function) after the identity ones.
+    # To head, where the counts were taken: f4472ce48603, f86fd9327d90 and 69a91957fb9a add
+    # relations (and the last two a function each) after the identity ones.
     _ok(postgres.alembic("upgrade", "head", database=db), "upgrade again")
     with postgres.connect_migrator(db) as conn:
-        assert _objects(conn) == (tables_and_indexes, 2, 1)
+        assert _objects(conn) == (tables_and_indexes, 3, 1)
 
 
 # ---- M1-22 schema hardening (4f0ffc4a5b5a) ---------------------------------------------------

@@ -86,7 +86,7 @@ def test_a_direct_terminal_insert_is_refused_for_app_and_owner(
 ) -> None:
     agent = make_agent(app, EARLIEST)
     agent.bucket(created_at=CREATED, committed=1_000 if status == "COMMITTED" else 0)
-    purchase_id = agent.purchase(1_000, created_at=CREATED)
+    purchase_id = agent.purchase(1_000, created_at=CREATED, expires_at=DUE)
     connect = postgres.connect_app if role == "app" else postgres.connect_migrator
     with connect() as conn, pytest.raises(psycopg.Error) as refused:
         insert(conn, "spending_reservations", reservation_row(agent, purchase_id, status))

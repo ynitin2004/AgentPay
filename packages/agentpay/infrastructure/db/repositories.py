@@ -895,9 +895,10 @@ def _sqlstate(error: DBAPIError) -> str | None:
 
 
 class SqlPurchaseRequestRepository:
-    """Implements ``agentpay.application.repositories.PurchaseRequestRepository``. Insert only:
-    the application role has no ``UPDATE`` or ``DELETE`` on ``purchase_requests`` (PR-8).
-    Every constraint violation propagates as a ``500`` (DATA_MODEL §16.14)."""
+    """Implements ``agentpay.application.repositories.PurchaseRequestRepository``. Insert only
+    so far: from M4 the application role may update ``status`` and ``updated_at`` through a
+    legal transition (DATA_MODEL §18.4, §18.5), and nothing here does yet; never ``DELETE``.
+    Every constraint violation propagates as a ``500`` (DATA_MODEL §16.14, §18.13)."""
 
     def __init__(self, connection: sa.Connection) -> None:
         self._connection = connection
@@ -924,6 +925,7 @@ class SqlPurchaseRequestRepository:
                 request_hash=request.request_hash,
                 created_at=request.created_at,
                 updated_at=request.updated_at,
+                expires_at=request.expires_at,
             )
         )
 
@@ -991,6 +993,7 @@ def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
             _sr.expires_at.label("reservation_expires_at"),
             _pr.created_at,
             _pr.updated_at,
+            _pr.expires_at,
         )
         .select_from(
             purchase_requests.outerjoin(
@@ -1041,6 +1044,7 @@ def _purchase_view(row: sa.RowMapping) -> PurchaseRequestView:
         ),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        expires_at=row["expires_at"],
     )
 
 
@@ -1048,7 +1052,11 @@ class SqlIdempotencyRecordRepository:
     """Implements ``agentpay.application.repositories.IdempotencyRecordRepository``. The
     application role may update only ``response_status`` and ``response_body`` and may delete
     (ADR-087, DATA_MODEL §16.4). ``idempotency_records_scope_key`` is handled by ``ON
-    CONFLICT``; if it were ever raised it propagates as a ``500`` (§16.14)."""
+    CONFLICT``; if it were ever raised it propagates as a ``500`` (§16.14).
+
+    Agent-scoped records only. From M4 ``agent_id`` is ``NULL`` on human (approval) records
+    (DATA_MODEL §18.3, ADR-106); every read here filters ``agent_id = :agent_id``, which a
+    ``NULL`` never satisfies, so a human record is never mapped to an agent row."""
 
     def __init__(self, connection: sa.Connection) -> None:
         self._connection = connection

@@ -382,11 +382,10 @@ def test_no_request_reaches_authorized_even_by_direct_insert(env: Env) -> None:
             " request_hash, created_at, updated_at FROM agentpay.purchase_requests WHERE id = %s",
             (uuid.uuid4(), row["id"]),
         )
-    # Both CHECKs refuse it; PostgreSQL names the first one it evaluates.
-    assert caught.value.diag.constraint_name in {
-        "purchase_requests_status_valid",
-        "purchase_requests_decision_status_m2",
-    }
+    # From 69a91957fb9a the BEFORE INSERT trigger refuses a status a request is never born in,
+    # before purchase_requests_status_valid and purchase_requests_decision_status (which also
+    # refuse it) are evaluated.
+    assert caught.value.diag.constraint_name == "purchase_requests_created_status"
 
 
 # ---- idempotency (API_SPEC §5.2) -------------------------------------------------------------

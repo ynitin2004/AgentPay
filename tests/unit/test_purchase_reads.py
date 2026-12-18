@@ -84,6 +84,7 @@ def _seed(
         request_hash=b"\x00" * 32,
         created_at=created_at,
         updated_at=created_at,
+        expires_at=None if decision is Decision.DENY else created_at + timedelta(hours=1),
     )
     return rid
 

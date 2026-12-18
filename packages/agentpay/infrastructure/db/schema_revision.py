@@ -16,6 +16,7 @@ KNOWN_SCHEMA_REVISIONS: tuple[str, ...] = (
     "446d3cbf2d46",  # request_path without agp_, forbidden_field, 1-D scopes (M1-23)
     "f4472ce48603",  # M2 policies, purchase requests, idempotency records (M2-04a)
     "f86fd9327d90",  # M3 budget buckets and spending reservations (M3-03)
+    "69a91957fb9a",  # M4 approvals, request expiry, human idempotency records (M4-03)
 )
 """Every revision of the linear chain, base first."""
 
