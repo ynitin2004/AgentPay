@@ -10,7 +10,7 @@ bucket row (statement 2). One reservation per transaction, so never two buckets.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any
@@ -23,6 +23,7 @@ from agentpay.application.expire_reservations import (
     ExpiredReservation,
     ExpiryCandidate,
     ReservationBusyError,
+    ReservationExpiryDatabaseError,
 )
 from agentpay.audit.records import AuditRecord
 from agentpay.domain.reservation import ReservationStatus
@@ -39,15 +40,6 @@ _LOCK_NOT_AVAILABLE = "55P03"
 def _sqlstate(error: DBAPIError) -> str | None:
     state = getattr(error.orig, "sqlstate", None)
     return state if isinstance(state, str) else None
-
-
-def _translating_lock_timeout[T](run: Callable[[], T]) -> T:
-    try:
-        return run()
-    except DBAPIError as error:
-        if _sqlstate(error) == _LOCK_NOT_AVAILABLE:
-            raise ReservationBusyError() from error
-        raise
 
 
 class SqlReservationExpiryStore:
@@ -83,13 +75,21 @@ class SqlReservationExpiryStore:
 
     @contextmanager
     def transaction(self) -> Iterator[_SqlExpiryTransaction]:
-        with self._engine.begin() as connection:
-            # set_config(..., true) is SET LOCAL: it ends with this transaction.
-            connection.execute(
-                sa.text("SELECT set_config('lock_timeout', :value, true)"),
-                {"value": f"{LOCK_TIMEOUT_MILLISECONDS}ms"},
-            )
-            yield _SqlExpiryTransaction(connection)
+        # The try spans engine.begin(), so an error at BEGIN or at COMMIT is translated too, after
+        # the rollback; the original stays chained for debugging but is never logged here.
+        try:
+            with self._engine.begin() as connection:
+                # set_config(..., true) is SET LOCAL: it ends with this transaction.
+                connection.execute(
+                    sa.text("SELECT set_config('lock_timeout', :value, true)"),
+                    {"value": f"{LOCK_TIMEOUT_MILLISECONDS}ms"},
+                )
+                yield _SqlExpiryTransaction(connection)
+        except DBAPIError as error:
+            state = _sqlstate(error)
+            if state == _LOCK_NOT_AVAILABLE:
+                raise ReservationBusyError() from error
+            raise ReservationExpiryDatabaseError(state) from error
 
 
 class _SqlExpiryTransaction:
@@ -120,7 +120,7 @@ class _SqlExpiryTransaction:
                 _r.expires_at,
             )
         )
-        row = _translating_lock_timeout(lambda: self._connection.execute(statement).one_or_none())
+        row = self._connection.execute(statement).one_or_none()
         if row is None:
             return None
         return ExpiredReservation(
@@ -150,9 +150,7 @@ class _SqlExpiryTransaction:
                 updated_at=sa.func.greatest(_b.updated_at, now),
             )
         )
-        result: sa.CursorResult[Any] = _translating_lock_timeout(
-            lambda: self._connection.execute(statement)
-        )
+        result: sa.CursorResult[Any] = self._connection.execute(statement)
         if result.rowcount != 1:
             # The bucket FK makes this unreachable; raising rolls the transition back.
             raise RuntimeError(f"expected one bucket row, updated {result.rowcount}")

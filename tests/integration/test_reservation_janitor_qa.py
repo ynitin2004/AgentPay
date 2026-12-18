@@ -490,11 +490,6 @@ def test_a_busy_bucket_costs_only_its_reservations_and_they_expire_next_pass(
 # ---- QA-M3-06-01: one corrupted bucket stops expiry for every tenant ----------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-M3-06-01: a non-55P03 database error on one reservation aborts the whole pass; "
-    "the same row is first in every later pass, so no other tenant's reservation ever expires",
-)
 def test_a_reservation_whose_bucket_update_fails_does_not_block_other_tenants(
     store: SqlReservationExpiryStore,
     engine: sa.Engine,

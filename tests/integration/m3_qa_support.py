@@ -110,7 +110,8 @@ class QaAgent:
         decision: str = "AUTHORIZE",
     ) -> Reservation:
         """A purchase and its reservation. Counters are the caller's business: build the bucket
-        with the matching ``reserved``/``committed`` first."""
+        with the matching ``reserved``/``committed`` first. A reservation is born ``HELD``
+        (ADR-097), so a terminal one is inserted ``HELD`` and then closed at ``expires_at``."""
         reservation_id = uuid.uuid4()
         with self.conn.transaction():
             purchase_id = self.purchase(
@@ -119,9 +120,15 @@ class QaAgent:
             insert(self.conn, "spending_reservations", {
                 "id": reservation_id, "tenant_id": self.tenant_id, "agent_id": self.agent_id,
                 "purchase_request_id": purchase_id, "currency": currency,
-                "budget_period": created_at.date(), "amount_minor": amount, "status": status,
+                "budget_period": created_at.date(), "amount_minor": amount, "status": "HELD",
                 "expires_at": expires_at, "created_at": created_at,
-                "closed_at": None if status == "HELD" else expires_at})  # fmt: skip
+                "closed_at": None})  # fmt: skip
+            if status != "HELD":
+                self.conn.execute(
+                    "UPDATE agentpay.spending_reservations SET status = %s, closed_at = %s"
+                    " WHERE id = %s",
+                    (status, expires_at, reservation_id),
+                )
         return Reservation(
             reservation_id, purchase_id, self.tenant_id, self.agent_id, currency,
             created_at.date(), amount, expires_at,

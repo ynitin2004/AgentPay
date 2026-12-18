@@ -3,13 +3,15 @@
 Correctness never depends on this job: a ``HELD`` reservation past ``expires_at`` keeps counting
 against the budget until it runs, which can only refuse spend, never allow overspend. Each
 reservation is expired in its own short transaction so that one transaction never takes more
-than one bucket lock (ADR-050) and a busy bucket costs only that one reservation (F-57).
+than one bucket lock (ADR-050), and a busy bucket (F-57) or any other database error (ADR-098)
+costs only that one reservation.
 
 In M3 the purchase request is not touched (DATA_MODEL DM-12: no ``UPDATE`` grant until M4).
 """
 
 from __future__ import annotations
 
+import logging
 import uuid
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
@@ -22,6 +24,8 @@ from agentpay.application.ports import Clock, IdGenerator
 from agentpay.audit.actions import AuditAction, ResourceType
 from agentpay.audit.records import Actor, AuditRecord
 from agentpay.domain.reservation import is_expirable
+
+logger = logging.getLogger(__name__)
 
 RESERVATION_EXPIRY_BATCH_SIZE: Final = 500
 """Candidates per read (DATA_MODEL §17.8). A contract value, not deployment tuning."""
@@ -61,9 +65,19 @@ class ReservationBusyError(Exception):
     transaction is rolled back and the reservation is retried on the next pass."""
 
 
+class ReservationExpiryDatabaseError(Exception):
+    """Any other database error in an expiry transaction, including at commit (ADR-098). The
+    transaction is rolled back and the reservation stays ``HELD`` until the next pass. Carries
+    only the SQLSTATE, never row values."""
+
+    def __init__(self, sqlstate: str | None) -> None:
+        super().__init__(sqlstate)
+        self.sqlstate = sqlstate
+
+
 class ExpiryTransaction(Protocol):
     """The statements of one expiry transaction. Any of them may raise
-    ``ReservationBusyError``."""
+    ``ReservationBusyError`` or ``ReservationExpiryDatabaseError``."""
 
     def expire_if_due(self, candidate: ExpiryCandidate, now: datetime) -> ExpiredReservation | None:
         """``UPDATE ... SET status = 'EXPIRED', closed_at = now WHERE tenant_id AND
@@ -90,7 +104,9 @@ class ReservationExpiryStore(Protocol):
 
     def transaction(self) -> AbstractContextManager[ExpiryTransaction]:
         """A transaction with the lock timeout set. Commits on a clean exit and rolls back on
-        an exception, translating a lock timeout into ``ReservationBusyError``."""
+        an exception, translating a lock timeout into ``ReservationBusyError`` and any other
+        database error, from a statement or the commit, into
+        ``ReservationExpiryDatabaseError``."""
         ...
 
 
@@ -103,12 +119,16 @@ class ExpiryResult:
     """Candidates whose transaction hit the lock timeout; still ``HELD``, retried next pass."""
     batches: int
     stopped_early: bool
+    failed: int = 0
+    """Candidates whose transaction hit any other database error (ADR-098); still ``HELD``,
+    retried next pass. Defaults to 0 so a result built without it states no failures."""
 
 
 class _Outcome(StrEnum):
     EXPIRED = "expired"
     SKIPPED = "skipped"
     BUSY = "busy"
+    FAILED = "failed"
 
 
 def expire_reservations(
@@ -124,8 +144,10 @@ def expire_reservations(
 
     ``now`` is read once per pass, so a pass always ends even while more reservations fall due.
     Batches follow a ``(expires_at, id)`` cursor rather than re-reading from the start, so a
-    reservation whose bucket stays busy is tried once per pass, not repeatedly. ``should_stop``
-    is checked before every batch and every reservation.
+    reservation whose bucket stays busy, or whose transaction keeps failing, is tried once per
+    pass, not repeatedly. A database error in one reservation's transaction is logged and
+    counted as ``failed``; any other exception ends the pass. ``should_stop`` is checked before
+    every batch and every reservation.
     """
     if batch_size < 1:
         raise ValueError("batch_size must be at least 1")
@@ -141,6 +163,7 @@ def expire_reservations(
             busy=counts[_Outcome.BUSY],
             batches=batches,
             stopped_early=stopped_early,
+            failed=counts[_Outcome.FAILED],
         )
 
     while True:
@@ -177,6 +200,15 @@ def _expire_one(
             tx.add_audit(_expired_audit(ids.new_id(), expired, now, correlation_id))
     except ReservationBusyError:
         return _Outcome.BUSY
+    except ReservationExpiryDatabaseError as error:
+        # The id and SQLSTATE only: the row's values stay out of logs. No traceback either, since
+        # it would carry the driver's message, which can quote them. Repeats every pass until an
+        # operator repairs the data, which keeps the failure visible.
+        logger.error(
+            "reservation_janitor.expiry_failed",
+            extra={"reservation_id": str(candidate.reservation_id), "sqlstate": error.sqlstate},
+        )
+        return _Outcome.FAILED
     return _Outcome.EXPIRED
 
 

@@ -107,12 +107,13 @@ class Ledger:
                     "created_at": NOW, "updated_at": NOW}  # fmt: skip
         return row | overrides
 
-    def reservation(self, purchase: Row, status: str = "HELD") -> Row:
+    def reservation(self, purchase: Row) -> Row:
+        """A HELD reservation row: every reservation is born HELD (ADR-097)."""
         return {"id": uuid.uuid4(), "tenant_id": self.tenant_id, "agent_id": self.agent_id,
                 "purchase_request_id": purchase["id"], "currency": "INR",
                 "budget_period": TODAY, "amount_minor": purchase["amount_minor"],
-                "status": status, "expires_at": NOW + TTL, "created_at": NOW,
-                "closed_at": None if status == "HELD" else NOW + timedelta(minutes=1)}  # fmt: skip
+                "status": "HELD", "expires_at": NOW + TTL, "created_at": NOW,
+                "closed_at": None}  # fmt: skip
 
     def bucket(self, **overrides: Any) -> BucketDiscrepancy:
         """The bucket as query (a) reports it, consistent unless overridden."""
@@ -160,7 +161,14 @@ def _build_ledger(conn: psycopg.Connection) -> Ledger:
     for amount, status in ((HELD, "HELD"), (COMMITTED, "COMMITTED"), (RELEASED, "RELEASED")):
         purchase = ledger.purchase(amount_minor=amount)
         _insert(conn, "purchase_requests", purchase)
-        _insert(conn, "spending_reservations", ledger.reservation(purchase, status))
+        reservation = ledger.reservation(purchase)
+        _insert(conn, "spending_reservations", reservation)
+        if status != "HELD":
+            conn.execute(
+                "UPDATE agentpay.spending_reservations SET status = %s, closed_at = %s"
+                " WHERE id = %s",
+                (status, NOW + timedelta(minutes=1), reservation["id"]),
+            )
     _insert(conn, "purchase_requests", ledger.purchase("DENY", amount_minor=90_000))
     return ledger
 

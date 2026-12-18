@@ -2042,16 +2042,25 @@ SELECT id, tenant_id, purchase_request_id, expires_at FROM agentpay.spending_res
  ORDER BY expires_at, id LIMIT 500;
 ```
 
-The `(expires_at, id)` cursor (M3-06) makes each batch start after the previous one, so a
-candidate whose bucket stayed busy (`55P03`) is tried once per pass rather than re-read at the
-head of every batch; a pass over rows that stay busy still ends.
+`:now` is read once per pass, so the set of due rows the pass can see is fixed when it starts:
+rows falling due during the pass wait for the next one, which is why the keyset cursor
+terminates. The `(expires_at, id)` cursor (M3-06) makes each batch start after the previous one,
+so a candidate whose bucket stayed busy (`55P03`) or whose transaction failed is tried once per
+pass rather than re-read at the head of every batch; a pass over rows that keep failing still ends.
 
 Then **one transaction per candidate** (`SET LOCAL lock_timeout = '2s'`): §17.6 statement (1) with
 `:to = 'EXPIRED'` and the `expires_at <= :now` guard; 0 rows → commit nothing and continue;
 otherwise statement (2) and `INSERT audit_events` `reservation.expired` (actor `system`, ADR-096);
-`COMMIT`. `55P03` → roll back that one and continue (picked up next tick). Repeat while a
-candidate batch returns 500 rows. One per transaction keeps "at most one bucket per transaction"
-(ADR-050) and keeps each bucket lock short.
+`COMMIT`. `55P03` → roll back that one, count it `busy`, and continue (picked up next tick).
+Any other database error in that transaction, from a statement or the `COMMIT` (ADR-098) → roll
+back that one only, log `reservation_janitor.expiry_failed` at ERROR with the reservation id and
+SQLSTATE (no row values, no driver message), count it `failed` in `ExpiryResult` and the
+`reservation_janitor.pass_completed` log, and continue; the reservation stays `HELD` and the
+error repeats every tick until an operator repairs the data (§17.9 (a) reports a corrupted
+bucket). A non-database exception still ends the pass, and a database error reading candidates
+ends it too (`reservation_janitor.pass_failed`). Repeat while a candidate batch returns 500 rows.
+One per transaction keeps "at most one bucket per transaction" (ADR-050) and keeps each bucket
+lock short.
 
 **Correctness never depends on the janitor.** A `HELD` reservation past `expires_at` keeps
 counting against the budget until the janitor expires it (conservative: it can only refuse

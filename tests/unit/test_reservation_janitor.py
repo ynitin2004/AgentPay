@@ -25,6 +25,7 @@ from agentpay.application.expire_reservations import (
     ExpiryCandidate,
     ExpiryResult,
     ReservationBusyError,
+    ReservationExpiryDatabaseError,
     expire_reservations,
 )
 from agentpay.application.purge_idempotency_records import PurgeResult
@@ -101,6 +102,9 @@ class FakeStore:
     transactions: int = 0
     busy_buckets: set[BucketKey] = field(default_factory=set)
     """Buckets another transaction holds past the lock timeout (F-57)."""
+    failing_buckets: dict[BucketKey, str] = field(default_factory=dict)
+    """Buckets whose update fails with this SQLSTATE, as the adapter reports any other database
+    error (ADR-098)."""
     after_candidates: Callable[[Sequence[ExpiryCandidate]], None] = lambda _batch: None
     """Runs between the candidate read and the first transaction: a concurrent settle (F-55)."""
     transition_override: Callable[[Reservation], ExpiredReservation | None] | None = None
@@ -186,6 +190,8 @@ class FakeTransaction:
         )
         if key in self._store.busy_buckets:
             raise ReservationBusyError()
+        if key in self._store.failing_buckets:
+            raise ReservationExpiryDatabaseError(self._store.failing_buckets[key])
         bucket = self._store.buckets.get(key)
         if bucket is None:
             raise RuntimeError("no bucket row")
@@ -483,6 +489,77 @@ def test_a_failure_after_the_transition_rolls_the_transition_back() -> None:
     assert store.audit == []
 
 
+def test_a_database_error_rolls_back_that_one_counts_it_failed_and_the_pass_continues(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # ADR-098: one tenant's corrupted bucket must not stop budget release for the others.
+    poisoned = _reservation(amount=1_000, expires_at=NOW - timedelta(hours=1))
+    healthy = _reservation(amount=400, agent_id=uuid.uuid4())
+    store = _store(poisoned, healthy)
+    store.failing_buckets[poisoned.bucket_key] = "23514"
+
+    with caplog.at_level(logging.ERROR, logger="agentpay.application.expire_reservations"):
+        result = _run(store)
+
+    assert result == ExpiryResult(
+        expired=1, skipped=0, busy=0, batches=1, stopped_early=False, failed=1
+    )
+    assert store.find(poisoned.id).status is ReservationStatus.HELD
+    assert _bucket(store, poisoned).reserved_minor == 1_000
+    assert store.find(healthy.id).status is ReservationStatus.EXPIRED
+    assert [record.resource_id for record in store.audit] == [healthy.id]
+    failures = [r for r in caplog.records if r.getMessage() == "reservation_janitor.expiry_failed"]
+    assert len(failures) == 1
+    record = failures[0]
+    assert record.levelno == logging.ERROR
+    assert (record.__dict__["reservation_id"], record.__dict__["sqlstate"]) == (
+        str(poisoned.id),
+        "23514",
+    )
+    # The reservation id and SQLSTATE only: no row values (amounts, tenant, agent) in the log.
+    assert "amount_minor" not in record.__dict__
+    assert "1000" not in record.getMessage() and record.exc_text is None
+
+
+def test_a_reservation_that_keeps_failing_is_tried_once_per_pass_and_the_pass_ends() -> None:
+    rows = [_reservation(amount=100, expires_at=NOW - timedelta(minutes=i + 1)) for i in range(3)]
+    store = _store(*rows)
+    store.failing_buckets[rows[0].bucket_key] = "23514"  # every row shares the one bucket
+
+    first = _run(store, batch_size=2)
+
+    assert first == ExpiryResult(
+        expired=0, skipped=0, busy=0, batches=2, stopped_early=False, failed=3
+    )
+    assert len(store.candidate_calls) == 2
+    assert all(store.find(r.id).status is ReservationStatus.HELD for r in rows)
+
+    store.failing_buckets.clear()  # an operator repaired the bucket
+    second = _run(store, batch_size=2)
+
+    assert (second.expired, second.failed) == (3, 0)
+    assert _bucket(store, rows[0]).reserved_minor == 0
+
+
+def test_a_database_error_without_a_sqlstate_is_still_isolated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    lost = _reservation(amount=100)
+    store = _store(lost)
+
+    def connection_lost(_row: Reservation) -> ExpiredReservation | None:
+        raise ReservationExpiryDatabaseError(None)
+
+    store.transition_override = connection_lost
+
+    with caplog.at_level(logging.ERROR, logger="agentpay.application.expire_reservations"):
+        result = _run(store)
+
+    assert (result.expired, result.failed) == (0, 1)
+    [record] = [r for r in caplog.records if r.getMessage() == "reservation_janitor.expiry_failed"]
+    assert record.__dict__["sqlstate"] is None
+
+
 def test_a_transition_returning_a_not_yet_due_reservation_is_refused() -> None:
     # Defence in depth over the SQL guard (BR-8): the use case re-checks with the domain rule.
     due = _reservation(amount=1_000)
@@ -557,7 +634,7 @@ def test_batch_size_below_one_is_refused() -> None:
 # ---- worker loop ----------------------------------------------------------------------------
 
 _PURGED = PurgeResult(deleted=0, batches=1, stopped_early=False)
-_EXPIRED = ExpiryResult(expired=2, skipped=0, busy=1, batches=1, stopped_early=False)
+_EXPIRED = ExpiryResult(expired=2, skipped=0, busy=1, batches=1, stopped_early=False, failed=4)
 
 
 def test_each_tick_runs_the_purge_then_the_expiry(caplog: pytest.LogCaptureFixture) -> None:
@@ -583,6 +660,7 @@ def test_each_tick_runs_the_purge_then_the_expiry(caplog: pytest.LogCaptureFixtu
     ]
     assert len(completed) == 2
     assert (completed[0].__dict__["expired"], completed[0].__dict__["busy"]) == (2, 1)
+    assert completed[0].__dict__["failed"] == 4  # ADR-098
 
 
 def test_a_database_error_in_one_job_does_not_skip_the_other(

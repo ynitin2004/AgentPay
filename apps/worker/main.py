@@ -79,6 +79,7 @@ def run_janitor(
                         "expired": expired.expired,
                         "skipped": expired.skipped,
                         "busy": expired.busy,
+                        "failed": expired.failed,
                         "batches": expired.batches,
                         "stopped_early": expired.stopped_early,
                     },
