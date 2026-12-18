@@ -1336,6 +1336,10 @@ The M3 contract above follows ADR-091–096 and DATA_MODEL §17. The rows below 
 inputs disagree or leave a gap; the spec text follows the recommendation and says so, so a
 different answer changes only the named sections.
 
+**Status (2026-12-18):** OQ-M3-1 to OQ-M3-4 are accepted as recommended (coordinator, under
+the user's delegation of M3 detail decisions; the user decided ADR-092–094 directly). OQ-M3-5
+is fixed: DATA_MODEL §17.12 and TASKS.md now mark ADR-092–094 accepted.
+
 | ID | Question | Recommendation |
 | --- | --- | --- |
 | OQ-M3-1 | Shape of `reservation`. DATA_MODEL §17 defines no wire shape (§17.14 defers it to this task); the M3-01b task row recommends `{status, budget_period, expires_at}` or `null`; the coordinator's brief mentioned status, amount and `expires_at`. | `{status, budget_period, expires_at}` (as specified in §6.14). The amount is by construction the request's own `amount_minor`/`currency` (BR-5 composite FK), so a nested copy adds a second amount member with nothing new. If an amount is wanted, add `amount_minor` **with** `currency` (§1.7 pairing), never a limit or remaining value. No reservation ID while no endpoint addresses reservations. |

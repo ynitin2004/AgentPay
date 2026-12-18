@@ -2092,7 +2092,7 @@ M3-09 tests 23:59:59.999999 and 00:00:00 with a fake clock: two buckets, each wi
 
 | Setting | Type, default | Used by |
 | --- | --- | --- |
-| `RESERVATION_TTL_SECONDS` | `int` 300–86400, 3600 (ADR-094, *Proposed*) | §17.5: `expires_at` fixed at creation; a change applies to new reservations only |
+| `RESERVATION_TTL_SECONDS` | `int` 300–86400, 3600 (ADR-094, accepted 2026-12-18) | §17.5: `expires_at` fixed at creation; a change applies to new reservations only |
 
 ### 17.13 Constraint-to-error mapping (M3 additions to §12, §16.14)
 
