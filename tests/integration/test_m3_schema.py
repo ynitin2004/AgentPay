@@ -3,8 +3,9 @@
 Task M3-03: every CHECK, UNIQUE and foreign key of ``budget_buckets`` and
 ``spending_reservations`` rejects a violating row by its constraint name and accepts a valid one;
 the composite foreign keys keep a reservation on its own purchase's tenant, agent, currency and
-amount, and on that agent's bucket for the day; ``forbid_reservation_reopen`` refuses any change
-to a reservation that has left ``HELD``; ``purchase_requests_daily_limit_alone`` keeps
+amount, and on that agent's bucket for the day; ``forbid_reservation_reopen`` refuses a
+reservation inserted in any status but ``HELD`` and every update of one that has left ``HELD``
+(ADR-097), for the table owner too; ``purchase_requests_daily_limit_alone`` keeps
 ``DAILY_LIMIT_EXCEEDED`` the only reason (ADR-093); ``audit_events`` accepts the ADR-096 actor
 and resource; the application role has exactly the §17.4 privileges; and the revision's upgrade
 and downgrade change exactly what they should.
@@ -254,9 +255,6 @@ ACCEPTED_CASES: list[tuple[str, dict[str, Any]]] = [
         },
     ),
     ("spending_reservations", {}),
-    ("spending_reservations", {"status": "COMMITTED", "closed_at": NOW}),
-    ("spending_reservations", {"status": "RELEASED", "closed_at": NOW + timedelta(minutes=1)}),
-    ("spending_reservations", {"status": "EXPIRED", "closed_at": NOW + TTL}),
     ("spending_reservations", {"expires_at": NOW + timedelta(microseconds=1)}),
     (
         "purchase_requests",
@@ -311,16 +309,6 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     ),
     (
         "spending_reservations",
-        "spending_reservations_status_valid",
-        {"status": "CANCELLED", "closed_at": NOW},
-    ),
-    (
-        "spending_reservations",
-        "spending_reservations_status_valid",
-        {"status": "held", "closed_at": NOW},
-    ),
-    (
-        "spending_reservations",
         "spending_reservations_period_is_utc_day",
         {"budget_period": date(2026, 12, 19)},
     ),
@@ -343,22 +331,6 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
         "spending_reservations",
         "spending_reservations_closed_iff_not_held",
         {"closed_at": NOW},
-    ),
-    (
-        "spending_reservations",
-        "spending_reservations_closed_iff_not_held",
-        {"status": "COMMITTED"},
-    ),
-    (
-        "spending_reservations",
-        "spending_reservations_closed_after_creation",
-        {"status": "RELEASED", "closed_at": NOW - timedelta(microseconds=1)},
-    ),
-    # BR-8: never expired before expires_at.
-    (
-        "spending_reservations",
-        "spending_reservations_expiry_not_early",
-        {"status": "EXPIRED", "closed_at": NOW + TTL - timedelta(microseconds=1)},
     ),
     # BR-10 (ADR-093): DAILY_LIMIT_EXCEEDED is the only reason when present.
     (
@@ -404,6 +376,73 @@ def test_check_constraint_rejects_a_violating_row(
     _insert_rejected(world.conn, table, world.row(table, **overrides), constraint)
 
 
+# A reservation is born HELD (ADR-097), and the trigger runs before CHECKs, so the status and
+# closing-time CHECKs are reached through an UPDATE of the world's HELD reservation (created at
+# NOW, expiring at NOW + TTL).
+UPDATE_CHECK_CASES: list[tuple[str, str, tuple[Any, ...]]] = [
+    ("spending_reservations_status_valid", "status = 'CANCELLED', closed_at = %s", (NOW,)),
+    ("spending_reservations_status_valid", "status = 'held', closed_at = %s", (NOW,)),
+    ("spending_reservations_closed_iff_not_held", "status = 'COMMITTED'", ()),
+    (
+        "spending_reservations_closed_after_creation",
+        "status = 'RELEASED', closed_at = %s",
+        (NOW - timedelta(microseconds=1),),
+    ),
+    # BR-8: never expired before expires_at.
+    (
+        "spending_reservations_expiry_not_early",
+        "status = 'EXPIRED', closed_at = %s",
+        (NOW + TTL - timedelta(microseconds=1),),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("constraint", "assignment", "params"),
+    UPDATE_CHECK_CASES,
+    ids=[f"{c}-{i}" for i, (c, _a, _p) in enumerate(UPDATE_CHECK_CASES)],
+)
+def test_check_constraint_rejects_a_violating_update_out_of_held(
+    world: World, constraint: str, assignment: str, params: tuple[Any, ...]
+) -> None:
+    _rejected(
+        world.conn,
+        # Only test-authored literals are interpolated; values travel as parameters.
+        "UPDATE agentpay.spending_reservations SET " + assignment + " WHERE id = %s",  # noqa: S608
+        (*params, world.reservation_id),
+        constraint,
+        errors.CheckViolation,
+    )
+
+
+# Rows every CHECK would accept: only the trigger refuses them.
+TERMINAL_ROWS: list[dict[str, Any]] = [
+    {"status": "COMMITTED", "closed_at": NOW},
+    {"status": "RELEASED", "closed_at": NOW + timedelta(minutes=1)},
+    {"status": "EXPIRED", "closed_at": NOW + TTL},
+]
+
+
+def _born_held_only(w: World) -> None:
+    for overrides in [*TERMINAL_ROWS, {"status": "COMMITTED", "closed_at": None}]:
+        _insert_rejected(w.conn, "spending_reservations", w.reservation(**overrides),
+                         "spending_reservations_created_held")  # fmt: skip
+    # The refusals above are the trigger's, not a broken fixture: HELD goes in.
+    _insert(w.conn, "spending_reservations", w.reservation())
+    w.conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+
+
+def test_a_reservation_can_only_be_created_held(world: World) -> None:
+    _born_held_only(world)
+
+
+def test_a_reservation_can_only_be_created_held_by_the_table_owner_too(
+    migrator: psycopg.Connection,
+) -> None:
+    with migrator.transaction(force_rollback=True):
+        _born_held_only(_build_world(migrator))
+
+
 def test_every_m3_check_constraint_has_a_rejection_case(migrator: psycopg.Connection) -> None:
     declared = {
         str(r[0])
@@ -415,9 +454,10 @@ def test_every_m3_check_constraint_has_a_rejection_case(migrator: psycopg.Connec
             (SCHEMA, list(M3_TABLES)),
         )
     }
-    assert declared | {"purchase_requests_daily_limit_alone"} == {
-        constraint for _, constraint, _ in CHECK_CASES
-    } - {"purchase_requests_reason_codes_valid"}
+    assert declared | {"purchase_requests_daily_limit_alone"} == (
+        {constraint for _, constraint, _ in CHECK_CASES}
+        | {constraint for constraint, _, _ in UPDATE_CHECK_CASES}
+    ) - {"purchase_requests_reason_codes_valid"}
 
 
 def test_exactly_closed_at_is_nullable(migrator: psycopg.Connection) -> None:
@@ -618,15 +658,27 @@ def test_a_finished_reservation_never_reopens_or_changes(
     for other in {"COMMITTED", "RELEASED", "EXPIRED"} - {status}:
         _refused(world, "status = %s", (other,))
     _refused(world, "closed_at = %s", (closed_at + timedelta(seconds=1),))
-    # Writing the same values is not a change.
-    assert _set(world, "status = %s, closed_at = %s", (status, closed_at)) == 1
+    # ADR-097: a terminal row refuses every UPDATE, even one that writes the same values.
+    _refused(world, "status = %s, closed_at = %s", (status, closed_at))
+    _refused(world, "status = status")
 
 
-def test_the_trigger_binds_the_table_owner_too(migrator: psycopg.Connection) -> None:
+@pytest.mark.parametrize(
+    ("status", "closed_at"),
+    [("COMMITTED", NOW), ("RELEASED", NOW), ("EXPIRED", NOW + TTL)],
+)
+def test_the_trigger_binds_the_table_owner_too(
+    migrator: psycopg.Connection, status: str, closed_at: datetime
+) -> None:
     with migrator.transaction(force_rollback=True):
         w = _build_world(migrator)
-        assert _set(w, "status = 'RELEASED', closed_at = %s", (NOW,)) == 1
+        assert _set(w, "status = %s, closed_at = %s", (status, closed_at)) == 1
         _refused(w, "status = 'HELD', closed_at = NULL")
+        # Columns the application cannot write at all (§17.4) are frozen for the owner too.
+        _refused(w, "expires_at = %s", (NOW + 2 * TTL,))
+        _refused(w, "amount_minor = 999")
+        _refused(w, "expires_at = expires_at")
+        _refused(w, "status = %s, closed_at = %s", (status, closed_at))
 
 
 def test_a_held_reservation_leaves_only_with_a_closing_time(world: World) -> None:
@@ -915,7 +967,7 @@ def test_upgrade_downgrade_upgrade_changes_exactly_the_m3_objects(
         (
             "spending_reservations",
             "spending_reservations_forbid_reopen",
-            "CREATE TRIGGER spending_reservations_forbid_reopen BEFORE UPDATE"
+            "CREATE TRIGGER spending_reservations_forbid_reopen BEFORE INSERT OR UPDATE"
             " ON agentpay.spending_reservations FOR EACH ROW"
             " EXECUTE FUNCTION agentpay.forbid_reservation_reopen()",
         )

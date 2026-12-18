@@ -736,7 +736,8 @@ budget_buckets = sa.Table(
 RESERVATION_STATUSES = ("HELD", "COMMITTED", "RELEASED", "EXPIRED")
 
 # DATA_MODEL §17.3, ADR-091. Changes after insert are limited to status and closed_at by column
-# grants, and to the one transition out of HELD by the forbid_reservation_reopen trigger.
+# grants; the forbid_reservation_reopen trigger refuses an insert in any status but HELD and
+# every update of a row that has left HELD (ADR-097).
 spending_reservations = sa.Table(
     "spending_reservations",
     metadata,

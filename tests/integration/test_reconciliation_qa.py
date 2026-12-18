@@ -221,11 +221,16 @@ def test_a_deny_with_a_reservation_is_reported_before_and_after_the_cutoff(
         migrator.execute(
             "INSERT INTO agentpay.spending_reservations (id, tenant_id, agent_id,"
             " purchase_request_id, currency, budget_period, amount_minor, status, expires_at,"
-            " created_at, closed_at) VALUES (%s, %s, %s, %s, 'INR', %s, 40, 'RELEASED', %s, %s,"
-            " %s)",
-            (reservation_id, corrupt.tenant_id, corrupt.agent_id, deny_id, TODAY, EXPIRES, NOW,
-             NOW),
+            " created_at, closed_at) VALUES (%s, %s, %s, %s, 'INR', %s, 40, 'HELD', %s, %s,"
+            " NULL)",
+            (reservation_id, corrupt.tenant_id, corrupt.agent_id, deny_id, TODAY, EXPIRES, NOW),
         )  # fmt: skip
+        # Born HELD (ADR-097), then released, so the bucket's counters stay untouched.
+        migrator.execute(
+            "UPDATE agentpay.spending_reservations SET status = 'RELEASED', closed_at = %s"
+            " WHERE id = %s",
+            (NOW, reservation_id),
+        )
 
     expected = DecisionDiscrepancy(corrupt.tenant_id, deny_id, "DENY", reservation_id)
     for since in (NOW - timedelta(days=30), NOW, NOW + timedelta(days=30)):

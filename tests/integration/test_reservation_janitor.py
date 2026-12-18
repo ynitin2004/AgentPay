@@ -2,7 +2,7 @@
 
 F-55 (expiry racing a settle), F-56 (an abandoned reservation expires, counters released once,
 ``reservation.expired`` audit with actor ``system``) and F-57 (a busy bucket rolls back only
-that reservation, which the next pass expires).
+that reservation, which the next pass expires; ADR-098 extends this to any database error).
 
 Rows are committed, because the janitor opens its own connection and transaction per
 reservation. Every test uses the same fixed ``NOW`` as its clock and its own tenant and agent,
@@ -12,6 +12,7 @@ rows, because a pass expires every due row in the database.
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import uuid
@@ -93,7 +94,8 @@ class Agent:
         status: str = "HELD",
         created_at: datetime = CREATED,
     ) -> uuid.UUID:
-        """A purchase and its reservation; the bucket for ``created_at``'s day must exist."""
+        """A purchase and its reservation; the bucket for ``created_at``'s day must exist. A
+        reservation is born ``HELD`` (ADR-097): a settled one is closed at ``expires_at``."""
         purchase_id, reservation_id = uuid.uuid4(), uuid.uuid4()
         with self.conn.transaction():
             _insert(self.conn, "purchase_requests", {
@@ -107,9 +109,15 @@ class Agent:
             _insert(self.conn, "spending_reservations", {
                 "id": reservation_id, "tenant_id": self.tenant_id, "agent_id": self.agent_id,
                 "purchase_request_id": purchase_id, "currency": "INR",
-                "budget_period": created_at.date(), "amount_minor": amount, "status": status,
+                "budget_period": created_at.date(), "amount_minor": amount, "status": "HELD",
                 "expires_at": expires_at, "created_at": created_at,
-                "closed_at": None if status == "HELD" else expires_at})  # fmt: skip
+                "closed_at": None})  # fmt: skip
+            if status != "HELD":
+                self.conn.execute(
+                    "UPDATE agentpay.spending_reservations SET status = %s, closed_at = %s"
+                    " WHERE id = %s",
+                    (status, expires_at, reservation_id),
+                )
         return reservation_id
 
     def reservation_row(self, reservation_id: uuid.UUID) -> tuple[str, datetime | None]:
@@ -173,6 +181,10 @@ def store(engine: sa.Engine) -> SqlReservationExpiryStore:
 
 @pytest.fixture
 def agent(app: psycopg.Connection) -> Agent:
+    return _make_agent(app)
+
+
+def _make_agent(app: psycopg.Connection) -> Agent:
     tenant_id, agent_id, principal_id, policy_id, version_id = (uuid.uuid4() for _ in range(5))
     earliest = NOW - timedelta(days=2)
     with app.transaction():
@@ -429,3 +441,50 @@ def test_busy_bucket_is_retried(
     assert agent.reservation_row(due) == ("EXPIRED", NOW)
     assert agent.counters() == (0, 0)
     assert len(agent.audit_rows()) == 1
+
+
+# ---- ADR-098: any other database error costs only that reservation -------------------------
+
+
+def test_a_database_error_on_one_reservation_is_counted_failed_and_logged_with_its_sqlstate(
+    store: SqlReservationExpiryStore,
+    agent: Agent,
+    app: psycopg.Connection,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    agent.bucket(reserved=1_000)
+    poisoned = agent.reservation(1_000, expires_at=DUE - timedelta(minutes=1))
+    healthy_agent = _make_agent(app)  # another tenant
+    healthy_agent.bucket(reserved=400)
+    healthy = healthy_agent.reservation(400, expires_at=DUE)
+    # Out-of-band corruption: releasing 1 000 would drive reserved_minor negative (23514).
+    with app.transaction():
+        app.execute(
+            "UPDATE agentpay.budget_buckets SET reserved_minor = 100 WHERE tenant_id = %s",
+            (agent.tenant_id,),
+        )
+    try:
+        with caplog.at_level(logging.ERROR, logger="agentpay.application.expire_reservations"):
+            result = run_pass(store)
+
+        assert result.failed >= 1
+        assert agent.reservation_row(poisoned) == ("HELD", None)
+        assert agent.counters() == (100, 0)
+        assert agent.audit_rows() == []
+        assert healthy_agent.reservation_row(healthy) == ("EXPIRED", NOW)
+        assert healthy_agent.counters() == (0, 0)
+        mine = [
+            r for r in caplog.records
+            if r.getMessage() == "reservation_janitor.expiry_failed"
+            and r.__dict__["reservation_id"] == str(poisoned)
+        ]  # fmt: skip
+        assert [(r.levelno, r.__dict__["sqlstate"]) for r in mine] == [(logging.ERROR, "23514")]
+    finally:
+        with app.transaction():
+            app.execute(
+                "UPDATE agentpay.budget_buckets SET reserved_minor = 1000 WHERE tenant_id = %s",
+                (agent.tenant_id,),
+            )
+        run_pass(store)
+    assert agent.reservation_row(poisoned) == ("EXPIRED", NOW)
+    assert agent.counters() == (0, 0)

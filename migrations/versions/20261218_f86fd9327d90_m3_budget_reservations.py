@@ -128,15 +128,20 @@ INDEXES = (
     " (tenant_id, agent_id, currency, budget_period, status)",
 )
 
-# BR-6. Column grants leave only status and closed_at writable; this refuses any change to a
-# row that has left HELD. SECURITY INVOKER (DATA_MODEL §3.8).
+# BR-6 at both ends, for every role including the table owner (ADR-097): a reservation is born
+# HELD, and a row that has left HELD refuses every UPDATE, even one writing the same values.
+# Settles filter WHERE status = 'HELD', so they never reach a terminal row. A NULL status on
+# INSERT passes here and is refused by NOT NULL. SECURITY INVOKER (DATA_MODEL §3.8).
 REOPEN_FUNCTION = """
 CREATE FUNCTION agentpay.forbid_reservation_reopen() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-  IF OLD.status <> 'HELD'
-     AND (NEW.status IS DISTINCT FROM OLD.status
-          OR NEW.closed_at IS DISTINCT FROM OLD.closed_at) THEN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status <> 'HELD' THEN
+      RAISE EXCEPTION 'reservation % must be created HELD, not %', NEW.id, NEW.status
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'spending_reservations_created_held';
+    END IF;
+  ELSIF OLD.status <> 'HELD' THEN
     RAISE EXCEPTION 'reservation % is %', OLD.id, OLD.status USING ERRCODE = 'check_violation',
           CONSTRAINT = 'spending_reservations_terminal';
   END IF;
@@ -145,7 +150,8 @@ END $$
 """
 
 REOPEN_TRIGGER = """
-CREATE TRIGGER spending_reservations_forbid_reopen BEFORE UPDATE ON agentpay.spending_reservations
+CREATE TRIGGER spending_reservations_forbid_reopen
+  BEFORE INSERT OR UPDATE ON agentpay.spending_reservations
   FOR EACH ROW EXECUTE FUNCTION agentpay.forbid_reservation_reopen()
 """
 

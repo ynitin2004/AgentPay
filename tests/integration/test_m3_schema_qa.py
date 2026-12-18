@@ -218,11 +218,26 @@ def _probe_reopen(s: Seed, conn: psycopg.Connection | None = None) -> None:
         attempts: list[tuple[str, datetime | None]] = [("HELD", None)]
         attempts += [(other, closed) for other in TERMINAL if other != terminal]
         attempts.append((terminal, closed + timedelta(seconds=1)))
+        # ADR-097: even a write of the stored values is refused.
+        attempts.append((terminal, closed))
         for status, closed_at in attempts:
             _refused(c, lambda st=status, ca=closed_at, rid=r["id"]: c.execute(
                 "UPDATE agentpay.spending_reservations SET status = %s, closed_at = %s"
                 " WHERE id = %s", (st, ca, rid)),
                 "spending_reservations_terminal")  # fmt: skip
+
+
+def _probe_born_held(s: Seed) -> None:
+    """ADR-097: a reservation inserted in a terminal status is refused, even one every CHECK
+    accepts."""
+    c = s.conn
+    s.held()  # the agent's bucket for today now exists, so only the status can be wrong
+    for terminal in TERMINAL:
+        p = s.purchase()
+        _insert(c, "purchase_requests", p)
+        row = s.reservation_for(p, status=terminal, closed_at=NOW + TTL)
+        _refused(c, lambda r=row: _insert(c, "spending_reservations", r),
+                 "spending_reservations_created_held")  # fmt: skip
 
 
 def _probe_bucket_fk_other_agent(s: Seed) -> None:
@@ -547,7 +562,30 @@ def test_terminal_reservations_never_change_as_the_migrator_either(
 ) -> None:
     # The migrator owns the table. Its own transaction, rolled back.
     with postgres.connect_migrator() as m, m.transaction(force_rollback=True):
-        _probe_reopen(_seed(m))
+        s = _seed(m)
+        _probe_reopen(s)
+        # The owner holds UPDATE on every column; a terminal row still refuses each of them.
+        r = s.held()
+        m.execute(
+            "UPDATE agentpay.spending_reservations SET status = 'COMMITTED', closed_at = %s"
+            " WHERE id = %s",
+            (NOW, r["id"]),
+        )
+        for assignment, value in (("expires_at = %s", NOW + 2 * TTL),
+                                  ("amount_minor = %s", 999),
+                                  ("created_at = %s", NOW)):  # fmt: skip
+            _refused(m, lambda a=assignment, v=value: m.execute(
+                "UPDATE agentpay.spending_reservations SET " + a + " WHERE id = %s",  # noqa: S608
+                (v, r["id"])), "spending_reservations_terminal")  # fmt: skip
+
+
+def test_reservations_are_created_held_as_app(seed: Seed) -> None:
+    _probe_born_held(seed)
+
+
+def test_reservations_are_created_held_as_the_migrator_too(postgres: PostgresInstance) -> None:
+    with postgres.connect_migrator() as m, m.transaction(force_rollback=True):
+        _probe_born_held(_seed(m))
 
 
 def test_migrator_cannot_switch_triggers_off_for_its_session(migrator: psycopg.Connection) -> None:
@@ -844,6 +882,30 @@ MUTATIONS: dict[str, tuple[str, Callable[[Seed], None]]] = {
     ),
     "reopen_trigger": (
         "DROP TRIGGER spending_reservations_forbid_reopen ON agentpay.spending_reservations",
+        _probe_reopen,
+    ),
+    # The UPDATE branch alone: a terminal row can be inserted directly.
+    "insert_branch_removed": (
+        "CREATE OR REPLACE FUNCTION agentpay.forbid_reservation_reopen() RETURNS trigger"
+        " LANGUAGE plpgsql AS $$ BEGIN"
+        " IF TG_OP = 'UPDATE' AND OLD.status <> 'HELD' THEN"
+        " RAISE EXCEPTION 'terminal' USING ERRCODE = 'check_violation',"
+        " CONSTRAINT = 'spending_reservations_terminal'; END IF;"
+        " RETURN NEW; END $$",
+        _probe_born_held,
+    ),
+    # The pre-ADR-097 rule: only a change of status or closed_at is refused.
+    "same_values_write_allowed": (
+        "CREATE OR REPLACE FUNCTION agentpay.forbid_reservation_reopen() RETURNS trigger"
+        " LANGUAGE plpgsql AS $$ BEGIN"
+        " IF TG_OP = 'INSERT' THEN IF NEW.status <> 'HELD' THEN"
+        " RAISE EXCEPTION 'created' USING ERRCODE = 'check_violation',"
+        " CONSTRAINT = 'spending_reservations_created_held'; END IF;"
+        " ELSIF OLD.status <> 'HELD' AND (NEW.status IS DISTINCT FROM OLD.status"
+        " OR NEW.closed_at IS DISTINCT FROM OLD.closed_at) THEN"
+        " RAISE EXCEPTION 'terminal' USING ERRCODE = 'check_violation',"
+        " CONSTRAINT = 'spending_reservations_terminal'; END IF;"
+        " RETURN NEW; END $$",
         _probe_reopen,
     ),
     "bucket_fkey": (
