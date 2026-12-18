@@ -259,9 +259,13 @@ def test_each_decision_is_stored_with_its_version_snapshot_audit_and_response(
         "reservation": None if decision == "DENY" else body["reservation"],
         "created_at": body["created_at"],
         "updated_at": body["created_at"],
+        # M4 (API_SPEC §6.14, §16.2): the reservation's deadline, null for DENY; no approval yet.
+        "expires_at": None if decision == "DENY" else body["reservation"]["expires_at"],
+        "approval": None,
     }
     # The reservation member sits between policy_version and created_at (API_SPEC §6.14).
     assert list(body)[12:15] == ["policy_version", "reservation", "created_at"]
+    assert list(body)[-3:] == ["updated_at", "expires_at", "approval"]
     [row] = env.purchases()
     assert str(row["id"]) == body["request_id"]
     assert (row["decision"], row["status"], row["reason_codes"]) == (decision, status, codes)

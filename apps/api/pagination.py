@@ -1,5 +1,5 @@
-"""The agent-list, policy-history and purchase-list keyset cursors (DATA_MODEL §9.9,
-API_SPEC §1.5, §6.13, §6.15, ADR-065).
+"""The agent-list, policy-history, purchase-list and approval-queue keyset cursors
+(DATA_MODEL §9.9, API_SPEC §1.5, §6.13, §6.15, §16.1, ADR-065).
 
 base64url without padding of the compact JSON
 ``{"v":1,"c":"<created_at, RFC 3339 UTC, microseconds, Z>","i":"<agent_id>","s":<status|null>}``.
@@ -159,6 +159,45 @@ def decode_purchase_cursor(cursor: str, filters: PurchaseListFilters) -> tuple[d
     if (status, decision, agent) != expected:
         _refuse("issued for a different filter")
     return created_at, request_id
+
+
+_QUEUE_KEYS = frozenset({"v", "e", "i", "a"})
+
+
+def encode_queue_cursor(
+    expires_at: datetime, request_id: uuid.UUID, agent_id: uuid.UUID | None
+) -> str:
+    """The approval-queue cursor (API_SPEC §16.1) that resumes strictly after
+    ``(expires_at, request_id)``: base64url of
+    ``{"v":1,"e":"<expires_at>","i":"<request_id>","a":<agent_id|null>}``. Its keys differ from
+    every other cursor's, so none is accepted in another list."""
+    payload = {
+        "v": CURSOR_VERSION,
+        "e": audit_timestamp(expires_at),
+        "i": str(request_id),
+        "a": None if agent_id is None else str(agent_id),
+    }
+    text = json.dumps(payload, separators=(",", ":"))
+    return base64.urlsafe_b64encode(text.encode("ascii")).decode("ascii").rstrip("=")
+
+
+def decode_queue_cursor(cursor: str, agent_id: uuid.UUID | None) -> tuple[datetime, uuid.UUID]:
+    """The ``(expires_at, request_id)`` position, or ``InvalidCursorError`` when the cursor is
+    malformed or was issued for a different ``agent_id`` filter."""
+    payload = _payload(cursor)
+    if set(payload) != _QUEUE_KEYS:
+        _refuse("unexpected keys")
+    version = payload["v"]
+    if type(version) is not int or version != CURSOR_VERSION:
+        _refuse("unsupported version")
+    expires_at = _timestamp(payload["e"])
+    request_id = _agent_id(payload["i"])
+    issued_for = payload["a"]
+    if issued_for is not None:
+        issued_for = str(_agent_id(issued_for))
+    if issued_for != (None if agent_id is None else str(agent_id)):
+        _refuse("issued for a different filter")
+    return expires_at, request_id
 
 
 def _refuse(why: str) -> NoReturn:

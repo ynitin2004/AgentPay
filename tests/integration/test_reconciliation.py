@@ -1,7 +1,8 @@
-"""Reconciliation queries (DATA_MODEL §17.9, task M3-12) against real PostgreSQL.
+"""Reconciliation queries (DATA_MODEL §17.9, task M3-12) against real PostgreSQL. Queries (c)
+and (d) (§18.10, M4-12) are tested in ``test_reconciliation_m4.py``.
 
 ``assert_reconciled`` is the helper later concurrency and property tests call once their
-threads have joined: both queries, run as ``agentpay_app`` in one read-only snapshot, must
+threads have joined: the queries, run as ``agentpay_app`` in one read-only snapshot, must
 return no rows.
 
 Each test commits a fresh tenant's ledger as ``agentpay_app`` (the queries read from their own
@@ -33,8 +34,10 @@ from agentpay.infrastructure.db.engine import create_app_engine
 from agentpay.infrastructure.db.reconciliation import (
     BucketDiscrepancy,
     DecisionDiscrepancy,
+    approval_discrepancies,
     bucket_discrepancies,
     decision_discrepancies,
+    request_reservation_discrepancies,
 )
 
 from .conftest import SCHEMA, PostgresInstance
@@ -53,17 +56,35 @@ Row = dict[str, Any]
 
 
 def assert_reconciled(
-    engine: sa.Engine, *, since: datetime, tenant_id: uuid.UUID | None = None
+    engine: sa.Engine,
+    *,
+    since: datetime,
+    tenant_id: uuid.UUID | None = None,
+    now: datetime | None = None,
 ) -> None:
-    """Fail if either §17.9 query returns a row. ``since`` is when the code under test started
-    creating purchases; ``tenant_id`` narrows both checks to one tenant."""
+    """Fail if a §17.9 or §18.10 query returns a row. ``since`` is when the code under test
+    started creating purchases; ``tenant_id`` narrows every check to one tenant.
+
+    Queries (a), (b) and (d) always run. Query (c) runs when ``now`` (the test's clock) is given:
+    M3 tests settle reservations with ``commit_reservation``/``release_reservation``, which leave
+    an unexpired ``APPROVED`` request without a ``HELD`` reservation, a state no M4 path reaches
+    (settle has no production caller until M5), so they cannot be held to AP-9. Every M4 test
+    passes ``now``."""
     with engine.connect().execution_options(
         isolation_level="REPEATABLE READ", postgresql_readonly=True
     ) as connection:
         buckets = bucket_discrepancies(connection, tenant_id=tenant_id)
         decisions = decision_discrepancies(connection, since=since, tenant_id=tenant_id)
+        requests = (
+            []
+            if now is None
+            else request_reservation_discrepancies(connection, now=now, tenant_id=tenant_id)
+        )
+        outcomes = approval_discrepancies(connection, tenant_id=tenant_id)
     assert buckets == [], buckets
     assert decisions == [], decisions
+    assert requests == [], requests
+    assert outcomes == [], outcomes
 
 
 # ---- fixtures --------------------------------------------------------------------------------
@@ -234,7 +255,9 @@ def test_a_freshly_migrated_database_reports_nothing(
     assert result.returncode == 0, result.stdout + result.stderr
     engine = create_app_engine(postgres.settings({"postgres_db": fresh_database}))
     try:
-        assert_reconciled(engine, since=datetime(1970, 1, 1, tzinfo=UTC))
+        assert_reconciled(
+            engine, since=datetime(1970, 1, 1, tzinfo=UTC), now=datetime(1970, 1, 1, tzinfo=UTC)
+        )
     finally:
         engine.dispose()
 

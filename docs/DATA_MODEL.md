@@ -2021,7 +2021,9 @@ purchase). A bucket statement (2) that updates no row raises `InvariantViolation
 (§17.13). They write no audit row; the caller's
 action (`approval.denied`, `execution.succeeded`, M4/M5) records the reservation outcome in its
 metadata. M3 has no HTTP endpoint and no production caller for them; M3-05/M3-07/M3-08 exercise
-them through tests.
+them through tests. From M4 the same module has `expire_reservation(uow, ...)` (`HELD → EXPIRED`
+with the `expires_at <= :now` guard), which the §18.9 expiry operation calls as E2/E3; a row
+still `HELD` after it is a hold not due under a due request and raises `InvariantViolationError`.
 
 ### 17.7 Lock order from M3 (ADR-050, ADR-088; unchanged, made concrete)
 
@@ -2770,7 +2772,7 @@ E2/E3 inside approve/deny → `503 purchase_request_busy`; in the janitor → `b
 | `agentpay.policy` | `evaluate_policy` gains `agent_revoked: bool = False` (check 1; the approve path passes it; both flags true is refused) |
 | `agentpay.spending` | `still_fits(reserved=, committed=, limit=)` (B′) |
 | `agentpay.approvals` (new, pure; added to the purity contract) | `decide_approval(evaluation, budget_fits)` (A5–A14), `check_request(status=, expires_at=, now=)` (A2, A3), `decide_denial()`; `ApprovalDecision` (action, outcome, `Revalidation`, derived request status and reservation action) refuses what the `approvals` `CHECK`s refuse. Takes the evaluation by shape, because `agentpay.policy` is an independent sibling layer |
-| `agentpay.application` | `approve_purchase_request.py`, `deny_purchase_request.py` (shared steps in one private helper module), `expire_purchase_request.py` (the E1–E4 operation), `expire_purchase_requests.py` (janitor pass; replaces `expire_reservations.py`), `list_approval_queue.py`; repository protocols `ApprovalRepository` and additions to the purchase-request, idempotency and reservation repositories; `purchase_views.py` gains `expires_at` and `approval` |
+| `agentpay.application` | `approve_purchase_request.py`, `deny_purchase_request.py` (shared steps in one private helper module), `expire_purchase_request.py` (the E1–E4 operation), `expire_purchase_requests.py` (janitor pass; replaces `expire_reservations.py`, which only re-exports it for the M3 test suites), `list_approval_queue.py`; repository protocols `ApprovalRepository` and additions to the purchase-request, idempotency and reservation repositories; `purchase_views.py` gains `expires_at` and `approval` |
 | `agentpay.infrastructure` | `db/tables.py`; repositories (§18.13 mapping); `db/reservation_janitor.py` becomes the request-driven janitor (same file); `db/reconciliation.py` (c), (d); `schema_revision` gains the M4 revision |
 | `apps/api` | `routers/approvals.py` (`GET /v1/approvals`), approve/deny routes in `routers/purchase_requests.py`, transport schema for `note`, problem codes `purchase_request_not_pending` (with `status`) and `purchase_request_busy` |
 | `apps/worker` | Janitor loop calls the request-driven expiry |

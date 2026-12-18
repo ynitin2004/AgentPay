@@ -13,7 +13,7 @@ import uuid
 from datetime import datetime
 
 from agentpay.application.context import AgentContext
-from agentpay.application.get_purchase_request import PurchaseReader, own_agent
+from agentpay.application.get_purchase_request import PurchaseReader, own_agent, seen_by
 from agentpay.application.purchase_views import PurchaseRequestPage
 from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.domain.purchase import Decision, PurchaseStatus
@@ -57,4 +57,6 @@ class ListPurchaseRequests:
                 limit=limit + 1,
             )
             uow.commit()
-        return PurchaseRequestPage(items=tuple(rows[:limit]), has_more=len(rows) > limit)
+        return PurchaseRequestPage(
+            items=tuple(seen_by(reader, row) for row in rows[:limit]), has_more=len(rows) > limit
+        )

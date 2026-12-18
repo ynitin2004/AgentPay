@@ -30,15 +30,23 @@ from agentpay.application.errors import (
     RevokedRowUpdateError,
     TenantNameConflictError,
 )
-from agentpay.application.purchase_views import PurchaseRequestView, ReservationView
+from agentpay.application.purchase_views import (
+    ApprovalView,
+    PurchaseRequestView,
+    ReservationView,
+    RevalidationView,
+)
 from agentpay.application.repositories import (
     AgentRow,
     AgentWithCredential,
+    ApprovalRow,
     BudgetBucketRow,
     CredentialRow,
     HumanAuthorityRow,
+    HumanIdempotencyRecordRow,
     HumanPrincipalRow,
     IdempotencyRecordRow,
+    LockedPurchaseRequest,
     PolicyLimitRow,
     PolicyVersionRow,
     PurchaseRequestRow,
@@ -48,6 +56,7 @@ from agentpay.application.repositories import (
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
@@ -62,6 +71,7 @@ from agentpay.infrastructure.db.tables import (
     CURRENT_CREDENTIAL_PREDICATE,
     agent_credentials,
     agents,
+    approvals,
     audit_events,
     budget_buckets,
     human_principals,
@@ -884,6 +894,10 @@ _pr = purchase_requests.c
 _ir = idempotency_records.c
 _bb = budget_buckets.c
 _sr = spending_reservations.c
+_ap = approvals.c
+# The version an approve was re-evaluated against, beside the judged one (API_SPEC §16.2).
+_revalidated = policy_versions.alias("revalidation_version")
+_rv = _revalidated.c
 
 # PostgreSQL lock_not_available: SET LOCAL lock_timeout expired while waiting on a row.
 _LOCK_NOT_AVAILABLE = "55P03"
@@ -895,10 +909,10 @@ def _sqlstate(error: DBAPIError) -> str | None:
 
 
 class SqlPurchaseRequestRepository:
-    """Implements ``agentpay.application.repositories.PurchaseRequestRepository``. Insert only
-    so far: from M4 the application role may update ``status`` and ``updated_at`` through a
-    legal transition (DATA_MODEL §18.4, §18.5), and nothing here does yet; never ``DELETE``.
-    Every constraint violation propagates as a ``500`` (DATA_MODEL §16.14, §18.13)."""
+    """Implements ``agentpay.application.repositories.PurchaseRequestRepository``. From M4 the
+    application role may update ``status`` and ``updated_at`` through a legal transition
+    (DATA_MODEL §18.4, §18.5); never ``DELETE``. Every constraint or trigger violation
+    propagates as a ``500`` (DATA_MODEL §16.14, §18.13)."""
 
     def __init__(self, connection: sa.Connection) -> None:
         self._connection = connection
@@ -969,6 +983,127 @@ class SqlPurchaseRequestRepository:
         statement = statement.order_by(_pr.created_at.desc(), _pr.id.desc()).limit(limit)
         return [_purchase_view(row) for row in self._connection.execute(statement).mappings()]
 
+    def pending_queue_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None,
+        now: datetime,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[PurchaseRequestView]:
+        # Walks purchase_requests_pending_queue_idx (tenant_id, expires_at, id) WHERE status =
+        # 'PENDING_APPROVAL'; the agent filter is applied on that scan (DATA_MODEL §18.3).
+        statement = _select_purchase_views(tenant_id).where(
+            _pr.status == PurchaseStatus.PENDING_APPROVAL.value,
+            _pr.expires_at > sa.literal(now, _pr.expires_at.type),
+        )
+        if agent_id is not None:
+            statement = statement.where(_pr.agent_id == agent_id)
+        if after is not None:
+            after_expires_at, after_id = after
+            statement = statement.where(
+                sa.tuple_(_pr.expires_at, _pr.id)
+                > sa.tuple_(
+                    sa.literal(after_expires_at, _pr.expires_at.type),
+                    sa.literal(after_id, _pr.id.type),
+                )
+            )
+        statement = statement.order_by(_pr.expires_at.asc(), _pr.id.asc()).limit(limit)
+        return [_purchase_view(row) for row in self._connection.execute(statement).mappings()]
+
+    def lock(
+        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, skip_locked: bool
+    ) -> LockedPurchaseRequest | None:
+        # FOR UPDATE needs the UPDATE column grant on status, updated_at (§18.5). A lock-wait
+        # timeout (skip_locked=False) propagates; the caller decides what it means (§18.13).
+        statement = (
+            sa.select(
+                _pr.id,
+                _pr.tenant_id,
+                _pr.agent_id,
+                _pr.status,
+                _pr.decision,
+                _pr.merchant_id,
+                _pr.amount_minor,
+                _pr.currency,
+                _pr.expires_at,
+            )
+            .where(_pr.tenant_id == tenant_id, _pr.id == request_id)
+            .with_for_update(skip_locked=skip_locked)
+        )
+        row = self._connection.execute(statement).mappings().one_or_none()
+        if row is None:
+            return None
+        return LockedPurchaseRequest(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            agent_id=row["agent_id"],
+            status=PurchaseStatus(row["status"]),
+            decision=Decision(row["decision"]),
+            merchant_id=row["merchant_id"],
+            amount_minor=row["amount_minor"],
+            currency=row["currency"],
+            expires_at=row["expires_at"],
+        )
+
+    def expire(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        from_status: PurchaseStatus,
+        now: datetime,
+    ) -> datetime | None:
+        # §18.9 E1. The deadline guard repeats the caller's check in the statement itself, so
+        # purchase_requests_expiry_not_early (AP-8) can never be what stops an early expiry.
+        statement = (
+            sa.update(purchase_requests)
+            .where(
+                _pr.tenant_id == tenant_id,
+                _pr.id == request_id,
+                _pr.status == from_status.value,
+                _pr.expires_at <= now,
+            )
+            .values(
+                status=PurchaseStatus.EXPIRED.value,
+                updated_at=sa.func.greatest(_pr.updated_at, sa.literal(now, _pr.updated_at.type)),
+            )
+            .returning(_pr.expires_at)
+        )
+        row = self._connection.execute(statement).one_or_none()
+        return None if row is None else row.expires_at
+
+    def agent_of(self, tenant_id: uuid.UUID, request_id: uuid.UUID) -> uuid.UUID | None:
+        return self._connection.execute(
+            sa.select(_pr.agent_id).where(_pr.tenant_id == tenant_id, _pr.id == request_id)
+        ).scalar_one_or_none()
+
+    def decide(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        to_status: PurchaseStatus,
+        now: datetime,
+    ) -> bool:
+        # §18.8 step 7. Only approve/deny call this; the trigger refuses any other move.
+        if to_status not in (PurchaseStatus.APPROVED, PurchaseStatus.DENIED):
+            raise ValueError("an approval decides APPROVED or DENIED")
+        result = self._connection.execute(
+            sa.update(purchase_requests)
+            .where(
+                _pr.tenant_id == tenant_id,
+                _pr.id == request_id,
+                _pr.status == PurchaseStatus.PENDING_APPROVAL.value,
+            )
+            .values(
+                status=to_status.value,
+                updated_at=sa.func.greatest(_pr.updated_at, sa.literal(now, _pr.updated_at.type)),
+            )
+        )
+        return result.rowcount == 1
+
 
 def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
     """Every representation column and the judged version's number; never ``policy_snapshot``
@@ -994,6 +1129,16 @@ def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
             _pr.created_at,
             _pr.updated_at,
             _pr.expires_at,
+            _ap.id.label("approval_id"),
+            _ap.action.label("approval_action"),
+            _ap.outcome.label("approval_outcome"),
+            _ap.approver_id.label("approval_approver_id"),
+            _ap.note.label("approval_note"),
+            _ap.revalidation_decision.label("approval_revalidation_decision"),
+            _ap.revalidation_reason_codes.label("approval_revalidation_reason_codes"),
+            _ap.revalidation_policy_version_id.label("approval_revalidation_policy_version_id"),
+            _rv.version.label("approval_revalidation_policy_version"),
+            _ap.decided_at.label("approval_decided_at"),
         )
         .select_from(
             purchase_requests.outerjoin(
@@ -1013,8 +1158,49 @@ def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
                     _sr.tenant_id == _pr.tenant_id,
                 ),
             )
+            # At most one per purchase (approvals_purchase_key, AP-1), read through that
+            # unique index with the tenant in the filter (DATA_MODEL §18.3).
+            .outerjoin(
+                approvals,
+                sa.and_(
+                    _ap.purchase_request_id == _pr.id,
+                    _ap.tenant_id == _pr.tenant_id,
+                ),
+            )
+            .outerjoin(
+                _revalidated,
+                sa.and_(
+                    _rv.tenant_id == _ap.tenant_id,
+                    _rv.agent_id == _ap.agent_id,
+                    _rv.id == _ap.revalidation_policy_version_id,
+                ),
+            )
         )
         .where(_pr.tenant_id == tenant_id)
+    )
+
+
+def _approval_view(row: sa.RowMapping) -> ApprovalView | None:
+    if row["approval_id"] is None:
+        return None
+    revalidation = None
+    if row["approval_revalidation_decision"] is not None:
+        revalidation = RevalidationView(
+            decision=Decision(row["approval_revalidation_decision"]),
+            reason_codes=tuple(
+                ReasonCode(code) for code in row["approval_revalidation_reason_codes"]
+            ),
+            policy_version_id=row["approval_revalidation_policy_version_id"],
+            policy_version=row["approval_revalidation_policy_version"],
+        )
+    return ApprovalView(
+        approval_id=row["approval_id"],
+        action=ApprovalAction(row["approval_action"]),
+        outcome=ApprovalOutcome(row["approval_outcome"]),
+        approver_id=row["approval_approver_id"],
+        note=row["approval_note"],
+        revalidation=revalidation,
+        decided_at=row["approval_decided_at"],
     )
 
 
@@ -1045,6 +1231,7 @@ def _purchase_view(row: sa.RowMapping) -> PurchaseRequestView:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         expires_at=row["expires_at"],
+        approval=_approval_view(row),
     )
 
 
@@ -1054,9 +1241,11 @@ class SqlIdempotencyRecordRepository:
     (ADR-087, DATA_MODEL §16.4). ``idempotency_records_scope_key`` is handled by ``ON
     CONFLICT``; if it were ever raised it propagates as a ``500`` (§16.14).
 
-    Agent-scoped records only. From M4 ``agent_id`` is ``NULL`` on human (approval) records
-    (DATA_MODEL §18.3, ADR-106); every read here filters ``agent_id = :agent_id``, which a
-    ``NULL`` never satisfies, so a human record is never mapped to an agent row."""
+    Two kinds of record (DATA_MODEL §18.3, ADR-106). ``claim``/``get`` are the agent scope:
+    they filter ``agent_id = :agent_id``, which the ``NULL`` of a human record never satisfies.
+    ``claim_human``/``get_human``/``delete_claim`` are the approver scope
+    (``idempotency_records_human_scope_key``). ``delete_expired`` and ``complete`` work by ID
+    on either kind."""
 
     def __init__(self, connection: sa.Connection) -> None:
         self._connection = connection
@@ -1134,6 +1323,71 @@ class SqlIdempotencyRecordRepository:
                 _ir.response_body.is_(None),
             )
             .values(response_status=response_status, response_body=response_body)
+        )
+        return result.rowcount == 1
+
+    def claim_human(self, record: HumanIdempotencyRecordRow) -> bool:
+        statement = (
+            pg_insert(idempotency_records)
+            .values(
+                id=record.id,
+                tenant_id=record.tenant_id,
+                agent_id=None,
+                human_principal_id=record.human_principal_id,
+                operation=record.operation,
+                idempotency_key=record.idempotency_key,
+                request_hash=record.request_hash,
+                resource_id=record.resource_id,
+                created_at=record.created_at,
+                expires_at=record.expires_at,
+            )
+            .on_conflict_do_nothing(constraint="idempotency_records_human_scope_key")
+            .returning(_ir.id)
+        )
+        return self._waiting(statement).one_or_none() is not None
+
+    def get_human(
+        self,
+        tenant_id: uuid.UUID,
+        human_principal_id: uuid.UUID,
+        operation: str,
+        idempotency_key: str,
+    ) -> HumanIdempotencyRecordRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(idempotency_records).where(
+                    _ir.tenant_id == tenant_id,
+                    _ir.human_principal_id == human_principal_id,
+                    _ir.operation == operation,
+                    _ir.idempotency_key == idempotency_key,
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        body = row["response_body"]
+        return HumanIdempotencyRecordRow(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            human_principal_id=row["human_principal_id"],
+            operation=row["operation"],
+            idempotency_key=row["idempotency_key"],
+            request_hash=bytes(row["request_hash"]),
+            resource_id=row["resource_id"],
+            response_status=row["response_status"],
+            response_body=None if body is None else bytes(body),
+            created_at=row["created_at"],
+            expires_at=row["expires_at"],
+        )
+
+    def delete_claim(self, tenant_id: uuid.UUID, record_id: uuid.UUID) -> bool:
+        # Our own uncommitted row: nothing else can hold it, so this never waits.
+        result = self._connection.execute(
+            sa.delete(idempotency_records).where(
+                _ir.id == record_id, _ir.tenant_id == tenant_id, _ir.response_body.is_(None)
+            )
         )
         return result.rowcount == 1
 
@@ -1334,6 +1588,24 @@ class SqlSpendingReservationRepository:
         )
         return None if row is None else _reservation_row(row)
 
+    def lock(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> SpendingReservationRow | None:
+        # §18.8 step 5. A lock-wait timeout propagates; the caller decides what it means.
+        row = (
+            self._connection.execute(
+                sa.select(spending_reservations)
+                .where(
+                    _sr.tenant_id == tenant_id,
+                    _sr.purchase_request_id == purchase_request_id,
+                )
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _reservation_row(row)
+
 
 def _reservation_row(row: sa.RowMapping) -> SpendingReservationRow:
     return SpendingReservationRow(
@@ -1349,6 +1621,44 @@ def _reservation_row(row: sa.RowMapping) -> SpendingReservationRow:
         created_at=row["created_at"],
         closed_at=row["closed_at"],
     )
+
+
+class SqlApprovalRepository:
+    """Implements ``agentpay.application.repositories.ApprovalRepository``. Insert and read
+    only (DATA_MODEL §18.5); every constraint violation propagates as a ``500`` (§18.13)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, approval: ApprovalRow) -> None:
+        codes = approval.revalidation_reason_codes
+        self._connection.execute(
+            sa.insert(approvals).values(
+                id=approval.id,
+                tenant_id=approval.tenant_id,
+                agent_id=approval.agent_id,
+                purchase_request_id=approval.purchase_request_id,
+                approver_id=approval.approver_id,
+                action=approval.action.value,
+                outcome=approval.outcome.value,
+                note=approval.note,
+                revalidation_decision=(
+                    None
+                    if approval.revalidation_decision is None
+                    else approval.revalidation_decision.value
+                ),
+                revalidation_reason_codes=None if codes is None else [c.value for c in codes],
+                revalidation_policy_version_id=approval.revalidation_policy_version_id,
+                decided_at=approval.decided_at,
+            )
+        )
+
+    def purchase_request_of(self, tenant_id: uuid.UUID, approval_id: uuid.UUID) -> uuid.UUID | None:
+        return self._connection.execute(
+            sa.select(_ap.purchase_request_id).where(
+                _ap.tenant_id == tenant_id, _ap.id == approval_id
+            )
+        ).scalar_one_or_none()
 
 
 class SqlAuditEventRepository:

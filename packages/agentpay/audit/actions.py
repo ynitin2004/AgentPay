@@ -24,7 +24,12 @@ class AuditAction(StrEnum):
     POLICY_VERSION_CREATED = "policy.version_created"
     PURCHASE_REQUEST_CREATED = "purchase_request.created"
     PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT = "purchase_request.idempotency_conflict"
+    PURCHASE_REQUEST_EXPIRED = "purchase_request.expired"
     RESERVATION_EXPIRED = "reservation.expired"
+    APPROVAL_APPROVED = "approval.approved"
+    APPROVAL_REVALIDATION_DENIED = "approval.revalidation_denied"
+    APPROVAL_DENIED = "approval.denied"
+    APPROVAL_IDEMPOTENCY_CONFLICT = "approval.idempotency_conflict"
 
 
 class ResourceType(StrEnum):
@@ -38,6 +43,19 @@ class ResourceType(StrEnum):
     PURCHASE_REQUEST = "purchase_request"
     SPENDING_RESERVATION = "spending_reservation"
 
+
+_APPROVE_KEYS = frozenset(
+    {
+        "approval_id",
+        "action",
+        "outcome",
+        "reservation_id",
+        "reservation_status",
+        "revalidation_decision",
+        "revalidation_reason_codes",
+        "revalidation_policy_version_id",
+    }
+)
 
 METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     AuditAction.TENANT_CREATED: frozenset({"name"}),
@@ -73,10 +91,25 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     ),
     # A SHA-256 of the key, never the key (ADR-084).
     AuditAction.PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT: frozenset({"idempotency_key_sha256"}),
-    # Written by the reservation janitor, actor system (DATA_MODEL §17.11, ADR-096).
+    # Written by the expiry operation (janitor or a past-deadline approve/deny), actor system
+    # (DATA_MODEL §18.11, ADR-096, ADR-109). reservation_id and reservation_status are null when
+    # the request has no reservation (an M2-era row).
+    AuditAction.PURCHASE_REQUEST_EXPIRED: frozenset(
+        {"from_status", "expires_at", "reservation_id", "reservation_status", "source"}
+    ),
+    # Written beside purchase_request.expired when the hold moved, actor system (§17.11).
     AuditAction.RESERVATION_EXPIRED: frozenset(
         {"purchase_request_id", "agent_id", "amount_minor", "currency", "budget_period"}
     ),
+    # Approve and deny, actor the human approver, resource the purchase request (DATA_MODEL
+    # §18.11). Never the note, purpose, description, a key or a request hash (ADR-104).
+    AuditAction.APPROVAL_APPROVED: _APPROVE_KEYS,
+    AuditAction.APPROVAL_REVALIDATION_DENIED: _APPROVE_KEYS,
+    AuditAction.APPROVAL_DENIED: frozenset(
+        {"approval_id", "action", "outcome", "reservation_id", "reservation_status"}
+    ),
+    # A SHA-256 of the key, never the key (ADR-084); resource: the stored record's request.
+    AuditAction.APPROVAL_IDEMPOTENCY_CONFLICT: frozenset({"operation", "idempotency_key_sha256"}),
 }
 
 AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "agent_revoked"})
@@ -128,6 +161,15 @@ SERVER_OWNED_FIELDS = frozenset(
         "reservation",
         "reservation_id",
         "budget_period",
+        # M4 additions (API_SPEC §1.4); request_id, status and expires_at are already above.
+        "approval",
+        "approval_id",
+        "approver",
+        "approver_id",
+        "action",
+        "outcome",
+        "revalidation",
+        "decided_at",
     }
 )
 """API_SPEC §1.4: names a caller can never set, except where an endpoint allows one. The API
