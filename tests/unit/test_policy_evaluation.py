@@ -10,19 +10,15 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from agentpay.domain.money import Money
-from agentpay.domain.policy import (
-    HARD_REASON_CODES,
+from agentpay.domain.purchase import HARD_REASON_CODES, Decision, ReasonCode
+from agentpay.policy.document import (
     CurrencyLimit,
-    Decision,
     PolicyDocument,
     PolicyError,
     PolicyErrorCode,
-    PolicyEvaluation,
     PolicyVersion,
-    PurchaseProposal,
-    ReasonCode,
-    evaluate_policy,
 )
+from agentpay.policy.evaluation import PolicyEvaluation, PurchaseProposal, evaluate_policy
 
 R = ReasonCode
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
@@ -207,57 +203,7 @@ def test_currency_not_allowed_skips_amount_but_not_merchant() -> None:
     assert result.reason_codes == (R.CURRENCY_NOT_ALLOWED, R.MERCHANT_BLOCKED)
 
 
-# --- document and input validation -----------------------------------------------------------
-
-
-def _code(exc: pytest.ExceptionInfo[PolicyError]) -> PolicyErrorCode:
-    return exc.value.code
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "code"),
-    [
-        ({"limits": ()}, PolicyErrorCode.NO_LIMITS),
-        ({"limits": (inr_limit(), inr_limit())}, PolicyErrorCode.DUPLICATE_CURRENCY),
-        ({"allowed": ()}, PolicyErrorCode.NO_ALLOWED_MERCHANTS),
-        ({"allowed": ("a", "a")}, PolicyErrorCode.DUPLICATE_MERCHANT),
-        ({"allowed": ("Shop",)}, PolicyErrorCode.INVALID_MERCHANT_ID),
-        ({"allowed": ("shop-",)}, PolicyErrorCode.INVALID_MERCHANT_ID),
-        ({"allowed": ("a" * 65,)}, PolicyErrorCode.INVALID_MERCHANT_ID),
-        ({"allowed": ("shop\n",)}, PolicyErrorCode.INVALID_MERCHANT_ID),
-        ({"allowed": tuple(f"m{i}" for i in range(101))}, PolicyErrorCode.TOO_MANY_MERCHANTS),
-        ({"blocked": ("shop-a",)}, PolicyErrorCode.MERCHANT_BOTH_ALLOWED_AND_BLOCKED),
-        ({"valid_until": datetime(2027, 1, 1)}, PolicyErrorCode.INVALID_TIMESTAMP),
-    ],
-)
-def test_malformed_document_refused(kwargs: dict[str, object], code: PolicyErrorCode) -> None:
-    with pytest.raises(PolicyError) as exc:
-        version(**kwargs)  # type: ignore[arg-type]
-    assert _code(exc) is code
-
-
-def test_limit_accepts_hundred_merchants_and_threshold_zero() -> None:
-    policy = version(allowed=tuple(f"m{i}" for i in range(100)), blocked=())
-    assert len(policy.document.allowed_merchants) == 100
-    assert inr_limit(threshold=0).approval_threshold == Money(0, "INR")
-
-
-@pytest.mark.parametrize(
-    ("args", "code"),
-    [
-        (
-            (Money(100, "INR"), Money(101, "INR"), Money(1, "INR")),
-            PolicyErrorCode.THRESHOLD_ABOVE_MAXIMUM,
-        ),
-        ((Money(0, "INR"), Money(0, "INR"), Money(1, "INR")), PolicyErrorCode.INVALID_LIMIT),
-        ((Money(1, "INR"), Money(0, "INR"), Money(0, "INR")), PolicyErrorCode.INVALID_LIMIT),
-        ((Money(1, "INR"), Money(0, "USD"), Money(1, "INR")), PolicyErrorCode.INVALID_LIMIT),
-    ],
-)
-def test_malformed_limit_refused(args: tuple[Money, Money, Money], code: PolicyErrorCode) -> None:
-    with pytest.raises(PolicyError) as exc:
-        CurrencyLimit(*args)
-    assert _code(exc) is code
+# --- input validation ------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -282,7 +228,7 @@ def test_malformed_proposal_refused(merchant: str, amount: int, currency: str) -
 def test_naive_evaluation_instant_refused() -> None:
     with pytest.raises(PolicyError) as exc:
         run(now=datetime(2026, 12, 18))
-    assert _code(exc) is PolicyErrorCode.INVALID_TIMESTAMP
+    assert exc.value.code is PolicyErrorCode.INVALID_TIMESTAMP
 
 
 # --- properties ------------------------------------------------------------------------------

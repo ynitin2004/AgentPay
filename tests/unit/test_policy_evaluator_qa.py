@@ -19,18 +19,15 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from agentpay.domain.money import BIGINT_MAX, Money, MoneyError, MoneyErrorCode, PurchaseAmount
-from agentpay.domain.policy import (
-    HARD_REASON_CODES,
+from agentpay.domain.purchase import HARD_REASON_CODES, Decision, ReasonCode
+from agentpay.policy.document import (
     CurrencyLimit,
-    Decision,
     PolicyDocument,
     PolicyError,
     PolicyErrorCode,
     PolicyVersion,
-    PurchaseProposal,
-    ReasonCode,
-    evaluate_policy,
 )
+from agentpay.policy.evaluation import PurchaseProposal, evaluate_policy
 
 R = ReasonCode
 FULLWIDTH_INR = chr(0xFF29) + chr(0xFF2E) + chr(0xFF32)
@@ -406,11 +403,6 @@ def test_build_copies_its_inputs() -> None:
     assert isinstance(built.limits, tuple)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="M2-05-QA-1: PolicyDocument(...) keeps caller-owned mutable list/set; the evaluated "
-    "policy changes after validation and limits diverge from the cached _by_currency",
-)
 def test_direct_construction_cannot_keep_mutable_collections() -> None:
     allowed = {"shop-a"}
     limits = [limit("INR", 10, 5)]
@@ -429,11 +421,6 @@ def test_direct_construction_cannot_keep_mutable_collections() -> None:
     assert built.limits
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="M2-05-QA-2: build(allowed_merchants='abc') is split into one-letter merchants "
-    "instead of being refused as a non-list",
-)
 def test_build_refuses_a_bare_string_as_merchant_list() -> None:
     with pytest.raises(PolicyError):
         doc(allowed="abc")  # type: ignore[arg-type]
