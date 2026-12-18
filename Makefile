@@ -12,7 +12,7 @@ export AGENTPAY_POSTGRES_APP_PASSWORD ?= agentpay-local-only
 export AGENTPAY_CREDENTIAL_PEPPER ?= agentpay-local-only
 export AGENTPAY_CREDENTIAL_PEPPER_ID ?= local
 
-.PHONY: up down ps logs migrate migrate-check verify-db-roles test test-integration test-concurrency check ci-local
+.PHONY: up down ps logs migrate migrate-check verify-db-roles test test-integration test-concurrency check ci-local bench
 
 up:
 	docker compose up -d --build --wait
@@ -65,3 +65,24 @@ check:
 ci-local: check
 	uv run bandit -r packages apps -q
 	uv run pip-audit --skip-editable
+
+# k6 baseline of the request hot path (docs/BENCHMARK.md, ADR-045). A throwaway stack under its
+# own project name and host ports, so it never touches the development stack or other
+# projects' containers; `down -v` deletes its volumes at the end, pass or fail.
+BENCH_COMPOSE = docker compose -p agentpay-bench -f compose.yaml -f load/compose.bench.yaml
+bench: export POSTGRES_PUBLISHED_PORT = 15432
+bench: export REDIS_PUBLISHED_PORT = 16380
+bench: export REDPANDA_PUBLISHED_PORT = 19192
+bench: export API_PUBLISHED_PORT = 18080
+bench: export AGENTPAY_POSTGRES_HOST = localhost
+bench: export AGENTPAY_POSTGRES_PORT = 15432
+bench: export AGENTPAY_HUMAN_JWT_ISSUER = agentpay-local-dev
+bench: export AGENTPAY_HUMAN_JWT_AUDIENCE = agentpay-api
+
+bench:
+	uv run python -c "import pathlib; pathlib.Path('.local/bench-jwt/private.pem').exists() or exit(1)" || uv run python scripts/dev_jwt.py generate-keys --dir .local/bench-jwt
+	$(BENCH_COMPOSE) up -d --build --wait postgres redis redpanda api
+	uv run alembic upgrade head
+	uv run python scripts/bench_seed.py --api http://127.0.0.1:18080 --private-key .local/bench-jwt/private.pem --out load/results/bench.env
+	$(BENCH_COMPOSE) --profile bench run --rm k6 || ($(BENCH_COMPOSE) down -v; exit 1)
+	$(BENCH_COMPOSE) down -v
