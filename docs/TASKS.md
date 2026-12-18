@@ -100,16 +100,28 @@ M2-11 alone edits `settings.py`). QA M2-09 and M2-10 after M2-07, in parallel wi
 ## M3 — Budget reservation (week 5)
 
 **Gate:** the 100-concurrent test cannot overspend; invariant checks and the reconciliation query pass.
-**ADRs:** 018, 019, 020, 021, 022. This is the hardest correctness piece; the test is written before the implementation.
+**ADRs:** 018, 019, 020, 021, 022; M3 design 091–096 (092–094 *Proposed*). This is the hardest correctness piece; the test is written before the implementation.
+
+**Order (M3-01 split, 2026-12-18):** wave 1 in parallel, disjoint files: M3-01b, M3-02, M3-03,
+M3-05a. Wave 2 after M3-03 and M3-05a: M3-04 → M3-05b → M3-06 in sequence (they share
+`application/repositories.py`, `application/unit_of_work.py`, `infrastructure/db/repositories.py`,
+`infrastructure/db/unit_of_work.py`, `audit/actions.py`); M3-12 in parallel with that chain (own
+files, needs only M3-03). M3-04 also needs M3-01b for the response field and error name. QA M3-07,
+M3-08 after M3-05b; M3-09 after M3-04. **One Alembic revision for all M3 schema changes, owned by
+M3-03.** M3-04 alone edits `settings.py`. Until the user decides ADR-092–094, build them as drafted
+(a change would touch M3-04/M3-06 only).
 
 | ID | Role | Task | Check |
 | --- | --- | --- | --- |
-| [ ] M3-01 | ARC | Reservation design: bucket row, lock order, constraints (`reserved >= 0`, `committed >= 0`, `reserved + committed <= limit`), conditional transitions, reconciliation query | `docs/DATA_MODEL.md` + failure-matrix rows |
-| [ ] M3-02 | QA | Write concurrency test 1 first: limit ₹1,00,000, 100 concurrent ₹2,000 requests → exactly 50 reserve, total never exceeds the limit | Test exists and fails (nothing to pass yet) |
-| [ ] M3-03 | DEV | Migrations: `budget_buckets`, `spending_reservations` with constraints | Migration check |
-| [ ] M3-04 | DEV | Reserve inside the create-purchase transaction: upsert bucket, `SELECT ... FOR UPDATE`, check, increment, insert `HELD` reservation | M3-02 passes |
-| [ ] M3-05 | DEV | Commit, release, expire transitions — each exactly once, counters never negative | Unit + property tests on transition sequences |
-| [ ] M3-06 | DEV | Reservation expiry job in the janitor worker | Integration test with a fake clock |
+| [x] M3-01 | ARC | Reservation design: bucket row, lock order, constraints (`reserved >= 0`, `committed >= 0`, `reserved + committed <= limit`), conditional transitions, reconciliation query (DATA_MODEL §17, ADR-091–096, F-51–F-60) | `docs/DATA_MODEL.md` + failure-matrix rows |
+| [ ] M3-01b | DES | API_SPEC M3 additions: `DAILY_LIMIT_EXCEEDED` live and always alone (ADR-093, §13.3/§13.4); `reservation` object in the purchase representation (recommend `{status, budget_period, expires_at}` or `null`, no remaining-budget or limit values); `503 budget_busy` + `Retry-After: 1` (ADR-095 (5)). Files: `docs/API_SPEC.md` | Spec updated; no field reveals a limit |
+| [ ] M3-02 | QA | Write concurrency test 1 first: limit ₹1,00,000, 100 concurrent ₹2,000 requests → exactly 50 reserve, total never exceeds the limit. Files: `tests/concurrency/test_budget_100_concurrent.py` | Test exists and fails (nothing to pass yet) |
+| [ ] M3-03 | DEV | The single M3 revision (DATA_MODEL §17.3–§17.4): both tables, every named constraint and index, `purchase_requests_reservation_target_key`, `forbid_reservation_reopen` trigger, widened reason-code / actor-type / resource-type `CHECK`s and `purchase_requests_daily_limit_alone`, privileges; SQLAlchemy Core tables; `KNOWN_SCHEMA_REVISIONS`. Files: `migrations/versions/*_m3_budget_reservations.py`, `packages/agentpay/infrastructure/db/tables.py`, `packages/agentpay/infrastructure/db/schema_revision.py`, `tests/integration/test_m3_schema.py`, `tests/integration/test_db_roles.py` | Integration test: each `CHECK`/FK/unique rejects a violating row by name; trigger refuses reopening; app role refused `DELETE` on both tables and `UPDATE` outside the granted columns; upgrade → downgrade → upgrade clean |
+| [ ] M3-05a | DEV | Pure rules: `domain/reservation.py` (status, transition table §17.6, `SettleOutcome`), `ReasonCode.DAILY_LIMIT_EXCEEDED` in `domain/purchase.py`, new `agentpay.spending` (`budget_period_for`, `check_reservation`, `expiry_for`) added to the purity contract. Files: `packages/agentpay/domain/reservation.py`, `packages/agentpay/domain/purchase.py`, `packages/agentpay/spending/{__init__,budget}.py`, `pyproject.toml`, `tests/unit/test_reservation_rules.py`, `tests/unit/test_budget_rules.py` | Unit + Hypothesis model tests: terminal never reopens, sum invariant over random sequences, `limit ± 1` boundary, period at 23:59:59.999999/00:00 UTC; `lint-imports` passes |
+| [ ] M3-04 | DEV | Reserve inside the create-purchase transaction (DATA_MODEL §17.5): steps 5a–5c and 6a, final decision, audit metadata, `503 budget_busy`, `RESERVATION_TTL_SECONDS`, `reservation` field. Files: `packages/agentpay/application/{create_purchase_request,repositories,unit_of_work,purchase_views}.py`, `packages/agentpay/infrastructure/db/{repositories,unit_of_work}.py`, `packages/agentpay/infrastructure/settings.py`, `apps/api/routers/purchase_requests.py`, `tests/integration/test_create_purchase_request.py`, `tests/integration/test_reserve_lock_timeout.py` | M3-02 passes; F-51, F-52, F-60 tests |
+| [ ] M3-05b | DEV | `commit_reservation` / `release_reservation` inside the caller's unit of work (§17.6), conditional transition + bucket update. Files: `packages/agentpay/application/settle_reservation.py` (+ shared repository files above), `tests/integration/test_settle_reservation.py` | Integration: each exactly once, second call `NOT_HELD` with counters unchanged, counters never negative |
+| [ ] M3-06 | DEV | Reservation expiry in the janitor worker (§17.8), one reservation per transaction, `reservation.expired` audit with actor `system` (ADR-096). Files: `packages/agentpay/application/expire_reservations.py`, `packages/agentpay/infrastructure/db/reservation_janitor.py`, `packages/agentpay/audit/actions.py`, `apps/worker/main.py`, `tests/unit/test_reservation_janitor.py`, `tests/integration/test_reservation_janitor.py` | Integration test with a fake clock: only due `HELD` rows expire, counters released once; F-56, F-57 |
+| [ ] M3-12 | DEV | Reconciliation queries (§17.9) as a read-only module, plus a pytest helper asserting both return no rows. Files: `packages/agentpay/infrastructure/db/reconciliation.py`, `tests/integration/test_reconciliation.py` | Integration: a hand-corrupted counter (as migrator) and a `DENY` with a reservation are each reported; a clean database returns nothing |
 | [ ] M3-07 | QA | Concurrency test 6: double commit / double release attempts | One transition wins; counters correct |
 | [ ] M3-08 | QA | Hypothesis: random interleavings of reserve/commit/release keep the invariant | Passes with recorded seed |
 | [ ] M3-09 | QA | UTC day boundary test; insufficient budget produces `DENY`, never an approval request | Passes |
