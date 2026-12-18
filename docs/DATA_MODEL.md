@@ -1512,10 +1512,12 @@ one helper:
 
 ```python
 def canonical_bytes(obj: Mapping[str, object]) -> bytes:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
-                      ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return json.dumps(
+        obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
 
-def _digest(prefix: bytes, obj: Mapping[str, object]) -> bytes:   # 32 bytes
+
+def _digest(prefix: bytes, obj: Mapping[str, object]) -> bytes:  # 32 bytes
     return hashlib.sha256(prefix + canonical_bytes(obj)).digest()
 ```
 
