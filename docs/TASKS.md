@@ -75,9 +75,9 @@ MVP is M0–M6 and ends with tag `v0.1.0`. M7–M9 start only after that.
 
 | ID | Role | Task | Check |
 | --- | --- | --- | --- |
-| [ ] M2-01 | DES | API spec: policy endpoints, `POST/GET /v1/purchase-requests`, idempotency contract, reason-code catalogue, pagination | Spec complete |
+| [x] M2-01 | DES | API spec: policy endpoints, `POST/GET /v1/purchase-requests`, idempotency contract, reason-code catalogue, pagination | Spec complete |
 | [ ] M2-02 | ARC | Data model: `spending_policies`, `policy_versions`, `purchase_requests`, `idempotency_records`; purchase-request state machine; canonical hash definition | `docs/DATA_MODEL.md` updated |
-| [ ] M2-03 | DEV | `Money` type and currency validation (integer minor units only) | Unit + property tests |
+| [x] M2-03 | DEV | `Money` type and currency validation (integer minor units only) | Unit + property tests |
 | [ ] M2-04 | DEV | Immutable policy versions: create new version, current, history; schema-validated policy document | Integration tests |
 | [ ] M2-05 | DEV | Policy evaluator in `domain`: ordered rules from plan §5, returns decision + reason codes + version | Decision-matrix unit tests |
 | [ ] M2-06 | DEV | Canonical request hashing | Property test: key order and currency case do not change the hash |
