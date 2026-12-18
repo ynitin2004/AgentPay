@@ -7,10 +7,13 @@ from types import TracebackType
 from typing import Self
 
 import sqlalchemy as sa
+from sqlalchemy.exc import DBAPIError
 
+from agentpay.application.errors import ApplicationError
 from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.infrastructure.db.repositories import (
     SqlAgentRepository,
+    SqlApprovalRepository,
     SqlAuditEventRepository,
     SqlBudgetBucketRepository,
     SqlCredentialRepository,
@@ -24,6 +27,9 @@ from agentpay.infrastructure.db.repositories import (
     SqlTenantMembershipRepository,
     SqlTenantRepository,
 )
+
+# PostgreSQL lock_not_available: SET LOCAL lock_timeout expired while waiting on a row.
+_LOCK_NOT_AVAILABLE = "55P03"
 
 
 class SqlUnitOfWork:
@@ -49,6 +55,8 @@ class SqlUnitOfWork:
         self._spending_reservations: SqlSpendingReservationRepository | None = None
         self._audit_events: SqlAuditEventRepository | None = None
         self._security_events: SqlSecurityEventRepository | None = None
+        self._approvals: SqlApprovalRepository | None = None
+        self._lock_timeout_error: type[ApplicationError] | None = None
         self._committed = False
 
     def __enter__(self) -> Self:
@@ -75,6 +83,7 @@ class SqlUnitOfWork:
         self._spending_reservations = SqlSpendingReservationRepository(connection)
         self._audit_events = SqlAuditEventRepository(connection)
         self._security_events = SqlSecurityEventRepository(connection)
+        self._approvals = SqlApprovalRepository(connection)
         return self
 
     def __exit__(
@@ -89,6 +98,18 @@ class SqlUnitOfWork:
                 connection.rollback()
         finally:
             connection.close()
+        translated = self._lock_timeout_error
+        if (
+            translated is not None
+            and isinstance(exc, DBAPIError)
+            and getattr(exc.orig, "sqlstate", None) == _LOCK_NOT_AVAILABLE
+        ):
+            # Rolled back above; the caller sees its mapped error, not the driver's.
+            raise translated() from exc
+
+    def raise_on_lock_timeout(self, error: type[ApplicationError]) -> None:
+        self._require_connection()
+        self._lock_timeout_error = error
 
     def commit(self) -> None:
         if self._committed:
@@ -187,6 +208,12 @@ class SqlUnitOfWork:
         if self._security_events is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._security_events
+
+    @property
+    def approvals(self) -> SqlApprovalRepository:
+        if self._approvals is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._approvals
 
 
 def sql_unit_of_work_factory(engine: sa.Engine) -> UnitOfWorkFactory:

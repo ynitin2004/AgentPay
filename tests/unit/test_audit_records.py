@@ -59,6 +59,34 @@ def test_catalogue_matches_data_model() -> None:
         "purchase_request.idempotency_conflict",
         "purchase_request.expired",
         "reservation.expired",
+        "approval.approved",
+        "approval.revalidation_denied",
+        "approval.denied",
+        "approval.idempotency_conflict",
+    }
+    # DATA_MODEL §18.11: never the note, a key or a request hash.
+    approve_keys = {
+        "approval_id",
+        "action",
+        "outcome",
+        "reservation_id",
+        "reservation_status",
+        "revalidation_decision",
+        "revalidation_reason_codes",
+        "revalidation_policy_version_id",
+    }
+    assert METADATA_KEYS[AuditAction.APPROVAL_APPROVED] == approve_keys
+    assert METADATA_KEYS[AuditAction.APPROVAL_REVALIDATION_DENIED] == approve_keys
+    assert METADATA_KEYS[AuditAction.APPROVAL_DENIED] == {
+        "approval_id",
+        "action",
+        "outcome",
+        "reservation_id",
+        "reservation_status",
+    }
+    assert METADATA_KEYS[AuditAction.APPROVAL_IDEMPOTENCY_CONFLICT] == {
+        "operation",
+        "idempotency_key_sha256",
     }
     # DATA_MODEL §18.11.
     assert METADATA_KEYS[AuditAction.PURCHASE_REQUEST_EXPIRED] == {

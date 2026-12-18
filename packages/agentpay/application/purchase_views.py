@@ -7,6 +7,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import date, datetime
 
+from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
 
@@ -20,6 +21,36 @@ class ReservationView:
     status: ReservationStatus
     budget_period: date
     expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class RevalidationView:
+    """``approval.revalidation`` (API_SPEC §16.2): the approve-time evaluation and the number
+    of the version it used (``None`` with ``POLICY_NOT_CONFIGURED``)."""
+
+    decision: Decision
+    reason_codes: tuple[ReasonCode, ...]
+    policy_version_id: uuid.UUID | None
+    policy_version: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalView:
+    """The ``approval`` member (API_SPEC §16.2). ``approver_id`` and ``note`` are for human
+    readers; the renderer shows ``null`` for both to an agent (OQ-M4-7)."""
+
+    approval_id: uuid.UUID
+    action: ApprovalAction
+    outcome: ApprovalOutcome
+    approver_id: uuid.UUID
+    note: str | None
+    revalidation: RevalidationView | None
+    """``None`` exactly for ``DENY``."""
+    decided_at: datetime
+
+    def __repr__(self) -> str:
+        # The note is shown to humans only and never logged (ADR-104).
+        return f"ApprovalView(approval_id={self.approval_id!s}, outcome={self.outcome.value})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +78,9 @@ class PurchaseRequestView:
     """M4 (API_SPEC §6.14, §16.5): equal to ``reservation.expires_at`` for every non-``DENY``
     request, ``None`` for ``DENY``. Requests created before M4 carry the migration's backfill
     (DATA_MODEL §18.3)."""
+    approval: ApprovalView | None = None
+    """M4 (API_SPEC §16.2): the recorded approve or deny, ``None`` until one is recorded.
+    Filled by the approve and deny use cases; the read paths fill it from M4-11."""
 
     def __repr__(self) -> str:
         return f"PurchaseRequestView(request_id={self.request_id!s})"

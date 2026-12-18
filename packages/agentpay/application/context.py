@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from agentpay.audit.records import Actor
 from agentpay.domain.principals import ActorType
-from agentpay.identity.principals import HumanPrincipal
+from agentpay.identity.principals import HumanPrincipal, Role
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +51,37 @@ class AgentContext:
     @property
     def actor(self) -> Actor:
         return Actor.agent(self.agent_id)
+
+
+@dataclass(frozen=True, slots=True)
+class ApproverContext:
+    """A human holding ``approver`` in its own tenant (API_SPEC §16.3), from the verified
+    principal and its server-side membership only (ADR-056); never from the request body. Build
+    it with ``of``, which refuses any principal without the role."""
+
+    tenant_id: uuid.UUID
+    human_principal_id: uuid.UUID
+    correlation_id: str
+
+    @classmethod
+    def of(cls, principal: HumanPrincipal, correlation_id: str) -> ApproverContext:
+        """``ValueError`` unless the principal has a row, a tenant and ``approver`` there; the
+        API refuses such a caller first (R12, R14) and records it."""
+        if (
+            principal.human_principal_id is None
+            or principal.tenant_id is None
+            or Role.APPROVER not in principal.roles
+        ):
+            raise ValueError("an approver context needs the approver role in a tenant")
+        return cls(
+            tenant_id=principal.tenant_id,
+            human_principal_id=principal.human_principal_id,
+            correlation_id=correlation_id,
+        )
+
+    @property
+    def actor(self) -> Actor:
+        return Actor.human(self.human_principal_id)
 
 
 @dataclass(frozen=True, slots=True)

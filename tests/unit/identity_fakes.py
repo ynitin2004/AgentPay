@@ -30,9 +30,11 @@ from agentpay.application.errors import (
 from agentpay.application.purchase_views import PurchaseRequestView, ReservationView
 from agentpay.application.repositories import (
     AgentRow,
+    ApprovalRow,
     BudgetBucketRow,
     CredentialRow,
     HumanAuthorityRow,
+    HumanIdempotencyRecordRow,
     HumanPrincipalRow,
     IdempotencyRecordRow,
     LockedPurchaseRequest,
@@ -44,6 +46,7 @@ from agentpay.application.repositories import (
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
 from agentpay.domain.purchase import Decision, PurchaseStatus, can_transition
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
@@ -83,6 +86,10 @@ class IdentityState:
     idempotency_records: dict[uuid.UUID, IdempotencyRecordRow] = field(default_factory=dict)
     budget_buckets: dict[uuid.UUID, BudgetBucketRow] = field(default_factory=dict)
     spending_reservations: dict[uuid.UUID, SpendingReservationRow] = field(default_factory=dict)
+    human_idempotency_records: dict[uuid.UUID, HumanIdempotencyRecordRow] = field(
+        default_factory=dict
+    )
+    approvals: dict[uuid.UUID, ApprovalRow] = field(default_factory=dict)
 
     def seed_tenant(self, tenant_id: uuid.UUID) -> None:
         """Add an ``ACTIVE`` tenant with a name unique to its ID, for tests that need only
@@ -109,6 +116,8 @@ class IdentityState:
             dict(self.idempotency_records),
             dict(self.budget_buckets),
             dict(self.spending_reservations),
+            dict(self.human_idempotency_records),
+            dict(self.approvals),
         )
 
 
@@ -134,6 +143,12 @@ class IdentityStore:
     )
     """Raised by ``settle`` on that ``(tenant, agent, currency, period)`` bucket while set (a
     lock-wait timeout or another database error)."""
+    agent_lock_failure: BaseException | None = None
+    """Raised by every agent ``lock_shared`` while set (approve's step 1b)."""
+    purchase_lock_failure: BaseException | None = None
+    """Raised by every purchase-request ``lock`` without ``skip_locked`` while set."""
+    reservation_lock_failure: BaseException | None = None
+    """Raised by every reservation ``lock`` while set."""
 
     def factory(self) -> FakeUnitOfWork:
         return FakeUnitOfWork(self)
@@ -152,9 +167,16 @@ class FakeTenants:
         return tenant_id in self._s.tenants
 
 
+class FakeLockTimeout(Exception):
+    """A row-lock wait past ``lock_timeout`` that no repository mapped (SQLSTATE ``55P03``):
+    ``FakeUnitOfWork`` turns it into the error ``raise_on_lock_timeout`` named, as
+    ``SqlUnitOfWork`` does."""
+
+
 class FakeAgents:
     def __init__(self, state: IdentityState) -> None:
         self._s = state
+        self.share_lock_failure: BaseException | None = None
 
     def _check_name(self, row: AgentRow) -> None:
         for other in self._s.agents.values():
@@ -174,6 +196,8 @@ class FakeAgents:
         return row if row is not None and row.tenant_id == tenant_id else None
 
     def lock_shared(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        if self.share_lock_failure is not None:
+            raise self.share_lock_failure
         return self.lock(tenant_id, agent_id)
 
     def get(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
@@ -581,6 +605,8 @@ class FakePurchaseRequests:
     def lock(
         self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, skip_locked: bool
     ) -> LockedPurchaseRequest | None:
+        if not skip_locked and self._store.purchase_lock_failure is not None:
+            raise self._store.purchase_lock_failure
         if request_id in self._store.locked_purchase_requests:
             if skip_locked:
                 return None
@@ -623,6 +649,34 @@ class FakePurchaseRequests:
             row, status=PurchaseStatus.EXPIRED, updated_at=max(row.updated_at, now)
         )
         return row.expires_at
+
+    def agent_of(self, tenant_id: uuid.UUID, request_id: uuid.UUID) -> uuid.UUID | None:
+        row = self._s.purchase_requests.get(request_id)
+        return None if row is None or row.tenant_id != tenant_id else row.agent_id
+
+    def decide(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        to_status: PurchaseStatus,
+        now: datetime,
+    ) -> bool:
+        if to_status not in (PurchaseStatus.APPROVED, PurchaseStatus.DENIED):
+            raise ValueError("an approval decides APPROVED or DENIED")
+        row = self._s.purchase_requests.get(request_id)
+        if (
+            row is None
+            or row.tenant_id != tenant_id
+            or row.status is not PurchaseStatus.PENDING_APPROVAL
+        ):
+            return False
+        if not can_transition(row.status, to_status):
+            raise AssertionError("purchase_requests_transition")
+        self._s.purchase_requests[request_id] = dataclasses.replace(
+            row, status=to_status, updated_at=max(row.updated_at, now)
+        )
+        return True
 
     def add(self, request: PurchaseRequestRow) -> None:
         if request.id in self._s.purchase_requests:
@@ -800,6 +854,14 @@ class FakeSpendingReservations:
 
     def __init__(self, state: IdentityState) -> None:
         self._s = state
+        self.lock_failure: BaseException | None = None
+
+    def lock(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> SpendingReservationRow | None:
+        if self.lock_failure is not None:
+            raise self.lock_failure
+        return self.get(tenant_id, purchase_request_id)
 
     def add(self, reservation: SpendingReservationRow) -> None:
         if any(
@@ -909,10 +971,11 @@ class FakeIdempotencyRecords:
         return self._scope(tenant_id, agent_id, operation, idempotency_key)
 
     def delete_expired(self, tenant_id: uuid.UUID, record_id: uuid.UUID, now: datetime) -> bool:
-        row = self._s.idempotency_records.get(record_id)
-        if row is None or row.tenant_id != tenant_id or row.expires_at > now:
+        table = self._table_of(record_id)
+        row = None if table is None else table[record_id]
+        if table is None or row is None or row.tenant_id != tenant_id or row.expires_at > now:
             return False
-        del self._s.idempotency_records[record_id]
+        del table[record_id]
         return True
 
     def complete(
@@ -923,13 +986,111 @@ class FakeIdempotencyRecords:
         response_status: int,
         response_body: bytes,
     ) -> bool:
-        row = self._s.idempotency_records.get(record_id)
-        if row is None or row.tenant_id != tenant_id or row.response_body is not None:
+        table = self._table_of(record_id)
+        row = None if table is None else table[record_id]
+        if table is None or row is None or row.tenant_id != tenant_id:
             return False
-        self._s.idempotency_records[record_id] = dataclasses.replace(
+        if row.response_body is not None:
+            return False
+        expected = 201 if isinstance(row, IdempotencyRecordRow) else 200
+        if response_status != expected:
+            raise AssertionError("idempotency_records_response_status_valid")
+        table[record_id] = dataclasses.replace(
             row, response_status=response_status, response_body=response_body
         )
         return True
+
+    def _table_of(self, record_id: uuid.UUID) -> dict | None:  # type: ignore[type-arg]
+        if record_id in self._s.idempotency_records:
+            return self._s.idempotency_records
+        if record_id in self._s.human_idempotency_records:
+            return self._s.human_idempotency_records
+        return None
+
+    def _human_scope(
+        self, tenant_id: uuid.UUID, human_principal_id: uuid.UUID, operation: str, key: str
+    ) -> HumanIdempotencyRecordRow | None:
+        return next(
+            (
+                row
+                for row in self._s.human_idempotency_records.values()
+                if (row.tenant_id, row.human_principal_id, row.operation, row.idempotency_key)
+                == (tenant_id, human_principal_id, operation, key)
+            ),
+            None,
+        )
+
+    def claim_human(self, record: HumanIdempotencyRecordRow) -> bool:
+        if self._store.claim_failure is not None:
+            raise self._store.claim_failure
+        if record.operation not in ("approval.approve", "approval.deny"):
+            raise AssertionError("idempotency_records_principal_shape")
+        if self._human_scope(
+            record.tenant_id, record.human_principal_id, record.operation, record.idempotency_key
+        ):
+            return False
+        if record.expires_at - record.created_at != timedelta(hours=24):
+            raise AssertionError("idempotency_records_retention")
+        if len(record.request_hash) != 32:
+            raise AssertionError("idempotency_records_request_hash_length")
+        self._s.human_idempotency_records[record.id] = record
+        return True
+
+    def get_human(
+        self,
+        tenant_id: uuid.UUID,
+        human_principal_id: uuid.UUID,
+        operation: str,
+        idempotency_key: str,
+    ) -> HumanIdempotencyRecordRow | None:
+        return self._human_scope(tenant_id, human_principal_id, operation, idempotency_key)
+
+    def delete_claim(self, tenant_id: uuid.UUID, record_id: uuid.UUID) -> bool:
+        row = self._s.human_idempotency_records.get(record_id)
+        if row is None or row.tenant_id != tenant_id or row.response_body is not None:
+            return False
+        del self._s.human_idempotency_records[record_id]
+        return True
+
+
+class FakeApprovals:
+    """``approvals`` with the uniqueness, FK and shape checks the use cases rely on (AP-1,
+    AP-2, AP-4, AP-5); the full ``CHECK`` set is proved against PostgreSQL."""
+
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, approval: ApprovalRow) -> None:
+        if any(
+            a.purchase_request_id == approval.purchase_request_id
+            for a in self._s.approvals.values()
+        ):
+            raise AssertionError("approvals_purchase_key")
+        purchase = self._s.purchase_requests.get(approval.purchase_request_id)
+        if purchase is None or (purchase.tenant_id, purchase.agent_id) != (
+            approval.tenant_id,
+            approval.agent_id,
+        ):
+            raise AssertionError("approvals_purchase_fkey")
+        membership = self._s.memberships.get(approval.approver_id)
+        if membership is None or membership.tenant_id != approval.tenant_id:
+            raise AssertionError("approvals_approver_fkey")
+        is_approve = approval.action is ApprovalAction.APPROVE
+        if not is_approve and approval.outcome is not ApprovalOutcome.DENIED:
+            raise AssertionError("approvals_deny_outcome")
+        if is_approve != (approval.revalidation_decision is not None) or is_approve != (
+            approval.revalidation_reason_codes is not None
+        ):
+            raise AssertionError("approvals_revalidation_presence")
+        if is_approve and (approval.revalidation_decision is Decision.DENY) != (
+            approval.outcome is ApprovalOutcome.DENIED
+        ):
+            raise AssertionError("approvals_outcome_matches_revalidation")
+        self._s.approvals[approval.id] = approval
+
+    def purchase_request_of(self, tenant_id: uuid.UUID, approval_id: uuid.UUID) -> uuid.UUID | None:
+        row = self._s.approvals.get(approval_id)
+        return None if row is None or row.tenant_id != tenant_id else row.purchase_request_id
 
 
 class FakeUnitOfWork:
@@ -949,6 +1110,10 @@ class FakeUnitOfWork:
         self.spending_reservations = FakeSpendingReservations(self._work)
         self.audit_events = FakeAuditEvents(self._work)
         self.security_events = FakeSecurityEvents(self._work)
+        self.approvals = FakeApprovals(self._work)
+        self.agents.share_lock_failure = store.agent_lock_failure
+        self.spending_reservations.lock_failure = store.reservation_lock_failure
+        self._lock_timeout_error: type[Exception] | None = None
         self._committed = False
 
     def __enter__(self) -> Self:
@@ -961,7 +1126,12 @@ class FakeUnitOfWork:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        if self._lock_timeout_error is not None and isinstance(exc, FakeLockTimeout):
+            raise self._lock_timeout_error() from exc
         return None
+
+    def raise_on_lock_timeout(self, error: type[Exception]) -> None:
+        self._lock_timeout_error = error
 
     def commit(self) -> None:
         if self._committed:

@@ -21,6 +21,7 @@ from typing import Protocol
 
 from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
@@ -494,6 +495,24 @@ class PurchaseRequestRepository(Protocol):
         expires_at``. The deadline of the row it changed, or ``None`` when it changed none."""
         ...
 
+    def agent_of(self, tenant_id: uuid.UUID, request_id: uuid.UUID) -> uuid.UUID | None:
+        """§18.8 step 1: the request's ``agent_id``, unlocked (it is immutable); ``None`` when
+        the tenant has no such request."""
+        ...
+
+    def decide(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        to_status: PurchaseStatus,
+        now: datetime,
+    ) -> bool:
+        """§18.8 step 7: ``UPDATE ... SET status = to_status, updated_at = GREATEST(updated_at,
+        now) WHERE tenant_id AND id AND status = 'PENDING_APPROVAL'``; ``True`` if one row
+        changed. ``to_status`` is ``APPROVED`` or ``DENIED``."""
+        ...
+
 
 class IdempotencyRecordRepository(Protocol):
     """``idempotency_records`` claim-first protocol (DATA_MODEL §16.8 steps 3, 3a, 8)."""
@@ -524,6 +543,87 @@ class IdempotencyRecordRepository(Protocol):
         response_body: bytes,
     ) -> bool:
         """Store the response on a claimed record whose response is still empty."""
+        ...
+
+    def claim_human(self, record: HumanIdempotencyRecordRow) -> bool:
+        """§18.8 step 2: ``INSERT ... ON CONFLICT ON CONSTRAINT
+        idempotency_records_human_scope_key DO NOTHING``; ``True`` if this row was inserted.
+        Waits on a concurrent uncommitted claim of the same scope; a lock-wait timeout raises
+        ``IdempotencyInProgressError``."""
+        ...
+
+    def get_human(
+        self,
+        tenant_id: uuid.UUID,
+        human_principal_id: uuid.UUID,
+        operation: str,
+        idempotency_key: str,
+    ) -> HumanIdempotencyRecordRow | None:
+        """§18.8 step 2a: the committed human-scope record, unlocked; ``None`` if none."""
+        ...
+
+    def delete_claim(self, tenant_id: uuid.UUID, record_id: uuid.UUID) -> bool:
+        """§18.8 step 4 (A3): delete this transaction's own claim while its response is still
+        empty, so the key is not consumed; ``True`` if one row was deleted."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class HumanIdempotencyRecordRow:
+    """A human-scope ``idempotency_records`` row (DATA_MODEL §18.3, ADR-106): ``agent_id`` is
+    ``NULL`` and ``resource_id`` is the approval's ID. ``response_*`` are ``None`` only inside
+    the deciding transaction."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    human_principal_id: uuid.UUID
+    operation: str
+    idempotency_key: str
+    request_hash: bytes
+    resource_id: uuid.UUID
+    response_status: int | None
+    response_body: bytes | None
+    created_at: datetime
+    expires_at: datetime
+
+    def __repr__(self) -> str:
+        return f"HumanIdempotencyRecordRow(id={self.id!s}, resource_id={self.resource_id!s})"
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalRow:
+    """One ``approvals`` row (DATA_MODEL §18.3, ADR-105). The three ``revalidation_*`` values
+    are set exactly for ``APPROVE``; ``revalidation_policy_version_id`` is ``None`` there only
+    with ``POLICY_NOT_CONFIGURED``."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    approver_id: uuid.UUID
+    action: ApprovalAction
+    outcome: ApprovalOutcome
+    note: str | None
+    revalidation_decision: Decision | None
+    revalidation_reason_codes: tuple[ReasonCode, ...] | None
+    revalidation_policy_version_id: uuid.UUID | None
+    decided_at: datetime
+
+    def __repr__(self) -> str:
+        # The note is shown to humans only and never logged (ADR-104).
+        return f"ApprovalRow(id={self.id!s}, outcome={self.outcome.value})"
+
+
+class ApprovalRepository(Protocol):
+    """``approvals``: insert and read only (DATA_MODEL §18.5)."""
+
+    def add(self, approval: ApprovalRow) -> None:
+        """Insert. Every constraint violation propagates (``500``, §18.13): the request lock
+        and the domain rules make each one unreachable."""
+        ...
+
+    def purchase_request_of(self, tenant_id: uuid.UUID, approval_id: uuid.UUID) -> uuid.UUID | None:
+        """The approval's purchase request, unlocked; ``None`` when absent."""
         ...
 
 
@@ -632,6 +732,13 @@ class SpendingReservationRepository(Protocol):
         self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
     ) -> SpendingReservationRow | None:
         """Plain read of the purchase's reservation, no lock."""
+        ...
+
+    def lock(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> SpendingReservationRow | None:
+        """§18.8 step 5: ``SELECT ... FOR UPDATE`` the purchase's reservation (position 8 of
+        the global lock order, after the request); ``None`` when it has none."""
         ...
 
 
