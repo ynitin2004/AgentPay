@@ -125,7 +125,7 @@ M3-03.** M3-04 alone edits `settings.py`. Until the user decides ADR-092–094, 
 | [ ] M3-07 | QA | Concurrency test 6: double commit / double release attempts | One transition wins; counters correct |
 | [ ] M3-08 | QA | Hypothesis: random interleavings of reserve/commit/release keep the invariant | Passes with recorded seed |
 | [ ] M3-09 | QA | UTC day boundary test; insufficient budget produces `DENY`, never an approval request | Passes |
-| [ ] M3-10 | DEP | First k6 baseline for the request hot path, via Docker | `docs/BENCHMARK.md` entry with environment and commit SHA |
+| [x] M3-10 | DEP | First k6 baseline for the request hot path, via Docker | `docs/BENCHMARK.md` entry with environment and commit SHA |
 | [ ] M3-11 | CO | Milestone report | Gate G3 |
 
 ## M4 — Human approval (weeks 6–7)
