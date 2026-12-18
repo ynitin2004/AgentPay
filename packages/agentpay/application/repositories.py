@@ -457,7 +457,24 @@ class PurchaseRequestRepository(Protocol):
         self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, agent_id: uuid.UUID | None
     ) -> PurchaseRequestView | None:
         """The request in ``tenant_id``, and of ``agent_id`` when given, with its judged
-        version's number; never the policy snapshot (ADR-083 (2)). ``None`` when absent."""
+        version's number and its approval (whole: approver and note included; the use case
+        decides what a reader sees); never the policy snapshot (ADR-083 (2)). ``None`` when
+        absent."""
+        ...
+
+    def pending_queue_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None,
+        now: datetime,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[PurchaseRequestView]:
+        """The approver's queue (API_SPEC §16.1): ``PENDING_APPROVAL`` requests of the tenant
+        with ``expires_at > now``, of ``agent_id`` when given, ``expires_at`` then ``id``
+        ascending, strictly after the ``(expires_at, id)`` position when given. Unlocked; no
+        policy snapshot."""
         ...
 
     def list_page(
@@ -471,7 +488,8 @@ class PurchaseRequestRepository(Protocol):
         limit: int,
     ) -> list[PurchaseRequestView]:
         """``created_at`` then ``id`` descending, strictly after the ``(created_at, id)``
-        position when given (API_SPEC §6.15). No policy snapshot."""
+        position when given (API_SPEC §6.15). Each with its approval, as ``get``. No policy
+        snapshot."""
         ...
 
     def lock(

@@ -30,7 +30,12 @@ from agentpay.application.errors import (
     RevokedRowUpdateError,
     TenantNameConflictError,
 )
-from agentpay.application.purchase_views import PurchaseRequestView, ReservationView
+from agentpay.application.purchase_views import (
+    ApprovalView,
+    PurchaseRequestView,
+    ReservationView,
+    RevalidationView,
+)
 from agentpay.application.repositories import (
     AgentRow,
     AgentWithCredential,
@@ -51,6 +56,7 @@ from agentpay.application.repositories import (
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
@@ -888,6 +894,10 @@ _pr = purchase_requests.c
 _ir = idempotency_records.c
 _bb = budget_buckets.c
 _sr = spending_reservations.c
+_ap = approvals.c
+# The version an approve was re-evaluated against, beside the judged one (API_SPEC §16.2).
+_revalidated = policy_versions.alias("revalidation_version")
+_rv = _revalidated.c
 
 # PostgreSQL lock_not_available: SET LOCAL lock_timeout expired while waiting on a row.
 _LOCK_NOT_AVAILABLE = "55P03"
@@ -971,6 +981,35 @@ class SqlPurchaseRequestRepository:
                 )
             )
         statement = statement.order_by(_pr.created_at.desc(), _pr.id.desc()).limit(limit)
+        return [_purchase_view(row) for row in self._connection.execute(statement).mappings()]
+
+    def pending_queue_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None,
+        now: datetime,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[PurchaseRequestView]:
+        # Walks purchase_requests_pending_queue_idx (tenant_id, expires_at, id) WHERE status =
+        # 'PENDING_APPROVAL'; the agent filter is applied on that scan (DATA_MODEL §18.3).
+        statement = _select_purchase_views(tenant_id).where(
+            _pr.status == PurchaseStatus.PENDING_APPROVAL.value,
+            _pr.expires_at > sa.literal(now, _pr.expires_at.type),
+        )
+        if agent_id is not None:
+            statement = statement.where(_pr.agent_id == agent_id)
+        if after is not None:
+            after_expires_at, after_id = after
+            statement = statement.where(
+                sa.tuple_(_pr.expires_at, _pr.id)
+                > sa.tuple_(
+                    sa.literal(after_expires_at, _pr.expires_at.type),
+                    sa.literal(after_id, _pr.id.type),
+                )
+            )
+        statement = statement.order_by(_pr.expires_at.asc(), _pr.id.asc()).limit(limit)
         return [_purchase_view(row) for row in self._connection.execute(statement).mappings()]
 
     def lock(
@@ -1090,6 +1129,16 @@ def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
             _pr.created_at,
             _pr.updated_at,
             _pr.expires_at,
+            _ap.id.label("approval_id"),
+            _ap.action.label("approval_action"),
+            _ap.outcome.label("approval_outcome"),
+            _ap.approver_id.label("approval_approver_id"),
+            _ap.note.label("approval_note"),
+            _ap.revalidation_decision.label("approval_revalidation_decision"),
+            _ap.revalidation_reason_codes.label("approval_revalidation_reason_codes"),
+            _ap.revalidation_policy_version_id.label("approval_revalidation_policy_version_id"),
+            _rv.version.label("approval_revalidation_policy_version"),
+            _ap.decided_at.label("approval_decided_at"),
         )
         .select_from(
             purchase_requests.outerjoin(
@@ -1109,8 +1158,49 @@ def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
                     _sr.tenant_id == _pr.tenant_id,
                 ),
             )
+            # At most one per purchase (approvals_purchase_key, AP-1), read through that
+            # unique index with the tenant in the filter (DATA_MODEL §18.3).
+            .outerjoin(
+                approvals,
+                sa.and_(
+                    _ap.purchase_request_id == _pr.id,
+                    _ap.tenant_id == _pr.tenant_id,
+                ),
+            )
+            .outerjoin(
+                _revalidated,
+                sa.and_(
+                    _rv.tenant_id == _ap.tenant_id,
+                    _rv.agent_id == _ap.agent_id,
+                    _rv.id == _ap.revalidation_policy_version_id,
+                ),
+            )
         )
         .where(_pr.tenant_id == tenant_id)
+    )
+
+
+def _approval_view(row: sa.RowMapping) -> ApprovalView | None:
+    if row["approval_id"] is None:
+        return None
+    revalidation = None
+    if row["approval_revalidation_decision"] is not None:
+        revalidation = RevalidationView(
+            decision=Decision(row["approval_revalidation_decision"]),
+            reason_codes=tuple(
+                ReasonCode(code) for code in row["approval_revalidation_reason_codes"]
+            ),
+            policy_version_id=row["approval_revalidation_policy_version_id"],
+            policy_version=row["approval_revalidation_policy_version"],
+        )
+    return ApprovalView(
+        approval_id=row["approval_id"],
+        action=ApprovalAction(row["approval_action"]),
+        outcome=ApprovalOutcome(row["approval_outcome"]),
+        approver_id=row["approval_approver_id"],
+        note=row["approval_note"],
+        revalidation=revalidation,
+        decided_at=row["approval_decided_at"],
     )
 
 
@@ -1141,6 +1231,7 @@ def _purchase_view(row: sa.RowMapping) -> PurchaseRequestView:
         created_at=row["created_at"],
         updated_at=row["updated_at"],
         expires_at=row["expires_at"],
+        approval=_approval_view(row),
     )
 
 
@@ -1530,9 +1621,6 @@ def _reservation_row(row: sa.RowMapping) -> SpendingReservationRow:
         created_at=row["created_at"],
         closed_at=row["closed_at"],
     )
-
-
-_ap = approvals.c
 
 
 class SqlApprovalRepository:

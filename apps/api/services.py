@@ -5,13 +5,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from agentpay.application.approve_purchase_request import ApprovePurchaseRequest
 from agentpay.application.create_policy_version import CreatePolicyVersion
 from agentpay.application.create_purchase_request import CreatePurchaseRequest
 from agentpay.application.create_tenant import CreateTenant
+from agentpay.application.deny_purchase_request import DenyPurchaseRequest
 from agentpay.application.get_agent import GetAgent
 from agentpay.application.get_current_policy import GetCurrentPolicy
 from agentpay.application.get_purchase_request import GetPurchaseRequest
 from agentpay.application.list_agents import ListAgents
+from agentpay.application.list_approval_queue import ListApprovalQueue
 from agentpay.application.list_policy_versions import ListPolicyVersions
 from agentpay.application.list_purchase_requests import ListPurchaseRequests
 from agentpay.application.record_rejection import RecordRejection
@@ -45,10 +48,13 @@ class PolicyServices:
 
 @dataclass(frozen=True, slots=True)
 class PurchaseServices:
-    """The use cases the purchase-request router calls (DATA_MODEL §16.8, API_SPEC
-    §6.14-§6.16)."""
+    """The use cases the purchase-request and approval routers call (DATA_MODEL §16.8, §18.8,
+    API_SPEC §6.14-§6.16, §16.1-§16.4)."""
 
     create_purchase_request: CreatePurchaseRequest
     list_purchase_requests: ListPurchaseRequests
     get_purchase_request: GetPurchaseRequest
+    approve_purchase_request: ApprovePurchaseRequest
+    deny_purchase_request: DenyPurchaseRequest
+    list_approval_queue: ListApprovalQueue
     record_rejection: RecordRejection

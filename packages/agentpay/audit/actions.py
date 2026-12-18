@@ -161,6 +161,15 @@ SERVER_OWNED_FIELDS = frozenset(
         "reservation",
         "reservation_id",
         "budget_period",
+        # M4 additions (API_SPEC §1.4); request_id, status and expires_at are already above.
+        "approval",
+        "approval_id",
+        "approver",
+        "approver_id",
+        "action",
+        "outcome",
+        "revalidation",
+        "decided_at",
     }
 )
 """API_SPEC §1.4: names a caller can never set, except where an endpoint allows one. The API

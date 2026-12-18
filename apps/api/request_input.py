@@ -1,7 +1,7 @@
 """Request input for the human-only endpoints and ``POST /v1/purchase-requests``, read only
 after the caller is authorised (API_SPEC §1.4, §1.6, §5; DATA_MODEL §9.8, §14). The purchase
-endpoint requires ``Idempotency-Key`` instead of refusing it (``InputRules``,
-``400 idempotency_key_required`` / ``invalid_idempotency_key``, API_SPEC §5.2).
+endpoint, and approve and deny (§16.7), require ``Idempotency-Key`` instead of refusing it
+(``InputRules``, ``400 idempotency_key_required`` / ``invalid_idempotency_key``, API_SPEC §5.2).
 
 FastAPI would parse a declared body parameter before any dependency runs, so an
 unauthenticated caller could learn how its body was parsed (API_SPEC §1.6 note). Instead no
@@ -71,6 +71,9 @@ class AuthorisedCaller(Protocol):
 class BodyRule(Enum):
     JSON_OBJECT = "json_object"
     """POST/PATCH with fields: a JSON object is required."""
+    OPTIONAL_JSON_OBJECT = "optional_json_object"
+    """POST whose body may be absent (approve, deny): an empty body is ``{}``; a non-empty
+    body must be a JSON object with ``Content-Type: application/json``."""
     EMPTY = "empty"
     """POST that takes no input (revoke): any non-empty body is refused."""
     IGNORED = "ignored"
@@ -87,8 +90,12 @@ class InputRules:
     """Body fields whose contract allows ``null`` (policy ``base_version``, ``valid_until``);
     every other top-level ``null`` is refused here."""
     idempotency_key_required: bool = False
-    """``POST /v1/purchase-requests`` only (API_SPEC §5.2): the key is required and checked
-    instead of refused with ``idempotency_not_supported``."""
+    """``POST /v1/purchase-requests`` (API_SPEC §5.2) and approve/deny (§16.7): the key is
+    required and checked instead of refused with ``idempotency_not_supported``."""
+    unknown_owned_query_fields: frozenset[str] = frozenset()
+    """Server-owned names this endpoint answers as an unknown query parameter (``422
+    validation_error``) instead of ``forbidden_field``: ``status`` and ``decision`` on ``GET
+    /v1/approvals``, whose status is fixed (API_SPEC §16.1)."""
     agent_query_fields: frozenset[str] | None = None
     """The query parameters an agent caller may send, when fewer than ``query_fields``
     (``GET /v1/purchase-requests``: no ``agent_id``, ADR-083 (2)). A server-owned name
@@ -229,6 +236,7 @@ def _check(
         if name in SERVER_OWNED_FIELDS
         and not (location == "body" and name in rules.allowed_owned_fields)
         and not (location == "query" and name in query_fields)
+        and not (location == "query" and name in rules.unknown_owned_query_fields)
     ]
     if forbidden:
         _record_forbidden(caller, sorted({name for _, name in forbidden}), origin, record)
@@ -255,7 +263,9 @@ def _check(
         ]
     if errors:
         raise validation_error(origin, errors)
-    return decoded if rules.body is BodyRule.JSON_OBJECT else {}
+    # JSON_OBJECT always decoded an object to get here; OPTIONAL_JSON_OBJECT may have no body.
+    takes_object = rules.body in (BodyRule.JSON_OBJECT, BodyRule.OPTIONAL_JSON_OBJECT)
+    return decoded if takes_object and isinstance(decoded, dict) else {}
 
 
 def _idempotency_key(

@@ -27,7 +27,12 @@ from agentpay.application.errors import (
     PolicyVersionConflictError,
     TenantNameConflictError,
 )
-from agentpay.application.purchase_views import PurchaseRequestView, ReservationView
+from agentpay.application.purchase_views import (
+    ApprovalView,
+    PurchaseRequestView,
+    ReservationView,
+    RevalidationView,
+)
 from agentpay.application.repositories import (
     AgentRow,
     ApprovalRow,
@@ -722,6 +727,62 @@ class FakePurchaseRequests:
         )
         return [self._view(row) for row in rows[:limit]]
 
+    def pending_queue_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None,
+        now: datetime,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[PurchaseRequestView]:
+        rows = sorted(
+            (
+                row
+                for row in self._s.purchase_requests.values()
+                if row.tenant_id == tenant_id
+                and row.status is PurchaseStatus.PENDING_APPROVAL
+                and row.expires_at is not None
+                and row.expires_at > now
+                and (agent_id is None or row.agent_id == agent_id)
+                and (after is None or (row.expires_at, row.id) > after)
+            ),
+            key=lambda row: (row.expires_at, row.id),
+        )
+        return [self._view(row) for row in rows[:limit]]
+
+    def _approval(self, row: PurchaseRequestRow) -> ApprovalView | None:
+        found = next(
+            (
+                a
+                for a in self._s.approvals.values()
+                if a.purchase_request_id == row.id and a.tenant_id == row.tenant_id
+            ),
+            None,
+        )
+        if found is None:
+            return None
+        revalidation = None
+        if found.revalidation_decision is not None:
+            version_id = found.revalidation_policy_version_id
+            revalidation = RevalidationView(
+                decision=found.revalidation_decision,
+                reason_codes=found.revalidation_reason_codes or (),
+                policy_version_id=version_id,
+                policy_version=(
+                    None if version_id is None else self._s.policy_versions[version_id].version
+                ),
+            )
+        return ApprovalView(
+            approval_id=found.id,
+            action=found.action,
+            outcome=found.outcome,
+            approver_id=found.approver_id,
+            note=found.note,
+            revalidation=revalidation,
+            decided_at=found.decided_at,
+        )
+
     def _view(self, row: PurchaseRequestRow) -> PurchaseRequestView:
         version = (
             None
@@ -753,6 +814,7 @@ class FakePurchaseRequests:
             created_at=row.created_at,
             updated_at=row.updated_at,
             expires_at=row.expires_at,
+            approval=self._approval(row),
         )
 
 

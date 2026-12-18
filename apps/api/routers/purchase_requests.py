@@ -1,5 +1,15 @@
-"""``POST /v1/purchase-requests`` (API_SPEC §5.2, §6.14), and the list and detail reads
-(§6.15, §6.16, ADR-083 (2)).
+"""``POST /v1/purchase-requests`` (API_SPEC §5.2, §6.14), the list and detail reads (§6.15,
+§6.16, ADR-083 (2)), and approve and deny (§16.3, §16.4, §16.7; ADR-099).
+
+Approve and deny are for a human holding ``approver`` only: any agent credential is ``403
+principal_type_not_allowed`` (R12) whatever its scopes, including an agent approving its own
+request, and a human without the role is ``403 insufficient_role`` (R14). Then
+``Idempotency-Key`` (required), the optional body (``note`` only), and only then the request:
+an unknown ID, another tenant's, and a non-UUID path are the same ``404`` with an R17 record.
+The ``200`` body is the bytes the use case stored, so a replay is byte-identical and carries
+``Idempotency-Replayed: true``. A re-evaluation that denies is a ``200`` too (OQ-M4-10).
+Every purchase representation carries ``expires_at`` and ``approval``; an agent reader's has
+``approver`` and ``note`` ``null`` (the read use cases clear them).
 
 Reads: an agent with ``purchase:read`` sees only its own requests (the use case confines it
 from the credential; an ``agent_id`` query is ``422 forbidden_field``); a human with
@@ -22,12 +32,14 @@ No ``from __future__ import annotations``: FastAPI reads the ``Depends`` inside 
 at definition time.
 """
 
+import uuid
 from collections.abc import Callable
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Response
 
-from agentpay.application.context import AgentContext
+from agentpay.application.approval_transaction import ApprovalResult
+from agentpay.application.context import AgentContext, ApproverContext, RequestOrigin
 from agentpay.application.create_purchase_request import PurchaseDraft
 from agentpay.application.errors import (
     BudgetBusyError,
@@ -35,14 +47,18 @@ from agentpay.application.errors import (
     IdempotencyInProgressError,
     IdempotencyKeyConflictError,
     InvalidPurchaseRequestError,
+    PurchaseRequestBusyError,
     PurchaseRequestNotFoundError,
+    PurchaseRequestNotPendingError,
 )
 from agentpay.application.get_purchase_request import PurchaseReader
 from agentpay.application.list_purchase_requests import MAX_PAGE_SIZE, MIN_PAGE_SIZE
 from agentpay.application.record_rejection import canonical_uuid
 from agentpay.audit.actions import ResourceType
+from agentpay.domain.approval import InvalidNoteError, validate_note
 from agentpay.domain.problem_details import PROBLEM_MEDIA_TYPE, ProblemCode, ProblemDetails
 from agentpay.domain.purchase import Decision, PurchaseStatus
+from apps.api.approval_schemas import ApprovalActionBody
 from apps.api.auth import WWW_AUTHENTICATE
 from apps.api.errors import ProblemError
 from apps.api.pagination import (
@@ -91,6 +107,24 @@ _READ_ERRORS: dict[int | str, dict[str, Any]] = {
     403: {"description": "Agent without purchase:read, or human without a role", **_PROBLEM},
     422: {"description": "Invalid or forbidden query parameter", **_PROBLEM},
     503: {"description": "Authentication cannot complete", **_PROBLEM},
+}
+_DECISION_ERRORS: dict[int | str, dict[str, Any]] = {
+    400: {"description": "Idempotency-Key missing or invalid", **_PROBLEM},
+    401: {"description": "Missing or unusable credential", **_PROBLEM},
+    403: {"description": "Not a human with the approver role", **_PROBLEM},
+    404: {"description": "No such request in the caller's tenant", **_PROBLEM},
+    409: {
+        "description": "Not pending approval (possibly just expired), key reused with another"
+        " request or note, or key still in progress (Retry-After)",
+        **_PROBLEM,
+    },
+    413: {"description": "Body too large", **_PROBLEM},
+    415: {"description": "Body is not application/json", **_PROBLEM},
+    422: {"description": "Invalid input", **_PROBLEM},
+    503: {
+        "description": "Authentication cannot complete, or the request is busy (Retry-After)",
+        **_PROBLEM,
+    },
 }
 _AGENT_LIST_QUERY = frozenset({"status", "decision", "limit", "cursor"})
 _LIST_QUERY = _AGENT_LIST_QUERY | {"agent_id"}
@@ -151,6 +185,7 @@ def _list_filters(given: AdminRequest[PurchaseReader]) -> tuple[PurchaseListFilt
 def purchase_requests_router(
     agent_access: Callable[..., AgentContext],
     reader_access: Callable[..., PurchaseReader],
+    approver_access: Callable[..., ApproverContext],
     services: PurchaseServices | None,
 ) -> APIRouter:
     """``services`` is ``None`` only in an application built without purchase wiring, whose
@@ -332,4 +367,123 @@ def purchase_requests_router(
             headers=headers,
         )
 
+    decision_input = admin_input(
+        approver_access,
+        InputRules(BodyRule.OPTIONAL_JSON_OBJECT, idempotency_key_required=True),
+        record,
+    )
+
+    def decide(
+        request_id: str, given: AdminRequest[ApproverContext], decide_call: ApprovalCall
+    ) -> Response:
+        """Approve or deny after access and step 6 (API_SPEC §1.6 M4 addition): the body,
+        then the request (``404``), then the transaction's own outcomes."""
+        origin = given.origin
+        body = validate_body(ApprovalActionBody, given.body, origin)
+        try:
+            # The §16.3 rules belong to the domain; checked here too so a bad note is a 422
+            # before the path is looked at (step 6 before step 7), whatever the path is.
+            validate_note(body.note)
+        except InvalidNoteError as error:
+            raise _note_problem(error, origin) from None
+        if given.idempotency_key is None:  # pragma: no cover - the input rules require it
+            raise RuntimeError("the idempotency key was not checked")
+        parsed = canonical_uuid(request_id)
+        try:
+            if parsed is None:
+                raise PurchaseRequestNotFoundError()
+            result = decide_call(given.caller, parsed, given.idempotency_key, body.note)
+        except PurchaseRequestNotFoundError:
+            caller = given.caller
+            wired().record_rejection.not_found(
+                caller.tenant_id, caller.actor, request_id, origin, ResourceType.PURCHASE_REQUEST
+            )
+            raise not_found_problem(origin) from None
+        except PurchaseRequestNotPendingError:
+            # API_SPEC §2.2 names this code's extension `status`, which is also the RFC 9457
+            # member holding 409 (and §2.1: extensions never override standard members). Until
+            # the contract gives the request's status a member of its own, none is sent; the
+            # client reads it with GET /v1/purchase-requests/{request_id}.
+            raise problem(
+                ProblemCode.PURCHASE_REQUEST_NOT_PENDING,
+                409,
+                "The purchase request is not pending approval.",
+                origin,
+            ) from None
+        except IdempotencyKeyConflictError:
+            raise problem(
+                ProblemCode.IDEMPOTENCY_KEY_CONFLICT,
+                409,
+                "This Idempotency-Key was already used with a different request.",
+                origin,
+            ) from None
+        except IdempotencyInProgressError:
+            raise _retry_later(
+                ProblemCode.IDEMPOTENCY_IN_PROGRESS,
+                409,
+                "A request with this Idempotency-Key is still in progress. Retry.",
+                origin,
+            ) from None
+        except PurchaseRequestBusyError:
+            # Fixed detail (API_SPEC §2.2): nothing about who holds the lock.
+            raise _retry_later(
+                ProblemCode.PURCHASE_REQUEST_BUSY,
+                503,
+                "The purchase request is busy with another action. Nothing was changed. Retry.",
+                origin,
+            ) from None
+        headers = {"Idempotency-Replayed": "true"} if result.replayed else None
+        return Response(
+            content=result.body, status_code=200, media_type="application/json", headers=headers
+        )
+
+    @router.post(
+        "/{request_id}/approve",
+        summary="Approve a pending request; the backend re-evaluates it against current policy.",
+        responses={
+            200: {
+                "model": PurchaseRequestResponse,
+                "description": "Approved, or denied by re-evaluation (status, approval.outcome)",
+            },
+            **_DECISION_ERRORS,
+        },
+    )
+    def approve_purchase_request(
+        request_id: str, given: Annotated[AdminRequest[ApproverContext], Depends(decision_input)]
+    ) -> Response:
+        return decide(request_id, given, wired().approve_purchase_request)
+
+    @router.post(
+        "/{request_id}/deny",
+        summary="Deny a pending request and release its budget hold.",
+        responses={
+            200: {"model": PurchaseRequestResponse, "description": "Denied"},
+            **_DECISION_ERRORS,
+        },
+    )
+    def deny_purchase_request(
+        request_id: str, given: Annotated[AdminRequest[ApproverContext], Depends(decision_input)]
+    ) -> Response:
+        return decide(request_id, given, wired().deny_purchase_request)
+
     return router
+
+
+ApprovalCall = Callable[[ApproverContext, uuid.UUID, str, str | None], ApprovalResult]
+"""``ApprovePurchaseRequest`` or ``DenyPurchaseRequest``."""
+
+
+def _note_problem(error: InvalidNoteError, origin: RequestOrigin) -> ProblemError:
+    # error.detail names the broken rule and never quotes the note (ADR-104).
+    return validation_error(origin, [error_item(["body", "note"], error.detail, "value_error")])
+
+
+def _retry_later(
+    code: ProblemCode, status: int, detail: str, origin: RequestOrigin
+) -> ProblemError:
+    return ProblemError(
+        ProblemDetails(
+            code=code, status=status, detail=detail, correlation_id=origin.correlation_id
+        ),
+        headers={"Retry-After": "1"},
+    )

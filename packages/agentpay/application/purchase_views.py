@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -37,12 +38,14 @@ class RevalidationView:
 @dataclass(frozen=True, slots=True)
 class ApprovalView:
     """The ``approval`` member (API_SPEC §16.2). ``approver_id`` and ``note`` are for human
-    readers; the renderer shows ``null`` for both to an agent (OQ-M4-7)."""
+    readers; ``as_seen_by_agent`` clears both before an agent reader gets the view (OQ-M4-7,
+    ADR-099)."""
 
     approval_id: uuid.UUID
     action: ApprovalAction
     outcome: ApprovalOutcome
-    approver_id: uuid.UUID
+    approver_id: uuid.UUID | None
+    """The deciding human; ``None`` only in a view prepared for an agent reader."""
     note: str | None
     revalidation: RevalidationView | None
     """``None`` exactly for ``DENY``."""
@@ -79,11 +82,24 @@ class PurchaseRequestView:
     request, ``None`` for ``DENY``. Requests created before M4 carry the migration's backfill
     (DATA_MODEL §18.3)."""
     approval: ApprovalView | None = None
-    """M4 (API_SPEC §16.2): the recorded approve or deny, ``None`` until one is recorded.
-    Filled by the approve and deny use cases; the read paths fill it from M4-11."""
+    """M4 (API_SPEC §16.2): the recorded approve or deny, ``None`` until one is recorded and
+    for a request that was never ``PENDING_APPROVAL``."""
 
     def __repr__(self) -> str:
         return f"PurchaseRequestView(request_id={self.request_id!s})"
+
+
+def as_seen_by_agent(view: PurchaseRequestView) -> PurchaseRequestView:
+    """The view an agent reader may receive: the approval's ``approver_id`` and ``note``
+    cleared (API_SPEC §16.2, OQ-M4-7, ADR-099). Human identity and free text written for
+    humans stay out of the agent's, and so the LLM's, context; action, outcome, revalidation
+    and decision time stay visible."""
+    approval = view.approval
+    if approval is None:
+        return view
+    return dataclasses.replace(
+        view, approval=dataclasses.replace(approval, approver_id=None, note=None)
+    )
 
 
 @dataclass(frozen=True, slots=True)

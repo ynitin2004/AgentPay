@@ -1032,6 +1032,10 @@ def test_the_route_inventory_matches_api_spec_section_10() -> None:
         ("POST", "/v1/purchase-requests"),
         ("GET", "/v1/purchase-requests"),
         ("GET", "/v1/purchase-requests/{request_id}"),
+        # M4-11.
+        ("GET", "/v1/approvals"),
+        ("POST", "/v1/purchase-requests/{request_id}/approve"),
+        ("POST", "/v1/purchase-requests/{request_id}/deny"),
     }
 
 
