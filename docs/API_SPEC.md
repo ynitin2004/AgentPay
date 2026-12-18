@@ -314,7 +314,7 @@ No other M3 error code. `DAILY_LIMIT_EXCEEDED` is a **reason code** (§13.3), no
 | Code | Status | When | Extensions |
 | --- | --- | --- | --- |
 | `purchase_request_not_pending` | 409 | Approve or deny on a request of the caller's tenant whose status is not `PENDING_APPROVAL` (already approved, denied, expired, or never pending), **or** that was `PENDING_APPROVAL` but past its `expires_at`, in which case the same transaction first moves it to `EXPIRED` and expires its reservation (§16.5). Nothing else changes; no approval is recorded; the key is not consumed | `status`: the request's status after the call (for example `"EXPIRED"`) |
-| `purchase_request_busy` | 503 | Approve or deny could not lock the purchase request, its reservation or its budget bucket within the database lock timeout (another approve, deny or the expiry job holds it). Carries `Retry-After: 1`. Whole transaction rolled back: no state change, no approval, no audit row, key not consumed. `detail` is fixed | — |
+| `purchase_request_busy` | 503 | Approve or deny could not lock the agent row (approve only), the purchase request, its reservation or its budget bucket within the database lock timeout (another approve, deny or the expiry job holds it). Carries `Retry-After: 1`. Whole transaction rolled back: no state change, no approval, no audit row, key not consumed. `detail` is fixed | — |
 
 M2 codes reused by M4 endpoints: `idempotency_key_required`, `invalid_idempotency_key`,
 `idempotency_key_conflict`, `idempotency_in_progress` (§16.7), plus the M1 identity codes
@@ -1485,7 +1485,7 @@ recorded; expiry records no approval):
 | `approver` | object or `null` | `{"actor_type": "human", "actor_id": "<human principal UUID>"}` for human readers; `null` for agent readers (OQ-M4-7) |
 | `note` | string or `null` | The approver's note (§16.3). `null` when none was given, and always `null` for agent readers |
 | `revalidation` | object or `null` | For `APPROVE`: the evaluation against the current policy at approve time, `{decision, reason_codes, policy_version_id, policy_version}`, same value sets as §6.14 (`reason_codes` may include the M4 code `AGENT_REVOKED`, §16.6). `null` for `DENY` |
-| `decided_at` | timestamp | Commit time of the action |
+| `decided_at` | timestamp | The action's evaluation instant: the one `now` the server takes for the call, before its transaction (DATA_MODEL §18.8); the same instant the re-evaluation used |
 
 Example: the §6.14 request approved under an unchanged policy (approver reading):
 
@@ -1530,7 +1530,7 @@ says what was judged, against which version, and when (ADR-026).
 | Identity | Human with `approver` in the request's tenant. Any agent credential → `403 principal_type_not_allowed` (R12, audited), whatever its scopes — this includes an agent trying to approve its own request (plan §9 "self-approval by agent"). Human without `approver` → `403 insufficient_role` (R14). A request of another tenant, an unknown ID, or a non-UUID path → `404 not_found` (R17, §3.6). The `platform_admin` flag grants nothing here. One human may hold `tenant_admin` and `approver` (ADR-056). |
 | Request | Body optional: absent, or a JSON object whose only allowed member is `note`. With a body, `Content-Type: application/json` (`415` otherwise). Server-owned members (§1.4, for example `status`, `decision`, `tenant_id`, `approver_id`, `expires_at`) → `422 forbidden_field` (R18); any other member, including purchase fields such as `amount_minor` or `merchant_id`, → `422 validation_error`. |
 | Idempotency | `Idempotency-Key` **required** (§16.7). |
-| Preconditions | (1) `status = PENDING_APPROVAL`, else `409 purchase_request_not_pending` with `status`, nothing changes. (2) Not expired: `now < expires_at` and the reservation is `HELD`; otherwise the expiry is applied in this transaction (§16.5) and the call returns `409 purchase_request_not_pending` with `status: "EXPIRED"`. |
+| Preconditions | (1) `status = PENDING_APPROVAL`, else `409 purchase_request_not_pending` with `status`, nothing changes. (2) Not expired: `now < expires_at`; otherwise the expiry is applied in this transaction (§16.5) and the call returns `409 purchase_request_not_pending` with `status: "EXPIRED"`. Every pre-M4 request whose reservation is gone has a deadline in the past (DATA_MODEL §18.3 backfill), so it takes this branch. (3) A pending, unexpired request always has a `HELD` reservation (DATA_MODEL AP-9); if it does not, `500 internal_error`, nothing changes (fail closed, never an approval without a hold). |
 | State effect | One transaction (§16.9). Re-evaluate against the current policy (§16.6). **Outcome `APPROVED`:** purchase `PENDING_APPROVAL → APPROVED`; reservation stays `HELD` with its `expires_at` unchanged; approval `APPROVE`/`APPROVED` recorded with `revalidation`; audit `approval.approved`. **Outcome `DENIED`** (re-evaluation `DENY`): purchase `PENDING_APPROVAL → DENIED`; reservation `HELD → RELEASED` and the bucket's reserved total drops by the amount, exactly once; approval `APPROVE`/`DENIED` recorded with the denying `revalidation`; audit `approval.revalidation_denied`. No grant is issued (M5) and no event is written (M6). |
 | Response `200` | The PurchaseRequest representation (§6.14) in its new state, with `approval` populated. The same status code for both outcomes: a re-evaluation denial is a decision, not a transport error (OQ-M4-10); the client acts on `status`. No `Location`. |
 | Never settable | Everything except `note`: §8 Human `approver` (M4). |
@@ -1646,7 +1646,7 @@ Rules:
 | --- | --- |
 | Header | `Idempotency-Key`, exactly once, same syntax as §5.2 (ADR-084). Missing → `400 idempotency_key_required`; anything else wrong → `400 invalid_idempotency_key`; never echoed or logged. |
 | Scope | `(tenant_id, human principal, operation, key)` with `operation` = `approval.approve` or `approval.deny`. Tenant and principal come from the verified JWT and the server-side membership. The same key from two humans, or for approve and for deny, is independent. |
-| Canonical request hash | Over `{request_id (from the path), note (or null)}` after §1.4 normalisation; byte definition by M4-02 in the ADR-086 style with its own domain prefix. |
+| Canonical request hash | Over `{request_id (from the path), note (or null)}` after §1.4 normalisation; bytes: DATA_MODEL §18.3 (prefix `agentpay.approval-action.v1`, ADR-106). The request ID is canonicalised to lower-case hyphenated form, so two spellings of one UUID hash equal; an absent body, `{}` and a body without `note` hash equal. |
 | Replay | Same scope, same hash → the stored original `200` response byte-for-byte, plus `Idempotency-Replayed: true`; no re-evaluation, no state change, no audit row, even if the request has since expired. |
 | Conflict | Same scope, different hash (another request, or another note) → `409 idempotency_key_conflict`; nothing changes; audit `approval.idempotency_conflict` with the key's SHA-256 hex, in its own transaction (ADR-084 pattern). |
 | What is stored | Only `200` outcomes (`APPROVED` or `DENIED`). `4xx` and `5xx` are never stored and do not consume the key, so `404`, `409 purchase_request_not_pending` and `503` can be retried with the same key and get the then-current answer. |
@@ -1679,7 +1679,8 @@ Each approve, deny or expiry is **one** transaction holding: the purchase status
 reservation transition and bucket counter change, the approval row, the audit row(s), and (approve
 and deny) the idempotency record with the stored response (plan §4 "persist approval/denial +
 audit atomically"). Lock order follows ADR-050/088: identity rows first, then idempotency record →
-purchase request → reservation → bucket; M4-02 fixes the exact statements.
+purchase request → reservation → bucket; exact statements in DATA_MODEL §18.8 (approve, deny) and
+§18.9 (expiry), the global order in §18.12 (ADR-108).
 
 Audit rows (§9): actor = the human principal for `approval.approved`,
 `approval.revalidation_denied`, `approval.denied`; actor `system` for `purchase_request.expired`.
@@ -1702,14 +1703,18 @@ All serialise on the purchase-request row lock:
   `APPROVED` request at its deadline.
 - **approve / policy `PUT`:** approve evaluates whichever version had committed when it read
   the current version, and records that version in `revalidation`.
-- **approve / agent suspend or revoke:** serialised through the agent row as in ADR-083; M4-02
-  fixes the lock.
+- **approve / agent suspend or revoke:** serialised through the agent row as in ADR-083: approve
+  takes it `FOR SHARE` before its idempotency claim (DATA_MODEL §18.8 step 1b); a revoke or
+  suspend committed first yields `DENIED` with `AGENT_REVOKED`/`AGENT_SUSPENDED`, an approve
+  committed first stands. Deny takes no agent lock.
 - **Same key, concurrent:** §16.7.
 
 ### 16.11 Open questions for M4 (M4-01)
 
-Each row is already written into the spec above as the recommendation; the coordinator accepts or
-changes it.
+Each row is already written into the spec above as the recommendation. **All twelve accepted as
+recommended, 2026-12-18 (coordinator, under the user's delegation):** OQ-M4-1, 6, 7 → ADR-099;
+OQ-M4-2 → ADR-100 (storage ADR-106); OQ-M4-3, 8, 11 → ADR-101 (mechanism ADR-109); OQ-M4-4, 9,
+10 → ADR-102 (decision table ADR-108, DATA_MODEL §18.7); OQ-M4-5 → ADR-103; OQ-M4-12 → ADR-104.
 
 | ID | Question | Recommendation (as specified) |
 | --- | --- | --- |
