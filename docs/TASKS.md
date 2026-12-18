@@ -95,7 +95,7 @@ M2-11 alone edits `settings.py`). QA M2-09 and M2-10 after M2-07, in parallel wi
 | [x] M2-10 | QA | Concurrency tests 2 and 3 (plan §10): same key same payload → one request; same key different payload → 409 | Pass, asserted from the database |
 | [x] M2-11 | DEV + DEP | Idempotency janitor (24 h; DATA_MODEL §16.11, ADR-087: runs as `agentpay_app`, batches of 500, `SKIP LOCKED`); `JANITOR_INTERVAL_SECONDS` setting; add the worker process to Compose (G14). Files: `packages/agentpay/application/purge_idempotency_records.py`, `packages/agentpay/infrastructure/db/idempotency_janitor.py`, `packages/agentpay/infrastructure/settings.py`, `apps/worker/*` (new), `compose.yaml`, `tests/unit/test_idempotency_janitor.py`, `tests/integration/test_idempotency_janitor.py` | Unit test with a fake clock; integration: only expired rows deleted, live rows kept; janitor runs in the stack |
 | [x] M2-13 | DEV | QA-M1-O1 (ADR-089): agent and tenant names containing `agp_` (any case) → `422 validation_error`, refused value never logged or echoed; the DB `CHECK`s come from M2-04a. Files: `packages/agentpay/identity/names.py`, `tests/unit/test_identity_rules.py`, `tests/integration/test_admin_endpoints_qa.py` | Register, PATCH rename and create-tenant with `xagp_y`/`AGP_` → `422`, no row, no echo in the problem body or logs |
-| [ ] M2-12 | CO | Milestone report | Gate G3 |
+| [x] M2-12 | CO | Milestone report | Gate G3 |
 
 ## M3 — Budget reservation (week 5)
 

@@ -20,9 +20,11 @@ Date every environment fact. Delete entries that stop being true; do not append 
 ## Current state (2026-12-17)
 
 - **Milestone:** M0 complete and merged (PR #1, `main` at `28e3f6d`, CI green). Report: `docs/reports/M0.md`.
-  M1 (identity) complete on branch `m1/identity` (2026-12-17): all M1 tasks ticked, CI green on
-  `70646d0` (run 50084479604, all five jobs). Not merged to `main`: needs the user's approval
-  (open a PR from `m1/identity`). Report: `docs/reports/M1.md`. Next: M2 (policies).
+  M1 (identity) merged to `main` (PR #2). Report: `docs/reports/M1.md`.
+  M2 (policies, purchase requests) complete on branch `m2/policies` (2026-12-18): all M2 tasks
+  ticked, CI green on `213d85b` (run 50263187650). Not merged to `main`: needs the user's
+  approval (open a PR from `m2/policies`). Report: `docs/reports/M2.md`. Next: M3 (budgets).
+  Migrations head: `f4472ce48603`. A worker process (`apps/worker`, idempotency janitor) runs in Compose.
 - **Exists:** governance files and five subagents; `docs/PRD.md`, `ARCHITECTURE.md`, `FAILURE_MATRIX.md`,
   `SECURITY.md`, `TESTING.md`; API skeleton (`/healthz`, `/readyz`, problem+json, JSON logs with
   redaction, correlation IDs); Compose stack and Makefile; Alembic baseline (revision `cc84b7d51d61`,
