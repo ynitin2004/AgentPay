@@ -1097,7 +1097,7 @@ omitting a defaulted field and sending its default are the same document.
 | `limits[].daily_limit_minor` | integer | yes | §1.7, ≥ 1. Stored and versioned in M2, **enforced from M3** (plan §5 step 5; mid-day changes are Q12) |
 | `allowed_merchants` | array of string | yes | 1–100 unique merchant IDs (§6.14 pattern). Deny by default: a merchant not listed is never allowed |
 | `blocked_merchants` | array of string | no, default `[]` | 0–100 unique merchant IDs; an ID in both lists → `422`. ADR-082 |
-| `valid_until` | timestamp or `null` | no, default `null` | Policy expiry (plan §5 "activation and expiry", A15 "expired policy"). If set, must be later than the request time, else `422`. `null` = no expiry |
+| `valid_until` | timestamp or `null` | no, default `null` | Policy expiry (plan §5 "activation and expiry", A15 "expired policy"). If set, must be later than the request time, else `422`. `null` = no expiry. Wire form: RFC 3339 with an explicit offset (`Z` or `±hh:mm`), upper-case `T` and `Z`, at most 6 fractional digits; naive or date-only values are `422`. Stored and returned in UTC |
 
 Not in the M2 document (ADR-082): merchant categories, purpose restrictions, request or
 approval expiry durations, and agent scopes (scopes stay on the credential, ADR-015, and are
