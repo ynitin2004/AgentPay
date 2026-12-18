@@ -1496,7 +1496,8 @@ create path ever reads one, it fails closed: `500 internal_error`, CRITICAL log,
 ### 16.6 Purchase-request state machine as built in M2 (ADR-025, ADR-079)
 
 `domain/purchase.py` holds the full plan §6 state set and the transition table; M2 can only
-create.
+create. From M4 its transition table is exactly the §18.4 trigger's (M4-04a): the M5 rows below
+return to it when M5 widens the trigger.
 
 | From | To | Trigger | Milestone |
 | --- | --- | --- | --- |
@@ -2764,10 +2765,10 @@ E2/E3 inside approve/deny → `503 purchase_request_busy`; in the janitor → `b
 
 | Layer | M4 content |
 | --- | --- |
-| `agentpay.domain` | `purchase.py`: `PurchaseStatus.EXPIRED` reachable, M4 transition table (§18.4), `ReasonCode.AGENT_REVOKED` (after `AGENT_SUSPENDED`). `approval.py` (new): `ApprovalAction`, `ApprovalOutcome`. `canonical.py`: `approval_request_hash(request_id, note)` (§18.3) |
-| `agentpay.policy` | `evaluate_policy` gains `agent_revoked: bool` (check 1) |
+| `agentpay.domain` | `purchase.py`: `PurchaseStatus.EXPIRED` reachable, M4 transition table (§18.4), `BORN_STATUSES`, `is_past_deadline(expires_at, now)` (`now >= expires_at`), `ReasonCode.AGENT_REVOKED` (after `AGENT_SUSPENDED`, in `HARD_REASON_CODES`). `approval.py` (new): `ApprovalAction`, `ApprovalOutcome`, `validate_note` (API_SPEC §16.3 rules, `InvalidNoteError`). `canonical.py`: `approval_request_hash(request_id, note)` (§18.3) |
+| `agentpay.policy` | `evaluate_policy` gains `agent_revoked: bool = False` (check 1; the approve path passes it; both flags true is refused) |
 | `agentpay.spending` | `still_fits(reserved=, committed=, limit=)` (B′) |
-| `agentpay.approvals` (new, pure; added to the purity contract) | `decide_approval(evaluation, budget_fits)` (§18.7) |
+| `agentpay.approvals` (new, pure; added to the purity contract) | `decide_approval(evaluation, budget_fits)` (A5–A14), `check_request(status=, expires_at=, now=)` (A2, A3), `decide_denial()`; `ApprovalDecision` (action, outcome, `Revalidation`, derived request status and reservation action) refuses what the `approvals` `CHECK`s refuse. Takes the evaluation by shape, because `agentpay.policy` is an independent sibling layer |
 | `agentpay.application` | `approve_purchase_request.py`, `deny_purchase_request.py` (shared steps in one private helper module), `expire_purchase_request.py` (the E1–E4 operation), `expire_purchase_requests.py` (janitor pass; replaces `expire_reservations.py`), `list_approval_queue.py`; repository protocols `ApprovalRepository` and additions to the purchase-request, idempotency and reservation repositories; `purchase_views.py` gains `expires_at` and `approval` |
 | `agentpay.infrastructure` | `db/tables.py`; repositories (§18.13 mapping); `db/reservation_janitor.py` becomes the request-driven janitor (same file); `db/reconciliation.py` (c), (d); `schema_revision` gains the M4 revision |
 | `apps/api` | `routers/approvals.py` (`GET /v1/approvals`), approve/deny routes in `routers/purchase_requests.py`, transport schema for `note`, problem codes `purchase_request_not_pending` (with `status`) and `purchase_request_busy` |

@@ -11,6 +11,7 @@ from agentpay.spending.budget import (
     budget_period_for,
     check_reservation,
     expiry_for,
+    still_fits,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "budget_period_for",
     "check_reservation",
     "expiry_for",
+    "still_fits",
 ]

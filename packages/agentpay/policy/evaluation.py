@@ -5,9 +5,12 @@ ordered reason codes and the policy version that was applied (``None`` when none
 
 Decisions taken here:
 
-- The agent's status arrives as ``agent_suspended``. ``AgentStatus`` lives in
-  ``agentpay.identity``, an independent sibling layer this package may not import; a revoked
-  agent cannot authenticate, so suspended-or-not is the only status question left (ADR-059 (4)).
+- The agent's status arrives as ``agent_suspended`` and ``agent_revoked``. ``AgentStatus`` lives
+  in ``agentpay.identity``, an independent sibling layer this package may not import. At
+  creation a revoked agent cannot authenticate (ADR-059 (4)), so only suspension can be found;
+  at approve the agent's current status is read, so revocation can (ADR-102 (2), check 1).
+  ``agent_revoked`` defaults to ``False`` so the creation path, where it cannot be true, does
+  not pass it; the approve path must. Both true at once is refused: an agent has one status.
 - The request currency is a well-formed code that may be unsupported (OQ-M2-3: that is a
   ``DENY CURRENCY_NOT_SUPPORTED``, not a validation error), so ``PurchaseProposal`` holds the
   amount and currency as plain values and builds a ``PurchaseAmount`` only once the currency
@@ -73,6 +76,7 @@ def evaluate_policy(
     agent_suspended: bool,
     policy: PolicyVersion | None,
     now: datetime,
+    agent_revoked: bool = False,
 ) -> PolicyEvaluation:
     """Run the §13.3 checks in order and apply the §13.4 decision rule.
 
@@ -83,10 +87,18 @@ def evaluate_policy(
     check_aware(now, "now")
     if type(agent_suspended) is not bool:
         raise PolicyError(PolicyErrorCode.INVALID_PROPOSAL, "agent_suspended must be a bool")
+    if type(agent_revoked) is not bool:
+        raise PolicyError(PolicyErrorCode.INVALID_PROPOSAL, "agent_revoked must be a bool")
+    if agent_suspended and agent_revoked:
+        raise PolicyError(
+            PolicyErrorCode.INVALID_PROPOSAL, "an agent cannot be both suspended and revoked"
+        )
 
     hard: list[ReasonCode] = []
     if agent_suspended:
         hard.append(ReasonCode.AGENT_SUSPENDED)
+    elif agent_revoked:
+        hard.append(ReasonCode.AGENT_REVOKED)
 
     document: PolicyDocument | None = None
     if policy is None:

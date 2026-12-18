@@ -1,9 +1,9 @@
-"""Canonical hashes: purchase request hash and policy content hash (ADR-086, DATA_MODEL §16.7).
+"""Canonical hashes: purchase request, policy content, approval action (ADR-086, ADR-106).
 
-Both hashes are ``SHA-256(prefix + canonical_bytes(obj))`` and are returned as the raw 32
-bytes stored in the ``bytea`` columns (``purchase_requests.request_hash``,
+DATA_MODEL §16.7 and §18.3. All hashes are ``SHA-256(prefix + canonical_bytes(obj))`` and are
+returned as the raw 32 bytes stored in the ``bytea`` columns (``purchase_requests.request_hash``,
 ``idempotency_records.request_hash``, ``policy_versions.content_hash``). The prefixes keep
-the two hash domains apart and version the format; changing the construction means a new
+the hash domains apart and version the format; changing the construction means a new
 prefix and an ADR. The known-answer vectors in ``tests/unit/test_canonical.py`` exist to
 catch an accidental change.
 
@@ -29,6 +29,12 @@ values. Choices made where §16.7 leaves room, all following that rule:
 - **Encoding.** ``ensure_ascii=False`` and UTF-8. A string containing a lone surrogate cannot
   be encoded and raises ``UnicodeEncodeError`` (validation rejects such strings first).
 
+The approval request hash (DATA_MODEL §18.3, ADR-106) follows the same rule: two approve (or
+deny) calls hash equal exactly when they name the same request and would store the same note.
+The request id is hashed in ``str(uuid.UUID(...))`` form, so any accepted spelling of one UUID
+hashes the same; the note is NFC-normalised here as well as by validation (idempotent) and is
+JSON ``null`` when absent. The operation is part of the idempotency scope, not of this hash.
+
 The policy content hash is taken over the canonical policy document exactly as given; building
 that document (sorting, defaults, ``valid_until`` formatting) belongs to
 ``agentpay.policy.document`` (DATA_MODEL §16.15). This module only checks that the document has
@@ -40,11 +46,13 @@ from __future__ import annotations
 import hashlib
 import json
 import unicodedata
+import uuid
 from collections.abc import Mapping
 from typing import Final
 
 REQUEST_HASH_PREFIX: Final = b"agentpay.purchase-request.v1\x00"
 POLICY_DOCUMENT_HASH_PREFIX: Final = b"agentpay.policy-document.v1\x00"
+APPROVAL_ACTION_HASH_PREFIX: Final = b"agentpay.approval-action.v1\x00"
 
 POLICY_DOCUMENT_KEYS: Final = frozenset(
     {"allowed_merchants", "blocked_merchants", "limits", "valid_until"}
@@ -106,6 +114,32 @@ def request_hash(
         description=description,
     )
     return _digest(REQUEST_HASH_PREFIX, obj)
+
+
+def canonical_approval_action(
+    *, request_id: uuid.UUID | str, note: str | None
+) -> dict[str, object]:
+    """The object hashed for approve and deny (DATA_MODEL §18.3)."""
+    if isinstance(request_id, uuid.UUID):
+        canonical_id = str(request_id)
+    elif isinstance(request_id, str):
+        # uuid.UUID raises ValueError for anything that is not a UUID spelling.
+        canonical_id = str(uuid.UUID(request_id))
+    else:
+        raise TypeError("request_id must be a UUID or a str")
+    if note is not None and not isinstance(note, str):
+        raise TypeError("note must be a str or None")
+    return {
+        "note": None if note is None else unicodedata.normalize("NFC", note),
+        "request_id": canonical_id,
+    }
+
+
+def approval_request_hash(*, request_id: uuid.UUID | str, note: str | None) -> bytes:
+    """32-byte approval request hash (``idempotency_records.request_hash`` on human rows)."""
+    return _digest(
+        APPROVAL_ACTION_HASH_PREFIX, canonical_approval_action(request_id=request_id, note=note)
+    )
 
 
 def policy_content_hash(document: Mapping[str, object]) -> bytes:
