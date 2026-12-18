@@ -100,7 +100,9 @@ the ADR where it used to say "pending".**
   edge-restricted categories above.
 - Names also reject `agp_` anywhere, in any letter case, with `422 validation_error` (ADR-089,
   M2-13). The check runs on the NFKC case fold of the NFC name, so compatibility look-alikes
-  (full-width `ａｇｐ＿`, U+FE4D–U+FE4F for `_`) are refused too; the stored name stays NFC. The
+  (full-width `ａｇｐ＿`, U+FE4D–U+FE4F for `_`) are refused too, and default-ignorable code
+  points (U+00AD, U+200B–U+200F, U+2060, ...) are removed before the check, so `ag` + U+200D +
+  `p_` is refused (ADR-090); the stored name stays NFC and unchanged. The
   refused value is not echoed in the problem body or logged.
 
 ### 1.5 Pagination (list endpoints)
