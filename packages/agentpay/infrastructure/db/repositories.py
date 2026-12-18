@@ -1216,6 +1216,38 @@ class SqlBudgetBucketRepository:
         )
         return result.rowcount == 1
 
+    def settle(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        currency: str,
+        budget_period: date,
+        *,
+        amount_minor: int,
+        commit: bool,
+        now: datetime,
+    ) -> bool:
+        # §17.6 statement (2). Runs only after a 1-row transition out of HELD, so the
+        # decrement goes below zero only if the counters were already wrong; then
+        # budget_buckets_reserved_nonnegative refuses it (a 500, §17.13).
+        values: dict[str, Any] = {
+            "reserved_minor": _bb.reserved_minor - amount_minor,
+            "updated_at": sa.func.greatest(_bb.updated_at, sa.literal(now, _bb.updated_at.type)),
+        }
+        if commit:
+            values["committed_minor"] = _bb.committed_minor + amount_minor
+        result = self._connection.execute(
+            sa.update(budget_buckets)
+            .where(
+                _bb.tenant_id == tenant_id,
+                _bb.agent_id == agent_id,
+                _bb.currency == currency,
+                _bb.budget_period == budget_period,
+            )
+            .values(values)
+        )
+        return result.rowcount == 1
+
     def _waiting(self, statement: sa.Executable) -> sa.CursorResult[Any]:
         try:
             return self._connection.execute(statement)
@@ -1248,6 +1280,67 @@ class SqlSpendingReservationRepository:
                 closed_at=reservation.closed_at,
             )
         )
+
+    def close_held(
+        self,
+        tenant_id: uuid.UUID,
+        purchase_request_id: uuid.UUID,
+        *,
+        status: ReservationStatus,
+        now: datetime,
+    ) -> SpendingReservationRow | None:
+        # §17.6 statement (1). Under READ COMMITTED a concurrent settle blocks on the row, then
+        # re-evaluates status = 'HELD' against the committed version and matches nothing. Only
+        # HELD rows are ever updated, so the ADR-097 terminal-row trigger never fires here.
+        conditions = [
+            _sr.tenant_id == tenant_id,
+            _sr.purchase_request_id == purchase_request_id,
+            _sr.status == ReservationStatus.HELD.value,
+        ]
+        if status is ReservationStatus.EXPIRED:
+            conditions.append(_sr.expires_at <= now)  # BR-8
+        row = (
+            self._connection.execute(
+                sa.update(spending_reservations)
+                .where(*conditions)
+                .values(status=status.value, closed_at=now)
+                .returning(*spending_reservations.c)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _reservation_row(row)
+
+    def get(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> SpendingReservationRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(spending_reservations).where(
+                    _sr.tenant_id == tenant_id,
+                    _sr.purchase_request_id == purchase_request_id,
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _reservation_row(row)
+
+
+def _reservation_row(row: sa.RowMapping) -> SpendingReservationRow:
+    return SpendingReservationRow(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        agent_id=row["agent_id"],
+        purchase_request_id=row["purchase_request_id"],
+        currency=row["currency"],
+        budget_period=row["budget_period"],
+        amount_minor=row["amount_minor"],
+        status=ReservationStatus(row["status"]),
+        expires_at=row["expires_at"],
+        created_at=row["created_at"],
+        closed_at=row["closed_at"],
+    )
 
 
 class SqlAuditEventRepository:

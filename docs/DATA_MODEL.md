@@ -1986,8 +1986,11 @@ rows would drive `reserved_minor` negative and fail `budget_buckets_reserved_non
 **Application operations (M3-05).** `commit_reservation(uow, tenant_id, purchase_request_id, now)`
 and `release_reservation(uow, ...)` in `agentpay.application.settle_reservation` run **inside the
 caller's unit of work** and do not commit: M4 and M5 call them in their own transactions after
-locking the purchase request (ADR-050). They return `SettleOutcome`: `TRANSITIONED`, `NOT_HELD`
-(with the current status from a plain read) or `NOT_FOUND`. They write no audit row; the caller's
+locking the purchase request (ADR-050). They return a `SettleResult(outcome, reservation)` whose
+`outcome` is a `SettleOutcome`: `TRANSITIONED` (with the row after the change), `NOT_HELD` (with
+the row and its current status from a plain read) or `NOT_FOUND` (no row for this tenant and
+purchase). A bucket statement (2) that updates no row raises `InvariantViolationError`
+(§17.13). They write no audit row; the caller's
 action (`approval.denied`, `execution.succeeded`, M4/M5) records the reservation outcome in its
 metadata. M3 has no HTTP endpoint and no production caller for them; M3-05/M3-07/M3-08 exercise
 them through tests.

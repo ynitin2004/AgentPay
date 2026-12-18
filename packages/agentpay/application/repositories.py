@@ -530,6 +530,22 @@ class BudgetBucketRepository(Protocol):
         GREATEST(updated_at, now)`` on the locked bucket; ``True`` if one row changed."""
         ...
 
+    def settle(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        currency: str,
+        budget_period: date,
+        *,
+        amount_minor: int,
+        commit: bool,
+        now: datetime,
+    ) -> bool:
+        """§17.6 statement (2), after a reservation left ``HELD``: ``reserved_minor -=
+        amount_minor``, plus ``committed_minor += amount_minor`` if ``commit``, ``updated_at =
+        GREATEST(updated_at, now)``. Locks the bucket row; ``True`` if one row changed."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class SpendingReservationRow:
@@ -550,10 +566,31 @@ class SpendingReservationRow:
 
 
 class SpendingReservationRepository(Protocol):
-    """``spending_reservations``: insert at creation (§17.5 step 6a). Every constraint
-    violation propagates as a ``500`` (§17.13): the use case checked the row first."""
+    """``spending_reservations``: insert at creation (§17.5 step 6a), the one transition out of
+    ``HELD`` (§17.6 statement (1)) and a plain read. Every constraint violation propagates as a
+    ``500`` (§17.13): the use case checked the row first."""
 
     def add(self, reservation: SpendingReservationRow) -> None: ...
+
+    def close_held(
+        self,
+        tenant_id: uuid.UUID,
+        purchase_request_id: uuid.UUID,
+        *,
+        status: ReservationStatus,
+        now: datetime,
+    ) -> SpendingReservationRow | None:
+        """``UPDATE ... SET status, closed_at = now WHERE ... AND status = 'HELD' RETURNING``
+        (for ``EXPIRED`` also ``AND expires_at <= now``). Locks the row; waits behind another
+        transaction holding it, then re-checks. The row after the change, or ``None`` if it was
+        not ``HELD`` (or does not exist): the caller then changes no counter."""
+        ...
+
+    def get(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> SpendingReservationRow | None:
+        """Plain read of the purchase's reservation, no lock."""
+        ...
 
 
 class AuditEventRepository(Protocol):
