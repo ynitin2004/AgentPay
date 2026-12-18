@@ -229,6 +229,24 @@ ADR numbers refer to `DECISIONS.md`.
     `purpose`/`description` `CHECK`s (`tests/integration/test_m2_schema_qa.py`). Residual,
     outside ADR-089's wording: an invisible character inside the prefix (`ag` U+00AD `p_`,
     `ag` U+200D `p_`) is accepted by both layers (QA-M2-13-O1, Low, for design).
+    **Closed** by ADR-090: names (`06e9c4e`, `tests/unit/test_identity_rules.py`,
+    `tests/unit/test_credential_marker.py`) and purchase `purpose`/`description` (M2-08).
+    M2-08 QA (2026-12-18, `7ecbe95`): `ag`+U+00AD+`p_`, U+200D, U+2060, U+E0001 inside the
+    prefix, the full-width look-alike and upper case are `422 validation_error` in both fields
+    with no purchase, idempotency record, audit or security-event row; invisible characters
+    without the prefix are stored unchanged
+    (`tests/integration/test_list_purchase_requests_qa.py`). The database `CHECK` stays the
+    plain `!~* 'agp_'` backstop, so a writer that bypasses the domain rule is not covered.
+- M2-08 QA (2026-12-18, `7ecbe95`), purchase-request list and detail (T-03, ADR-083 (2)):
+  an agent sees only its own requests (another agent's ID is the same `404` body as an
+  unknown ID, with an R17 row); `agent_id` from an agent is `422 forbidden_field` whatever
+  its value; a human with no membership (including a platform admin) is `403
+  insufficient_role`; another tenant's requests are `404` and absent from lists; a cursor is
+  bound to every filter, foreign (agent-list, policy-history) and tampered cursors are
+  `400 invalid_cursor` without echo, and an edited well-formed cursor never leaves the
+  principal's tenant or, for an agent, its own requests; `policy_snapshot` and
+  `request_hash` are never returned; successful reads write no audit or security-event row
+  (`tests/integration/test_list_purchase_requests_qa.py`, 31 passed). No defect found.
 - M1-16 QA (2026-12-17, uncommitted tree on `4fd0797`), human JWT verification beneath HTTP.
   No defect found. Carry-overs for the wiring after M1-05:
   - `human_token_verifier_from_settings` refuses a hosted start with no key. Wired (dev,

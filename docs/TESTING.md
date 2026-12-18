@@ -720,6 +720,31 @@ Fixed and now asserted normally:
   matching its purchase, no status outside the M2 set);
   `tests/integration/test_idempotency_janitor_qa.py` (2: the real janitor removes only the
   expired record, purchases stay, the freed key is a new purchase, the live key replays).
+- M2-08 QA (2026-12-18, `7ecbe95` with the uncommitted QA file), over HTTP against real
+  PostgreSQL: `tests/integration/test_list_purchase_requests_qa.py` (31 passed, 8.1 s, run
+  alone under the Docker lock). Covers: an agent sees only its own requests and another
+  agent's ID is the same `404` body as an unknown ID with an R17 row naming the caller; a
+  `purchase:read`-only agent lists `[]` and cannot create; `agent_id` from an agent (own,
+  other, malformed, empty) is `422 forbidden_field` and audited; `tenant_admin`, `approver`
+  and both see the tenant in the documented order; another tenant's agent and human get
+  empty lists and `404`s; a human with no membership and a platform admin get `403
+  insufficient_role` with `required_role: "approver"`; a revoked agent gets `401` and its
+  history stays readable by humans; detail bytes equal the creation body for `AUTHORIZE`,
+  `REQUIRE_HUMAN_APPROVAL`, `DENY` and `POLICY_NOT_CONFIGURED` (null version) also after a
+  newer policy version, list items equal them, no `policy_snapshot`/`request_hash`; reads
+  and pagination write no audit or security-event row; status/decision/agent filters
+  against an oracle over the stored rows, case-sensitive enums, duplicate parameters `422`;
+  order with five requests forced onto one `created_at` (table owner `UPDATE`) walked at
+  limits 1, 2, 3, 100 equals (`created_at`, `id`) descending computed in Python; default page
+  50 and limits 1/100 on 52 rows, ten malformed limits `422`; a cursor reused with any of
+  six other filter sets is `400 invalid_cursor`, also an agent presenting a human's
+  agent-filtered cursor; agent-list and policy-history cursors and 28 tampered cursors
+  (version, timestamp and UUID spellings, extra or missing keys, duplicate key, float, NaN,
+  non-object, non-UTF-8, padding, over 256 characters) are `400` with no echo and no rows
+  written (the test also allows `422` for a NUL value only); a stolen and a far-future edited cursor never return rows outside the
+  presenter's tenant, or for an agent outside its own requests; detail with any query
+  parameter is `422`; ADR-090 in `purpose`/`description` (see SECURITY.md). No defect found.
+  Not mutation-checked.
 
 ## 5. Rules
 
