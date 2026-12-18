@@ -99,6 +99,11 @@ class Money:
     _currency: str
 
     def __init__(self, amount_minor: int, currency: str) -> None:
+        # Re-running __init__ on a built value would rewrite it (and its hash while it is a
+        # dict or set key); defect M2-03-QA-1. Copy and pickle build a fresh instance via
+        # __reduce__, so they never reach this branch.
+        if hasattr(self, "_amount_minor"):
+            raise AttributeError(f"{type(self).__name__} is immutable")
         object.__setattr__(self, "_amount_minor", _check_amount(amount_minor))
         object.__setattr__(self, "_currency", _check_currency(currency))
 
