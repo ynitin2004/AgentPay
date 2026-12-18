@@ -701,6 +701,25 @@ Fixed and now asserted normally:
   `agentpay.policy` refuses it, so only a writer that bypasses it is exposed (strict xfail
   `test_the_database_refuses_a_comma_inside_a_merchant_element`).
   `test_identity_schema_qa.py`'s NOT NULL tests now cover the five §16.3 tables.
+- M2-07/M2-09/M2-10/M2-11 QA (2026-12-18, `2df40aa` with uncommitted QA tests), all over HTTP
+  against real PostgreSQL and asserted from the rows:
+  `tests/integration/test_create_purchase_request_qa.py` (37: human token, missing scope,
+  expired and revoked credentials, rotation keeps the key scope, body-supplied
+  `tenant_id`/`agent_id`/outcome fields, unknown fields, every §1.7 amount token incl.
+  `"6499900"`, `agp_` in any case in `purpose`/`description`, oversized body, key rules incl. the
+  128-character boundary, replay writes no row of any kind, five altered payloads all `409` with
+  the record unchanged, each request judged by the version current at it with the snapshot
+  hashing to that version, a `DENY` with three hard codes, one audit row per purchase in its
+  transaction); `tests/integration/test_policy_decision_matrix_qa.py` (28: every hard reason
+  alone and combined, the §13.3 skips, all ADR-080 boundaries, threshold `0` and `= max`, an
+  expired and a future `valid_until`, per-currency limits); `tests/unit/test_purchase_status_qa.py`
+  (83: every status pair against §16.6); `tests/concurrency/test_idempotency_same_key_races.py`
+  (C-2, C-3, mixed payloads, and a claim held past the 2 s lock timeout → `409
+  idempotency_in_progress`; 12 contenders forced to meet behind the agent row lock; each test
+  ends with `INVARIANT_SQL`: one created-audit row per purchase in its transaction, every record
+  matching its purchase, no status outside the M2 set);
+  `tests/integration/test_idempotency_janitor_qa.py` (2: the real janitor removes only the
+  expired record, purchases stay, the freed key is a new purchase, the live key replays).
 
 ## 5. Rules
 
