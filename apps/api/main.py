@@ -23,6 +23,7 @@ from apps.api.app import (
     create_app,
     identity_admin_services,
     policy_services,
+    purchase_services,
 )
 
 logger = logging.getLogger("agentpay.api.startup")
@@ -63,6 +64,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             uow_factory, keyring, metrics.rejection_record_failures, metrics.security_events
         ),
         policies=policy_services(
+            uow_factory, metrics.rejection_record_failures, metrics.security_events
+        ),
+        purchases=purchase_services(
             uow_factory, metrics.rejection_record_failures, metrics.security_events
         ),
     )

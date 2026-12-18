@@ -6,6 +6,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from agentpay.application.create_policy_version import CreatePolicyVersion
+from agentpay.application.create_purchase_request import CreatePurchaseRequest
 from agentpay.application.create_tenant import CreateTenant
 from agentpay.application.get_agent import GetAgent
 from agentpay.application.get_current_policy import GetCurrentPolicy
@@ -37,4 +38,12 @@ class PolicyServices:
     create_policy_version: CreatePolicyVersion
     get_current_policy: GetCurrentPolicy
     list_policy_versions: ListPolicyVersions
+    record_rejection: RecordRejection
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseServices:
+    """The use cases the purchase-request router calls (DATA_MODEL §16.8, API_SPEC §6.14)."""
+
+    create_purchase_request: CreatePurchaseRequest
     record_rejection: RecordRejection

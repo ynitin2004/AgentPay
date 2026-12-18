@@ -14,11 +14,13 @@ silent success.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.principals import Role
@@ -140,6 +142,14 @@ class CredentialRepository(Protocol):
         """Insert. Raises ``CredentialRotationConflictError`` if the agent already has a current
         credential or ``replaces_credential_id`` was already replaced, and
         ``CredentialHashCollisionError`` on a duplicate hash."""
+        ...
+
+    def get(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, credential_id: uuid.UUID
+    ) -> CredentialRow | None:
+        """The credential of the agent in the tenant, unlocked; ``None`` if it is not there.
+        The purchase-creation re-check (DATA_MODEL §16.8 step 2) reads it under the agent's
+        share lock, which keeps rotate and revoke out until commit."""
         ...
 
     def lock_current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> CredentialRow | None: ...
@@ -359,6 +369,96 @@ class PolicyVersionRepository(Protocol):
         limit: int,
     ) -> list[PolicyVersionRow]:
         """Version descending, strictly below ``before_version`` when given."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseRequestRow:
+    """One ``purchase_requests`` row (DATA_MODEL §16.3). ``policy_snapshot`` is the canonical
+    policy document (§16.7 (2)) and is ``None`` exactly when ``policy_version_id`` is."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    merchant_id: str
+    amount_minor: int
+    currency: str
+    purpose: str
+    description: str | None
+    status: PurchaseStatus
+    decision: Decision
+    reason_codes: tuple[ReasonCode, ...]
+    policy_version_id: uuid.UUID | None
+    policy_snapshot: Mapping[str, object] | None
+    request_hash: bytes
+    created_at: datetime
+    updated_at: datetime
+
+    def __repr__(self) -> str:
+        # purpose and description are caller text and stay out of logs.
+        return f"PurchaseRequestRow(id={self.id!s}, decision={self.decision.value})"
+
+
+@dataclass(frozen=True, slots=True)
+class IdempotencyRecordRow:
+    """One ``idempotency_records`` row (DATA_MODEL §16.3, §16.5). ``response_*`` are ``None``
+    only inside the creating transaction."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    operation: str
+    idempotency_key: str
+    request_hash: bytes
+    resource_id: uuid.UUID
+    response_status: int | None
+    response_body: bytes | None
+    created_at: datetime
+    expires_at: datetime
+
+    def __repr__(self) -> str:
+        # The key is caller input that may be pasted from anywhere; never printed.
+        return f"IdempotencyRecordRow(id={self.id!s}, resource_id={self.resource_id!s})"
+
+
+class PurchaseRequestRepository(Protocol):
+    """``purchase_requests``: insert only in M2 (no ``UPDATE`` grant, PR-8)."""
+
+    def add(self, request: PurchaseRequestRow) -> None:
+        """Insert. Every constraint violation propagates (``500``, DATA_MODEL §16.14): the use
+        case validated the row first."""
+        ...
+
+
+class IdempotencyRecordRepository(Protocol):
+    """``idempotency_records`` claim-first protocol (DATA_MODEL §16.8 steps 3, 3a, 8)."""
+
+    def claim(self, record: IdempotencyRecordRow) -> bool:
+        """``INSERT ... ON CONFLICT ON CONSTRAINT idempotency_records_scope_key DO NOTHING``;
+        ``True`` if this row was inserted. Waits on a concurrent uncommitted claim of the same
+        scope; a lock-wait timeout raises ``IdempotencyInProgressError``."""
+        ...
+
+    def get(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, operation: str, idempotency_key: str
+    ) -> IdempotencyRecordRow | None:
+        """The committed record of the scope, unlocked; ``None`` if there is none."""
+        ...
+
+    def delete_expired(self, tenant_id: uuid.UUID, record_id: uuid.UUID, now: datetime) -> bool:
+        """Delete the record if ``expires_at <= now`` (takeover of an expired key, F-49).
+        A lock-wait timeout raises ``IdempotencyInProgressError``."""
+        ...
+
+    def complete(
+        self,
+        tenant_id: uuid.UUID,
+        record_id: uuid.UUID,
+        *,
+        response_status: int,
+        response_body: bytes,
+    ) -> bool:
+        """Store the response on a claimed record whose response is still empty."""
         ...
 
 

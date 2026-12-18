@@ -43,6 +43,11 @@ class ProblemCode(StrEnum):
     # M2 policy endpoints (API_SPEC §2.2, §6.11-§6.13).
     POLICY_NOT_FOUND = "policy_not_found"
     POLICY_VERSION_CONFLICT = "policy_version_conflict"
+    # M2 purchase-request creation (API_SPEC §2.2, §5.2).
+    IDEMPOTENCY_KEY_REQUIRED = "idempotency_key_required"
+    INVALID_IDEMPOTENCY_KEY = "invalid_idempotency_key"
+    IDEMPOTENCY_KEY_CONFLICT = "idempotency_key_conflict"
+    IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress"
 
 
 _TITLES: dict[ProblemCode, str] = {
@@ -71,6 +76,10 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.PAYLOAD_TOO_LARGE: "Payload too large",
     ProblemCode.POLICY_NOT_FOUND: "Policy not found",
     ProblemCode.POLICY_VERSION_CONFLICT: "Policy version conflict",
+    ProblemCode.IDEMPOTENCY_KEY_REQUIRED: "Idempotency key required",
+    ProblemCode.INVALID_IDEMPOTENCY_KEY: "Invalid idempotency key",
+    ProblemCode.IDEMPOTENCY_KEY_CONFLICT: "Idempotency key reused with a different request",
+    ProblemCode.IDEMPOTENCY_IN_PROGRESS: "Idempotency key in use",
 }
 
 

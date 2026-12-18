@@ -25,7 +25,12 @@ from agentpay.application.authenticate_request import (
     AuthenticateAgentRequest,
     AuthenticationFailed,
 )
-from agentpay.application.context import AdminContext, PlatformAdminContext, RequestOrigin
+from agentpay.application.context import (
+    AdminContext,
+    AgentContext,
+    PlatformAdminContext,
+    RequestOrigin,
+)
 from agentpay.application.errors import AuthenticationUnavailableError
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.audit.records import Actor, client_address_from_peer, normalise_request_path
@@ -143,6 +148,23 @@ class AgentAuthentication:
             )
 
         return scoped_agent
+
+    def context(self, *scopes: Scope) -> Callable[..., AgentContext]:
+        """``require_scopes``, then the ``AgentContext`` the agent use cases take: tenant,
+        agent and credential from the verified credential only (ADR-014)."""
+        scoped = self.require_scopes(*scopes)
+
+        def agent_context(
+            request: Request, principal: Annotated[AgentPrincipal, Depends(scoped)]
+        ) -> AgentContext:
+            return AgentContext(
+                tenant_id=principal.tenant_id,
+                agent_id=principal.agent_id,
+                credential_id=principal.credential_id,
+                correlation_id=request_origin(request).correlation_id,
+            )
+
+        return agent_context
 
 
 HUMAN_ONLY = ("human",)
