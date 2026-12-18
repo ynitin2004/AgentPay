@@ -1,0 +1,136 @@
+"""SQLAlchemy Unit of Work: one connection, one transaction, the identity and event
+repositories."""
+
+from __future__ import annotations
+
+from types import TracebackType
+from typing import Self
+
+import sqlalchemy as sa
+
+from agentpay.application.unit_of_work import UnitOfWorkFactory
+from agentpay.infrastructure.db.repositories import (
+    SqlAgentRepository,
+    SqlAuditEventRepository,
+    SqlCredentialRepository,
+    SqlHumanPrincipalRepository,
+    SqlSecurityEventRepository,
+    SqlTenantMembershipRepository,
+    SqlTenantRepository,
+)
+
+
+class SqlUnitOfWork:
+    """Implements ``agentpay.application.unit_of_work.UnitOfWork``.
+
+    The transaction begins on ``__enter__``; leaving the block without ``commit()`` rolls it
+    back, and the connection always returns to the pool.
+    """
+
+    def __init__(self, engine: sa.Engine) -> None:
+        self._engine = engine
+        self._connection: sa.Connection | None = None
+        self._tenants: SqlTenantRepository | None = None
+        self._agents: SqlAgentRepository | None = None
+        self._credentials: SqlCredentialRepository | None = None
+        self._human_principals: SqlHumanPrincipalRepository | None = None
+        self._tenant_memberships: SqlTenantMembershipRepository | None = None
+        self._audit_events: SqlAuditEventRepository | None = None
+        self._security_events: SqlSecurityEventRepository | None = None
+        self._committed = False
+
+    def __enter__(self) -> Self:
+        if self._connection is not None:
+            raise RuntimeError("a unit of work is entered once")
+        connection = self._engine.connect()
+        try:
+            connection.begin()
+        except BaseException:
+            # __exit__ does not run when __enter__ raises, so nothing else would return it.
+            connection.close()
+            raise
+        self._connection = connection
+        self._tenants = SqlTenantRepository(connection)
+        self._agents = SqlAgentRepository(connection)
+        self._credentials = SqlCredentialRepository(connection)
+        self._human_principals = SqlHumanPrincipalRepository(connection)
+        self._tenant_memberships = SqlTenantMembershipRepository(connection)
+        self._audit_events = SqlAuditEventRepository(connection)
+        self._security_events = SqlSecurityEventRepository(connection)
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        connection = self._require_connection()
+        try:
+            if not self._committed:
+                connection.rollback()
+        finally:
+            connection.close()
+
+    def commit(self) -> None:
+        if self._committed:
+            raise RuntimeError("unit of work already committed")
+        self._require_connection().commit()
+        self._committed = True
+
+    def _require_connection(self) -> sa.Connection:
+        if self._connection is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._connection
+
+    @property
+    def tenants(self) -> SqlTenantRepository:
+        if self._tenants is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._tenants
+
+    @property
+    def agents(self) -> SqlAgentRepository:
+        if self._agents is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._agents
+
+    @property
+    def credentials(self) -> SqlCredentialRepository:
+        if self._credentials is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._credentials
+
+    @property
+    def human_principals(self) -> SqlHumanPrincipalRepository:
+        if self._human_principals is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._human_principals
+
+    @property
+    def tenant_memberships(self) -> SqlTenantMembershipRepository:
+        if self._tenant_memberships is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._tenant_memberships
+
+    @property
+    def audit_events(self) -> SqlAuditEventRepository:
+        if self._audit_events is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._audit_events
+
+    @property
+    def security_events(self) -> SqlSecurityEventRepository:
+        if self._security_events is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._security_events
+
+
+def sql_unit_of_work_factory(engine: sa.Engine) -> UnitOfWorkFactory:
+    """What a composition root passes to the use cases. Typed as the protocol so the type
+    checker proves ``SqlUnitOfWork`` satisfies it."""
+
+    def factory() -> SqlUnitOfWork:
+        return SqlUnitOfWork(engine)
+
+    return factory

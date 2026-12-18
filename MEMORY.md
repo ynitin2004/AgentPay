@@ -19,15 +19,22 @@ Date every environment fact. Delete entries that stop being true; do not append 
 
 ## Current state (2026-12-17)
 
-- **Milestone:** M0 complete locally on branch `m0/foundation`; waiting for the first CI run on GitHub
-  (M0-11 check). Report: `docs/reports/M0.md`. `main` holds only the governance scaffold.
+- **Milestone:** M0 complete and merged (PR #1, `main` at `28e3f6d`, CI green). Report: `docs/reports/M0.md`.
+  M1 (identity) complete on branch `m1/identity` (2026-12-17): all M1 tasks ticked, CI green on
+  `70646d0` (run 50084479604, all five jobs). Not merged to `main`: needs the user's approval
+  (open a PR from `m1/identity`). Report: `docs/reports/M1.md`. Next: M2 (policies).
 - **Exists:** governance files and five subagents; `docs/PRD.md`, `ARCHITECTURE.md`, `FAILURE_MATRIX.md`,
   `SECURITY.md`, `TESTING.md`; API skeleton (`/healthz`, `/readyz`, problem+json, JSON logs with
   redaction, correlation IDs); Compose stack and Makefile; Alembic baseline (revision `cc84b7d51d61`,
   schema `agentpay`, roles `agentpay_migrator` / `agentpay_app`, ADR-054); CI workflow (ADR-055);
   Testcontainers integration harness. Suite: 188 passed, 8 strict xfails (D2a/D2b, task M1-15).
-- **No business tables exist yet.** M1 starts with identity.
-- **Before M1 starts:** answer the M1 rows in `DECISIONS.md` → "Open questions" (Q1/G9, Q2, G12).
+- **M1 (2026-12-17):** tenants, agents, agent credentials (HMAC + pepper), human ES256 JWT
+  login, admin CLI, `security_events`, readiness schema check; migrations head `446d3cbf2d46`.
+  CI's integration step runs every file in one pytest process, so test-isolation bugs show only
+  there: run `uv run pytest tests/integration tests/security` once (under the Docker lock) before
+  pushing. CI failures are readable without sign-in as public annotations (ADR-078). The API process
+  needs `AGENTPAY_CREDENTIAL_PEPPER`, `AGENTPAY_CREDENTIAL_PEPPER_ID` and the app-role
+  password to start (local literals in `compose.yaml`, `Makefile`, `.env.example`).
 - The repository on GitHub is public: never commit local paths, account details, or secrets.
 
 ## Local stack (checked 2026-12-17)
@@ -43,6 +50,10 @@ Date every environment fact. Delete entries that stop being true; do not append 
   `infra/postgres/bootstrap-roles.sh`, re-run it standalone or `docker compose down -v` (deletes local data).
 - Integration tests need Docker; set `AGENTPAY_TEST_REQUIRE_DOCKER=1` so a missing daemon errors instead of skipping.
 - `Settings` reads `.env` (environment variables win). Test fixtures isolate from it.
+- **Memory limit (2026-12-17):** a full `pytest tests` run starts two 512 MiB Postgres containers
+  (integration + concurrency). Two agents doing that at once exhausted the Windows paging file;
+  Docker Desktop restarted and restarted the LedgerGuard stack too. Only one agent at a time may run
+  Docker-backed tests; others run `tests/unit` and `tests/security` only.
 
 ## Assessment findings (2026-12-16)
 

@@ -8,12 +8,13 @@ Owner: `architect`. Source: plan §4 (architecture), §6 (database, state machin
 
 Every section carries a **Built in** tag naming the milestone that implements it. Anything
 tagged later than the current milestone is design intent, not a description of code.
-ADRs marked *(Proposed)* are drafts awaiting the user's decision; until accepted, the text
+ADRs marked are drafts awaiting the user's decision; until accepted, the text
 that depends on them is provisional.
 
 Contents: 1 Principles · 2 Topology · 3 Module map · 4 Layer contracts · 5 Trust boundaries ·
 6 Request path · 7 Approval path · 8 Grant and execution path · 9 Event path ·
-10 Lock order · 11 Cross-cutting rules · 12 HLD vs plan differences · 13 Plan gaps · 14 Build map
+10 Lock order · 11 Cross-cutting rules · 12 HLD vs plan differences · 13 Plan gaps · 14 Build map ·
+15 Identity (M1)
 
 ---
 
@@ -80,7 +81,7 @@ flowchart LR
   TTA -->|"HTTPS + agent credential"| API
   APPROVER --> WEB
   WEB -->|"human token"| API
-  APPROVER -.->|"human token, direct API (M4)"| API
+  APPROVER -.->|"human token, direct API (M1, ADR-056)"| API
   API --> PG
   API --> RD
   WK --> PG
@@ -98,7 +99,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | API | `apps/api` | Authenticates agents and humans; runs synchronous use cases; returns decisions; claims executions and returns 202 | PostgreSQL, Redis | M0 (health), M1–M5 (features) |
 | Execution worker | `apps/worker`, role `execution-worker` | Dispatches claimed executions to the simulator, retries, settles results | PostgreSQL, simulator; Redpanda from M6 | M5 |
-| Janitor | `apps/worker`, role `janitor` | Idempotency retention (M2), reservation and request expiry (M3, M4), grant expiry and stale-execution sweep (M5, ADR-051 *Proposed*) | PostgreSQL | M2 job, process in Compose by M5-10 |
+| Janitor | `apps/worker`, role `janitor` | Idempotency retention (M2), reservation and request expiry (M3, M4), grant expiry and stale-execution sweep (M5, ADR-051) | PostgreSQL | M2 job, process in Compose by M5-10 |
 | Outbox publisher | `apps/worker`, role `outbox-publisher` | Publishes unpublished outbox rows, marks them after broker ack | PostgreSQL, Redpanda | M6 |
 | Webhook sender | `apps/worker`, role `webhook-sender` | Signed customer webhooks | PostgreSQL | M8, only if M8-05 says yes |
 | Merchant simulator | `apps/merchant-simulator` | Simulated purchase; one durable result per `execution_id`; admin-only scenario config | Its own durable store (see gap G10) | M5 |
@@ -117,24 +118,24 @@ Caddy TLS (ADR-013, M9).
 packages). The "First needed" column is the milestone where that happens.
 
 The core library is `packages/agentpay/`, imported as `agentpay`. Layering follows
-ADR-049 *(Proposed)*: `domain` holds shared value types and state machines; the six
+ADR-049: `domain` holds shared value types and state machines; the six
 feature modules hold pure rules for one concern each; `application` orchestrates use cases
 over repository protocols; `infrastructure` implements those protocols.
 
 | Module | Owns | May import (inside `agentpay`) | First needed |
 | --- | --- | --- | --- |
 | `domain` | `Money` (integer minor units + currency), IDs, enums, state machines for purchase request, reservation, approval, grant, execution; domain errors. No I/O. | nothing | M1 (IDs, errors), M2 (`Money`, purchase state machine) |
-| `identity` | Tenant and agent rules, credential format, keyed-hash verification (stdlib `hmac`/`hashlib`), scopes, credential status rules | `domain` | M1 |
+| `identity` | Tenant and agent rules, credential format, keyed-hash verification (stdlib `hmac`/`hashlib`), scopes, credential status rules, agent and human principal types, access checks (principal type, role, scope) | `domain` | M1 |
 | `policy` | Policy version model, ordered evaluator, reason codes, decision (`AUTHORIZE` / `REQUIRE_HUMAN_APPROVAL` / `DENY`) + version | `domain` | M2 |
 | `spending` | Budget bucket arithmetic, reservation transitions (reserve, commit, release, expire), UTC budget-period calculation | `domain` | M3 |
 | `approvals` | Approver eligibility, revalidation decision table (M4-02) | `domain` | M4 |
 | `authorization` | Grant binding, hashing, expiry and revocation rules, claim preconditions | `domain` | M5 |
 | `execution` | Execution attempt rules, retry/backoff schedule, result classification (success / transient / permanent / ambiguous) | `domain` | M5 |
-| `audit` | Audit record type and the list of security-sensitive actions | `domain` | M1 |
+| `audit` | Audit and security-event record types, the action and reason catalogues, per-action metadata allow-lists (`docs/DATA_MODEL.md` §11) | `domain` | M1 |
 | `events` | Versioned event schemas, outbox record construction, event IDs | `domain` | M6 |
 | `application` | Use cases (one per API operation and worker step), Unit of Work and repository protocols, `Clock`, `IdGenerator`, `TokenGenerator` protocols | `domain`, the feature modules above | M1 |
 | `infrastructure` | SQLAlchemy models and repositories, Unit of Work, Redis rate limiter, Redpanda producer/consumer base, simulator HTTP client, JWT verifier, clock, ID and token generation | everything above | M0 (settings, DB engine), M1+ |
-| `observability` | OTel setup, metrics registry, structured logging, correlation-ID propagation, redaction | `domain` | M0 (logging), M6 (OTel, metrics) |
+| `observability` | OTel setup, metrics registry, structured logging, correlation-ID propagation, redaction | `domain` | M0 (logging), M1 (security-event counter, ADR-064), M6 (OTel, metrics endpoint) |
 | `agent_runtime` | Tool schemas, deterministic adapter, LLM provider adapter | `domain`, `observability` only; reaches the core over HTTP | M8 |
 
 Two placements differ from a literal reading of plan §4 and are part of ADR-049:
@@ -156,7 +157,7 @@ map its result to a response. No business rule lives in a router or a Pydantic v
 
 **Built in:** M0-11 enables each contract once the packages it names exist. Contract text
 below is the target; the sibling `|` and optional `(name)` syntax was checked against the
-installed import-linter 2.17. ADR-049 *(Proposed)* records the choice.
+installed import-linter 2.17. ADR-049 records the choice.
 
 Rules in words:
 
@@ -229,11 +230,20 @@ Contracts 6 and 7 need the apps to be importable packages; see gap G3.
 Rules import-linter cannot check (router has no business logic, every query is
 tenant-scoped) are review items for the `architect` diff review and the cross-tenant tests.
 
+**M1 changes to the enabled contracts** (`docs/DATA_MODEL.md` §14): `agentpay.identity` and
+`agentpay.audit` join the "pure" contract's `source_modules` in the task that creates each; the
+"Application depends on protocols only" contract is enabled in the task that creates
+`agentpay.application`; the new runtime libraries `jwt` (PyJWT), `cryptography`, and
+`prometheus_client` are added to the forbidden lists of the pure, application, and API-router
+contracts, so only `infrastructure` (and `observability` for the counter) may import them.
+The only tenant-owned reads not filtered by a principal's tenant are the two authentication
+lookups (credential by ID, human principal by issuer and subject); review rejects any other.
+
 ---
 
 ## 5. Trust boundaries
 
-**Built in:** M1 (agent auth), M4 (human auth), M5 (simulator boundary), M8 (LLM and tool adapter).
+**Built in:** M1 (agent auth; human auth moved here from M4 by ADR-056), M5 (simulator boundary), M8 (LLM and tool adapter).
 
 ```mermaid
 flowchart TB
@@ -269,7 +279,7 @@ flowchart TB
 | User → LLM | Free text | Nothing | Text may carry prompt injection; the LLM has no tool that changes authority | M8 |
 | LLM → trusted tool adapter | Tool-call arguments | Nothing; arguments are parsed into a strict schema, unknown fields rejected | Only `create_purchase_request`, `get_purchase_status`, `list_agent_allowed_merchants` exist. The LLM never sees credentials, grants, DB access, approval, policy, or rotation functions (ADR-036) | M8 |
 | Tool adapter → API | HTTPS request + agent credential | The credential's identity and scopes; nothing in the body about identity | Tenant and agent from the credential (ADR-014); body re-validated server-side (amount, currency, merchant, lengths); scopes per endpoint | M1, M2 |
-| Human → API | Human token | Token issuer, subject, tenant, and role as verified by the backend | Separate verifier (ADR-009); agent credentials are rejected on every human endpoint (ADR-035); client role claims are never trusted alone | M4, M7 |
+| Human → API | Human token | Token issuer and subject only, as verified by the backend; tenant, roles, and `platform_admin` are read from PostgreSQL, never from claims (ADR-056) | Separate verifier (ADR-009, ADR-061); agent credentials are rejected on every human endpoint (ADR-035); token role claims are ignored | M1, M7 |
 | Worker → simulator | `execution_id`, merchant, amount, currency | Simulator response after schema validation | Simulator gets no grant and no credential of the agent; the API alone validates grants; responses are untrusted input (OWASP API10) | M5 |
 | Broker → consumer | Event envelope | `event_id`, schema version, tenant ID after validation | Consumers dedupe by `event_id`; effects guarded by state transitions; broker is on the internal network only | M6 |
 
@@ -385,8 +395,8 @@ sequenceDiagram
 
 ## 8. Grant and execution path, with crash recovery
 
-**Built in:** M5. Dispatch and recovery follow ADR-051 *(Proposed)*; ambiguous simulator
-outcomes follow ADR-052 *(Proposed)*.
+**Built in:** M5. Dispatch and recovery follow ADR-051; ambiguous simulator
+outcomes follow ADR-052.
 
 ### 8.1 Grant issuance and execution claim (API, synchronous)
 
@@ -470,7 +480,7 @@ sequenceDiagram
 - Consumers insert `(consumer_name, event_id)` into `consumer_inbox` and apply their effect in
   one transaction, then commit the broker offset (`enable.auto.commit=false`).
 - The execution worker is the exception to "effect in the same transaction", because its
-  effect is a network call; ADR-051 *(Proposed)* records how it stays safe.
+  effect is a network call; ADR-051 records how it stays safe.
 - Exhausted events go to a DLQ with reason and replay metadata; `scripts/replay_dlq.py`
   republishes with the same `event_id`.
 - Audit is not derived from events. Audit rows are written in the business transaction, so a
@@ -480,7 +490,7 @@ sequenceDiagram
 
 ## 10. Lock order
 
-**Built in:** M3 onward. Recorded as ADR-050 *(Proposed)*.
+**Built in:** M3 onward. Recorded as ADR-050.
 
 Within one transaction, row locks are taken in this order, skipping any that the use case
 does not need. No transaction locks two rows of the same table except in a janitor batch, which
@@ -506,6 +516,21 @@ locks rows in primary-key order with `SKIP LOCKED`.
 
 Starting every mutation of an existing purchase at the purchase-request row is what
 serializes expiry, approval, claim, and settlement against each other without deadlock.
+
+**Identity rows (M1, ADR-063).** Identity transactions lock
+`human_principals → tenant_memberships` (CLI only) and `agents → agent_credentials`
+(PATCH, rotate, revoke). A transaction that needs identity rows and ADR-050 rows takes the
+identity locks first. The authentication path's `last_used_at` update locks one credential row
+alone and never waits on an agent row. Detail: `docs/DATA_MODEL.md` §10.
+
+| Use case | Locks, in order | Built in |
+| --- | --- | --- |
+| PATCH agent | agent | M1 |
+| Rotate credential | agent → current credential | M1 |
+| Revoke agent | agent → current credential | M1 |
+| Authenticate agent (success, at most once per 60 s) | credential | M1 |
+| CLI `grant-role` | human principal → membership | M1 |
+| CLI `set-platform-admin` | human principal | M1 |
 
 ---
 
@@ -554,7 +579,7 @@ The plan's own §4 Mermaid diagram also differs from its prose in two places:
 - `RP --> OBS` draws metrics, traces, and logs as fed by Redpanda. Plan §11 instruments each
   process with OpenTelemetry. The topology above follows §11.
 - `RP --> W` draws the execution worker as broker-triggered. Before M6 there is no broker
-  path; `docs/TASKS.md` M6-05 anticipates an M5 table poll. ADR-051 *(Proposed)* makes the
+  path; `docs/TASKS.md` M6-05 anticipates an M5 table poll. ADR-051 makes the
   PostgreSQL state the dispatch and recovery source in both milestones.
 
 ---
@@ -566,19 +591,19 @@ an ADR is proposed.
 
 | # | Gap | Proposed handling | Decide in |
 | --- | --- | --- | --- |
-| G1 | Plan §4 places use cases in both `application` and feature modules (`approvals`) | Use cases only in `application` | ADR-049 *(Proposed)* |
-| G2 | `events` "consumer base" and `audit` "writer" need I/O but sit beside pure modules | Concrete I/O parts in `infrastructure` | ADR-049 *(Proposed)* |
+| G1 | Plan §4 places use cases in both `application` and feature modules (`approvals`) | Use cases only in `application` | ADR-049 |
+| G2 | `events` "consumer base" and `audit` "writer" need I/O but sit beside pure modules | Concrete I/O parts in `infrastructure` | ADR-049 |
 | G3 | `apps/merchant-simulator` and `apps/agent-demo` (plan §4 names) are not importable Python names, so contracts 6 and 7 in §4 cannot name them. M0-08 made `apps.api` importable, which covers the API | Name the later app folders with underscores, or keep an importable package inside each (for example `merchant_simulator`) | M5-04, M8-02 |
-| G4 | No lock order is stated | §10 | ADR-050 *(Proposed)* |
-| G5 | The inbox pattern ("effects in the same DB transaction") cannot hold for the execution worker, whose effect is a network call; once the inbox row is committed a crash loses the redelivery | PostgreSQL lease + sweeper; event is a wake-up | ADR-051 *(Proposed)* |
-| G6 | After a timeout, "retries exhausted" does not mean "did not execute"; releasing then could free budget for a purchase the simulator completed | Ambiguous outcomes never release | ADR-052 *(Proposed)* |
+| G4 | No lock order is stated | §10 | ADR-050 |
+| G5 | The inbox pattern ("effects in the same DB transaction") cannot hold for the execution worker, whose effect is a network call; once the inbox row is committed a crash loses the redelivery | PostgreSQL lease + sweeper; event is a wake-up | ADR-051 |
+| G6 | After a timeout, "retries exhausted" does not mean "did not execute"; releasing then could free budget for a purchase the simulator completed | Ambiguous outcomes never release | ADR-052 |
 | G7 | Grant issuance response lost: the raw grant is shown once, only its hash is stored, and `authorization_grants.purchase_request_id` is unique, so the adapter cannot recover or obtain a new grant | Not resolved | M5-01, M5-02 |
 | G8 | Purchase states `APPROVED` vs `AUTHORIZED`: which state a no-approval `AUTHORIZE` decision lands in, and which state execute claims from. Grant state after a failed execution (`CONSUMED` or other) | Not resolved | M2-02, M5-02 |
-| G9 | Principal for `POST /v1/tenants` ("platform/admin only") and for policy administration is not defined (human tenant admin? platform operator?) | Not resolved | M1-01, M2-01 |
+| G9 | Principal for `POST /v1/tenants` ("platform/admin only") and for policy administration is not defined (human tenant admin? platform operator?) | Resolved: platform admin flag (ADR-057); tenant admin role (ADR-056) | — |
 | G10 | The simulator needs durable storage to dedupe on `execution_id` across restarts; plan does not say where | Must not share tables or a DB role with the core | M5-04 |
 | G11 | Relationship between request `expires_at`, reservation `expires_at`, and the retry window; the janitor must never expire a reservation whose purchase is `EXECUTING` | Rule stated in §8.2; values not set | M3-01, M5-02 |
-| G12 | Authentication failures with an unknown credential have no tenant, but `audit_events.tenant_id` is tenant-owned | Not resolved | M1-02 |
-| G13 | No task builds request-size limits, or alert rules for outbox backlog age (A20) | Not resolved | Coordinator: add tasks |
+| G12 | Authentication failures with an unknown credential have no tenant, but `audit_events.tenant_id` is tenant-owned | Resolved: `security_events` (ADR-058); table in `docs/DATA_MODEL.md` §3.7 | — |
+| G13 | No task builds request-size limits, or alert rules for outbox backlog age (A20) | Request-size limit built in M1-11 (API_SPEC §1.3, `apps/api/request_size.py`); backlog alert not resolved | M6-12 |
 | G14 | The janitor job exists from M2-11, but the worker process enters Compose only at M5-10 | Not resolved | Coordinator / M2 |
 | G15 | `approvals.idempotency_key` column vs the shared `idempotency_records` table for approval idempotency | Not resolved | M4-01, M4-02 |
 | G16 | Policy re-evaluation is required "at approval and execution"; grant issuance sits between. §8.1 re-evaluates at both issuance and execute claim | Confirm | M5-02 |
@@ -590,12 +615,90 @@ an ADR is proposed.
 | Milestone | Architecture pieces that become real |
 | --- | --- |
 | M0 | Compose (PostgreSQL, Redis, Redpanda), `apps/api` health and readiness, settings, logging, problem+json, Alembic baseline with migration and application roles, import-linter contracts for existing packages |
-| M1 | `domain` (IDs, errors), `identity`, `audit`, `application`, `infrastructure` repositories; agent authentication; tenant scoping |
+| M1 | `domain` (`ActorType`), `identity`, `audit`, `application`, `infrastructure` repositories, credential keyring, JWT verifier; agent and human authentication; tenant scoping; admin CLI (§15) |
 | M2 | `policy`, `Money`, purchase state machine, idempotency, request path without reservation, janitor job for idempotency retention |
 | M3 | `spending`, bucket lock and reservation in the request path, reservation expiry, lock order |
-| M4 | `approvals`, human authentication, approval path, request expiry |
+| M4 | `approvals`, approver role checks on the M1 human authentication, approval path, request expiry |
 | M5 | `authorization`, `execution`, grant issuance, execute claim, execution worker, merchant simulator, stale-execution sweep |
 | M6 | `events`, outbox publisher, consumer base, inbox, DLQ, Redis rate limiting, OpenTelemetry and metrics |
 | M7 | `apps/web` |
 | M8 | `agent_runtime`, `apps/agent-demo`, trust boundary for the LLM; webhooks only if M8-05 says yes |
 | M9 | Hosted topology (EC2, Compose, Caddy TLS, SSM secrets) |
+
+---
+
+## 15. Identity (M1)
+
+**Built in:** M1. Tables, constraints, hashing, and every transaction boundary are specified
+in `docs/DATA_MODEL.md`; the HTTP contract is `docs/API_SPEC.md`. ADRs: 014, 015, 016, 035,
+056–059 (accepted), 060–064.
+
+### 15.1 Authentication of one request
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Caller
+  participant MW as API middleware
+  participant D as Auth dependency (apps/api)
+  participant UC as authenticate_agent / authenticate_human (application)
+  participant V as JWT verifier (infrastructure)
+  participant DB as PostgreSQL
+  C->>MW: request + Authorization header
+  MW->>MW: route exists? body size <= 64 KiB (M1-11), before the body is read
+  MW->>D: all Authorization header values
+  D->>UC: header values, correlation ID, method, path, client address
+  UC->>UC: classify bearer (identity, pure): none / malformed / agp_ / other
+  alt agp_ credential
+    UC->>UC: parse agp_<credential_id>_<secret> (fixed offsets)
+    UC->>DB: BEGIN; SELECT credential JOIN agent WHERE credential.id = :id (no lock)
+    UC->>UC: HMAC-SHA-256 with the row's pepper; compare_digest; then revoked, then expired
+    alt success
+      UC->>DB: conditional last_used_at update (<= once per 60 s); re-hash if old pepper
+    else unknown / wrong secret
+      UC->>DB: INSERT security_events
+    else expired / revoked (possession proven)
+      UC->>DB: INSERT audit_events auth.rejected (credential's tenant)
+    end
+    UC->>DB: COMMIT
+  else JWT
+    UC->>V: verify (ES256 pinned, iss, aud, exp/nbf/iat, sub); no transaction open
+    alt verified
+      UC->>DB: BEGIN; SELECT principal LEFT JOIN membership BY (iss, sub); COMMIT
+    else rejected
+      UC->>DB: BEGIN; INSERT security_events; COMMIT
+    end
+  else missing or malformed header
+    UC->>DB: BEGIN; INSERT security_events; COMMIT (401 returned even if this fails)
+  end
+  UC-->>D: AgentPrincipal / HumanPrincipal, or rejection
+  D->>D: principal type, then role or scope (identity.check_access)
+  D-->>C: 401 / 403 problem+json, or continue to body validation and the use case
+```
+
+- Any database error while authenticating → `503 authentication_unavailable` (fail closed).
+- Rejections after authentication (R12–R18) are recorded by `record_rejection` in their own
+  transaction; agents and humans with a tenant go to `audit_events`, humans without one to
+  `security_events` (ADR-058).
+- The body is parsed only after authentication succeeds, so an unauthenticated caller learns
+  nothing about body validation (API_SPEC §1.6).
+
+### 15.2 Use cases and their transactions
+
+| Use case | Caller | Locks | Writes, committed together | DATA_MODEL |
+| --- | --- | --- | --- | --- |
+| Create tenant | Platform admin | — | tenant, `tenant.created` | §9.1 |
+| Register agent | Tenant admin | — | agent, first credential, `agent.created` | §9.2 |
+| Rotate credential | Tenant admin | agent → credential | old credential revoked, new credential, `agent.credential_rotated` | §9.3 |
+| Update agent | Tenant admin | agent | agent, `agent.updated` (if changed) | §9.4 |
+| Revoke agent | Tenant admin | agent → credential | agent, credential, `agent.revoked` | §9.5 |
+| Grant role (CLI) | Operator | principal → membership | principal (if new), membership, `membership.role_granted` | §9.10 |
+| Set platform admin (CLI) | Operator | principal | principal, `security_events` `platform_admin_granted` | §9.10 |
+
+### 15.3 Secrets held by the API process
+
+| Secret | Source | Never |
+| --- | --- | --- |
+| Credential pepper(s) | `AGENTPAY_CREDENTIAL_PEPPER*` settings; secret manager when hosted (M9) | Logged, stored in PostgreSQL, given a code default |
+| Human JWT verification key | Public key file (M1); Supabase JWKS (M9) | A private signing key: the API cannot mint human tokens |
+| Raw agent secrets | Generated per issue, returned once | Stored, logged, put in an idempotency record or an audit row |

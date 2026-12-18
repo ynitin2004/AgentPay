@@ -15,6 +15,7 @@ import pytest
 from psycopg import errors, sql
 from sqlalchemy import create_engine, text
 
+from agentpay.infrastructure.db.schema_revision import EXPECTED_SCHEMA_REVISION
 from agentpay.infrastructure.settings import APP_ROLE, MIGRATION_ROLE
 
 from .conftest import DATABASE, SCHEMA, PostgresInstance, role_attributes
@@ -90,18 +91,77 @@ def test_application_role_cannot_create_a_schema(app: psycopg.Connection) -> Non
     _denied(app, sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(_scratch())))
 
 
+def test_application_role_can_read_the_alembic_version_table(app: psycopg.Connection) -> None:
+    # ADR-071: /readyz reads the stored revision as agentpay_app.
+    rows = app.execute("SELECT version_num FROM public.alembic_version").fetchall()
+
+    assert rows == [(EXPECTED_SCHEMA_REVISION,)]
+
+
 @pytest.mark.parametrize(
     "statement",
     [
-        "SELECT version_num FROM public.alembic_version",
+        "INSERT INTO public.alembic_version (version_num) VALUES ('ffffffffffff')",
         "UPDATE public.alembic_version SET version_num = version_num",
         "DELETE FROM public.alembic_version",
+        "TRUNCATE public.alembic_version",
+        "SELECT version_num FROM public.alembic_version FOR UPDATE",
+        "ALTER TABLE public.alembic_version ADD COLUMN note text",
+        "DROP TABLE public.alembic_version",
     ],
 )
-def test_application_role_cannot_touch_the_alembic_version_table(
+def test_application_role_cannot_change_the_alembic_version_table(
     app: psycopg.Connection, statement: str
 ) -> None:
     _denied(app, statement)
+
+
+def test_application_role_holds_only_select_on_the_alembic_version_table(
+    migrator: psycopg.Connection,
+) -> None:
+    privileges = {
+        privilege
+        for privilege in (
+            "SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"
+        )
+        if migrator.execute(
+            "SELECT has_table_privilege(%s, 'public.alembic_version', %s)", (APP_ROLE, privilege)
+        ).fetchone()
+        == (True,)
+    }  # fmt: skip
+    grant_option = migrator.execute(
+        "SELECT has_table_privilege(%s, 'public.alembic_version', 'SELECT WITH GRANT OPTION')",
+        (APP_ROLE,),
+    ).fetchone()
+
+    assert privileges == {"SELECT"}
+    assert grant_option == (False,)
+
+
+def _app_can_read_the_version_table(postgres: PostgresInstance, database: str) -> bool:
+    with postgres.connect_app(database) as connection:
+        try:
+            connection.execute("SELECT version_num FROM public.alembic_version").fetchall()
+        except errors.InsufficientPrivilege:
+            return False
+    return True
+
+
+def test_the_version_table_grant_exists_only_from_its_revision_on(
+    postgres: PostgresInstance, fresh_database: str
+) -> None:
+    db = fresh_database
+    previous = "4f0ffc4a5b5a"
+
+    for arguments, readable in (
+        (("upgrade", previous), False),
+        (("upgrade", "head"), True),
+        (("downgrade", previous), False),
+        (("upgrade", "head"), True),
+    ):
+        result = postgres.alembic(*arguments, database=db)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert _app_can_read_the_version_table(postgres, db) is readable, arguments
 
 
 def test_application_role_cannot_create_a_function_in_the_app_schema(

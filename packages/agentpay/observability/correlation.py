@@ -10,7 +10,10 @@ CORRELATION_ID_HEADER = "X-Correlation-ID"
 
 # Caller-supplied IDs are untrusted and end up in logs, so only a conservative token shape
 # is accepted; anything else is replaced rather than sanitised.
-_ACCEPTED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
+_ACCEPTED_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", re.ASCII)
+# ADR-069: an ID containing the agent-credential prefix in any letter case is replaced, so a
+# credential sent in the wrong header is never echoed, logged, or stored on a row.
+_CREDENTIAL_MARKER = "agp_"
 
 _current: ContextVar[str | None] = ContextVar("agentpay_correlation_id", default=None)
 
@@ -20,7 +23,13 @@ def new_correlation_id() -> str:
 
 
 def accept_or_generate(candidate: str | None) -> str:
-    if candidate is not None and _ACCEPTED_ID.fullmatch(candidate):
+    """The caller's ID if it is acceptable, otherwise a new UUID. A refused value is never
+    logged (it may be a credential)."""
+    if (
+        candidate is not None
+        and _ACCEPTED_ID.fullmatch(candidate)
+        and _CREDENTIAL_MARKER not in candidate.lower()
+    ):
         return candidate
     return new_correlation_id()
 

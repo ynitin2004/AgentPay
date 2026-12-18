@@ -1,1 +1,1 @@
-"""Structured logging and correlation IDs."""
+"""Structured logging, correlation IDs, and metrics."""

@@ -1,0 +1,9 @@
+# Exact gitleaks findings that are synthetic test fixtures, not secrets (ADR-077).
+# Each line pins one commit, file, rule and line; nothing else is ignored. Values are fake:
+# made-up agp_/grt_ strings and base64 of placeholder text used to prove redaction works.
+5dcca6fefab0cceb67fc856bf5f970f3518fbc26:tests/unit/test_request_origin.py:generic-api-key:107
+acc6a4917a53e92d992454a09b626e60ce2a0b32:tests/unit/test_log_scrubbing_robustness.py:generic-api-key:25
+a949bd7ae9b97f7838f580442118457950237211:tests/unit/test_logging.py:generic-api-key:287
+a949bd7ae9b97f7838f580442118457950237211:tests/unit/test_logging.py:generic-api-key:299
+9c5d5f89b4ea107186105eaf9a2f0a07e4b45824:tests/unit/test_logging.py:generic-api-key:287
+9c5d5f89b4ea107186105eaf9a2f0a07e4b45824:tests/unit/test_logging.py:generic-api-key:299

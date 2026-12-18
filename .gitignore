@@ -4,6 +4,8 @@
 !.env.example
 *.pem
 *.key
+# Local-only material such as scripts/dev_jwt.py keys
+.local/
 
 # Python
 __pycache__/

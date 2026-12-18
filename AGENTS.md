@@ -30,7 +30,11 @@ Never add real payment rails, bank or card APIs, wallets, PAN/CVV, or money move
 6. Report only what was run. Never say a test, benchmark, deployment, or security
    control passed unless you executed it in this session; quote the command and the counts.
 7. Docs, migrations, tests, and diagrams change in the same PR as the behavior they describe.
-8. Commit or push only when the user asks.
+8. The coordinator makes local checkpoint commits on the current feature branch after each
+   QA-verified task (user approval, 2026-12-17). Pushing, merging, or committing to `main`
+   happens only when the user asks. Subagents never commit.
+9. Never open an existing file for writing from a helper script. Edit files with the editing tools,
+   and copy a file before any scripted rewrite: uncommitted work has been lost this way once.
 
 ## Architecture boundaries
 

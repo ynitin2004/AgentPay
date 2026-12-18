@@ -1,0 +1,467 @@
+"""In-memory Unit of Work and repositories for the identity use cases.
+
+They honour the protocols' contracts, including the error behaviour the SQL repositories get
+from database constraints (DATA_MODEL §12): a case-insensitive name clash raises
+``AgentNameConflictError`` or ``TenantNameConflictError``; a second current credential or a
+reused ``replaces_credential_id`` raises ``CredentialRotationConflictError``; a duplicate
+hash raises ``CredentialHashCollisionError``. Work is applied to a copy and published only on
+``commit``, so a use case that raises leaves the store unchanged, as a rolled-back transaction
+would.
+Row locks are not modelled: these tests are single-threaded, and the lock behaviour is proved
+against PostgreSQL in tests/integration/test_credentials.py.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from types import TracebackType
+from typing import Self
+
+from agentpay.application.errors import (
+    AgentNameConflictError,
+    CredentialHashCollisionError,
+    CredentialRotationConflictError,
+    TenantNameConflictError,
+)
+from agentpay.application.repositories import (
+    AgentRow,
+    CredentialRow,
+    HumanAuthorityRow,
+    HumanPrincipalRow,
+    TenantMembershipRow,
+    TenantRow,
+)
+from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.identity.agents import AgentStatus
+from agentpay.identity.credentials import RevocationReason, StoredCredential
+from agentpay.identity.principals import Role
+from agentpay.identity.tenants import TenantStatus
+
+
+def _is_current(row: CredentialRow) -> bool:
+    return row.revocation_reason is not RevocationReason.ROTATED
+
+
+@dataclass(frozen=True)
+class MembershipRow:
+    """A principal's ``tenant_memberships`` row, keyed by ``human_principal_id`` (one per human)."""
+
+    tenant_id: uuid.UUID
+    tenant_admin: bool
+    approver: bool
+    id: uuid.UUID = field(default_factory=uuid.uuid4)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+
+@dataclass
+class IdentityState:
+    agents: dict[uuid.UUID, AgentRow] = field(default_factory=dict)
+    credentials: dict[uuid.UUID, CredentialRow] = field(default_factory=dict)
+    audit: list[AuditRecord] = field(default_factory=list)
+    security_events: list[SecurityEventRecord] = field(default_factory=list)
+    human_principals: dict[uuid.UUID, HumanPrincipalRow] = field(default_factory=dict)
+    memberships: dict[uuid.UUID, MembershipRow] = field(default_factory=dict)
+    tenants: dict[uuid.UUID, TenantRow] = field(default_factory=dict)
+
+    def seed_tenant(self, tenant_id: uuid.UUID) -> None:
+        """Add an ``ACTIVE`` tenant with a name unique to its ID, for tests that need only
+        the row to exist."""
+        self.tenants[tenant_id] = TenantRow(
+            id=tenant_id,
+            name=f"tenant-{tenant_id}",
+            status=TenantStatus.ACTIVE,
+            created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        )
+
+    def copy(self) -> IdentityState:
+        return IdentityState(
+            dict(self.agents),
+            dict(self.credentials),
+            list(self.audit),
+            list(self.security_events),
+            dict(self.human_principals),
+            dict(self.memberships),
+            dict(self.tenants),
+        )
+
+
+@dataclass
+class IdentityStore:
+    state: IdentityState = field(default_factory=IdentityState)
+    commits: int = 0
+    units_opened: int = 0
+    credential_writes: list[str] = field(default_factory=list)
+    """Authentication-path calls in order (``lock_for_use``, ``record_use``, ``rehash``)."""
+
+    def factory(self) -> FakeUnitOfWork:
+        return FakeUnitOfWork(self)
+
+
+class FakeTenants:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, tenant: TenantRow) -> None:
+        if any(other.name.lower() == tenant.name.lower() for other in self._s.tenants.values()):
+            raise TenantNameConflictError()
+        self._s.tenants[tenant.id] = tenant
+
+    def exists(self, tenant_id: uuid.UUID) -> bool:
+        return tenant_id in self._s.tenants
+
+
+class FakeAgents:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def _check_name(self, row: AgentRow) -> None:
+        for other in self._s.agents.values():
+            if (
+                other.id != row.id
+                and other.tenant_id == row.tenant_id
+                and other.name.lower() == row.name.lower()
+            ):
+                raise AgentNameConflictError()
+
+    def add(self, agent: AgentRow) -> None:
+        self._check_name(agent)
+        self._s.agents[agent.id] = agent
+
+    def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        row = self._s.agents.get(agent_id)
+        return row if row is not None and row.tenant_id == tenant_id else None
+
+    def update(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        *,
+        expected_status: AgentStatus,
+        name: str,
+        status: AgentStatus,
+        updated_at: datetime,
+    ) -> bool:
+        row = self.lock(tenant_id, agent_id)
+        if row is None or row.status is not expected_status:
+            return False
+        new = dataclasses.replace(row, name=name, status=status, updated_at=updated_at)
+        self._check_name(new)
+        self._s.agents[agent_id] = new
+        return True
+
+    def revoke(self, tenant_id: uuid.UUID, agent_id: uuid.UUID, now: datetime) -> bool:
+        row = self.lock(tenant_id, agent_id)
+        if row is None or row.status is AgentStatus.REVOKED:
+            return False
+        self._s.agents[agent_id] = dataclasses.replace(
+            row, status=AgentStatus.REVOKED, revoked_at=now, updated_at=now
+        )
+        return True
+
+    def _current(self, agent: AgentRow) -> CredentialRow:
+        (current,) = [
+            c for c in self._s.credentials.values() if c.agent_id == agent.id and _is_current(c)
+        ]
+        return current
+
+    def get_with_current_credential(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID
+    ) -> tuple[AgentRow, CredentialRow] | None:
+        row = self.lock(tenant_id, agent_id)
+        return None if row is None else (row, self._current(row))
+
+    def list_with_current_credential(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        status: AgentStatus | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[tuple[AgentRow, CredentialRow]]:
+        rows = [
+            a
+            for a in self._s.agents.values()
+            if a.tenant_id == tenant_id
+            and (status is None or a.status is status)
+            and (after is None or (a.created_at, a.id) < after)
+        ]
+        rows.sort(key=lambda a: (a.created_at, a.id), reverse=True)
+        return [(a, self._current(a)) for a in rows[:limit]]
+
+
+class FakeCredentials:
+    def __init__(self, state: IdentityState, writes: list[str]) -> None:
+        self._s = state
+        self._writes = writes
+        self._locked_for_use: set[uuid.UUID] = set()
+
+    def add(self, credential: CredentialRow) -> None:
+        for other in self._s.credentials.values():
+            if other.credential_hash == credential.credential_hash:
+                raise CredentialHashCollisionError()
+            if other.agent_id == credential.agent_id and _is_current(other):
+                raise CredentialRotationConflictError()
+            if (
+                credential.replaces_credential_id is not None
+                and other.replaces_credential_id == credential.replaces_credential_id
+            ):
+                raise CredentialRotationConflictError()
+        self._s.credentials[credential.id] = credential
+
+    def _of_agent(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> list[CredentialRow]:
+        return [
+            c
+            for c in self._s.credentials.values()
+            if c.tenant_id == tenant_id and c.agent_id == agent_id
+        ]
+
+    def lock_current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> CredentialRow | None:
+        current = [c for c in self._of_agent(tenant_id, agent_id) if _is_current(c)]
+        return current[0] if current else None
+
+    def lock_unrevoked(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> list[CredentialRow]:
+        return [c for c in self._of_agent(tenant_id, agent_id) if c.revoked_at is None]
+
+    def revoke_rotated(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, credential_id: uuid.UUID, now: datetime
+    ) -> bool:
+        row = self._s.credentials.get(credential_id)
+        if row is None or row.tenant_id != tenant_id or row.agent_id != agent_id:
+            return False
+        if row.revoked_at is not None:
+            return False
+        self._s.credentials[credential_id] = dataclasses.replace(
+            row, revoked_at=now, revocation_reason=RevocationReason.ROTATED
+        )
+        return True
+
+    def revoke_for_agent(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, now: datetime
+    ) -> list[uuid.UUID]:
+        revoked = []
+        for row in self.lock_unrevoked(tenant_id, agent_id):
+            self._s.credentials[row.id] = dataclasses.replace(
+                row, revoked_at=now, revocation_reason=RevocationReason.AGENT_REVOKED
+            )
+            revoked.append(row.id)
+        return revoked
+
+    def find_for_authentication(self, credential_id: uuid.UUID) -> StoredCredential | None:
+        row = self._s.credentials.get(credential_id)
+        if row is None:
+            return None
+        agent = self._s.agents[row.agent_id]
+        return StoredCredential(
+            credential_id=row.id,
+            tenant_id=row.tenant_id,
+            agent_id=row.agent_id,
+            credential_hash=row.credential_hash,
+            hash_key_id=row.hash_key_id,
+            scopes=row.scopes,
+            created_at=row.created_at,
+            expires_at=row.expires_at,
+            revoked_at=row.revoked_at,
+            revocation_reason=row.revocation_reason,
+            last_used_at=row.last_used_at,
+            agent_name=agent.name,
+            agent_status=agent.status,
+        )
+
+    def lock_for_use(self, credential_id: uuid.UUID) -> bool:
+        self._writes.append("lock_for_use")
+        row = self._s.credentials.get(credential_id)
+        if row is None or row.revoked_at is not None:
+            return False
+        self._locked_for_use.add(credential_id)
+        return True
+
+    def record_use(self, credential_id: uuid.UUID, now: datetime) -> bool:
+        self._writes.append("record_use")
+        row = self._s.credentials.get(credential_id)
+        if row is None or row.revoked_at is not None:
+            return False
+        if row.last_used_at is not None and row.last_used_at >= now - timedelta(seconds=60):
+            return False
+        self._s.credentials[credential_id] = dataclasses.replace(row, last_used_at=now)
+        return True
+
+    def rehash(
+        self,
+        credential_id: uuid.UUID,
+        *,
+        old_key_id: str,
+        new_hash: bytes,
+        new_key_id: str,
+        used_at: datetime,
+    ) -> bool:
+        self._writes.append("rehash")
+        if credential_id not in self._locked_for_use:
+            raise AssertionError("rehash without lock_for_use in the same unit of work")
+        row = self._s.credentials.get(credential_id)
+        if row is None or row.revoked_at is not None:
+            return False
+        rehash_now = row.hash_key_id == old_key_id
+        use_due = row.last_used_at is None or row.last_used_at < used_at - timedelta(seconds=60)
+        if not (rehash_now or use_due):
+            return False
+        self._s.credentials[credential_id] = dataclasses.replace(
+            row,
+            credential_hash=new_hash if rehash_now else row.credential_hash,
+            hash_key_id=new_key_id if rehash_now else row.hash_key_id,
+            last_used_at=used_at if use_due else row.last_used_at,
+        )
+        return True
+
+
+class FakeAuditEvents:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, record: AuditRecord) -> None:
+        self._s.audit.append(record)
+
+
+class FakeSecurityEvents:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, record: SecurityEventRecord) -> None:
+        self._s.security_events.append(record)
+
+
+class FakeHumanPrincipals:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def find_for_authentication(self, issuer: str, subject: str) -> HumanAuthorityRow | None:
+        for row in self._s.human_principals.values():
+            if row.issuer == issuer and row.subject == subject:
+                membership = self._s.memberships.get(row.id)
+                return HumanAuthorityRow(
+                    human_principal_id=row.id,
+                    platform_admin=row.platform_admin,
+                    tenant_id=None if membership is None else membership.tenant_id,
+                    tenant_admin=membership is not None and membership.tenant_admin,
+                    approver=membership is not None and membership.approver,
+                )
+        return None
+
+    def add_if_absent(self, principal: HumanPrincipalRow) -> None:
+        for row in self._s.human_principals.values():
+            if row.issuer == principal.issuer and row.subject == principal.subject:
+                return
+        self._s.human_principals[principal.id] = principal
+
+    def lock(self, issuer: str, subject: str) -> HumanPrincipalRow | None:
+        for row in self._s.human_principals.values():
+            if row.issuer == issuer and row.subject == subject:
+                return row
+        return None
+
+    def set_platform_admin(
+        self, human_principal_id: uuid.UUID, platform_admin: bool, now: datetime
+    ) -> bool:
+        row = self._s.human_principals.get(human_principal_id)
+        if row is None or row.platform_admin is platform_admin:
+            return False
+        self._s.human_principals[human_principal_id] = dataclasses.replace(
+            row, platform_admin=platform_admin, updated_at=now
+        )
+        return True
+
+
+def _membership_view(principal_id: uuid.UUID, row: MembershipRow) -> TenantMembershipRow:
+    assert row.created_at is not None and row.updated_at is not None
+    return TenantMembershipRow(
+        id=row.id,
+        tenant_id=row.tenant_id,
+        human_principal_id=principal_id,
+        tenant_admin=row.tenant_admin,
+        approver=row.approver,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+class FakeTenantMemberships:
+    """Mirrors the constraints the SQL insert meets: the tenant and principal foreign keys,
+    ``tenant_memberships_has_role``, and one membership per human (ID-8)."""
+
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add_if_absent(self, membership: TenantMembershipRow) -> bool:
+        if membership.tenant_id not in self._s.tenants:
+            raise AssertionError("tenant_memberships_tenant_fkey: no such tenant")
+        if membership.human_principal_id not in self._s.human_principals:
+            raise AssertionError("tenant_memberships_principal_fkey: no such principal")
+        if not (membership.tenant_admin or membership.approver):
+            raise AssertionError("tenant_memberships_has_role: a membership needs a role")
+        if membership.human_principal_id in self._s.memberships:
+            return False
+        self._s.memberships[membership.human_principal_id] = MembershipRow(
+            tenant_id=membership.tenant_id,
+            tenant_admin=membership.tenant_admin,
+            approver=membership.approver,
+            id=membership.id,
+            created_at=membership.created_at,
+            updated_at=membership.updated_at,
+        )
+        return True
+
+    def lock_for_principal(self, human_principal_id: uuid.UUID) -> TenantMembershipRow | None:
+        row = self._s.memberships.get(human_principal_id)
+        return None if row is None else _membership_view(human_principal_id, row)
+
+    def grant(
+        self, tenant_id: uuid.UUID, membership_id: uuid.UUID, role: Role, now: datetime
+    ) -> bool:
+        for principal_id, row in self._s.memberships.items():
+            if row.id != membership_id or row.tenant_id != tenant_id:
+                continue
+            if role is Role.TENANT_ADMIN and not row.tenant_admin:
+                new = dataclasses.replace(row, tenant_admin=True, updated_at=now)
+            elif role is Role.APPROVER and not row.approver:
+                new = dataclasses.replace(row, approver=True, updated_at=now)
+            else:
+                return False
+            self._s.memberships[principal_id] = new
+            return True
+        return False
+
+
+class FakeUnitOfWork:
+    def __init__(self, store: IdentityStore) -> None:
+        self._store = store
+        self._work = store.state.copy()
+        self.tenants = FakeTenants(self._work)
+        self.agents = FakeAgents(self._work)
+        self.credentials = FakeCredentials(self._work, store.credential_writes)
+        self.human_principals = FakeHumanPrincipals(self._work)
+        self.tenant_memberships = FakeTenantMemberships(self._work)
+        self.audit_events = FakeAuditEvents(self._work)
+        self.security_events = FakeSecurityEvents(self._work)
+        self._committed = False
+
+    def __enter__(self) -> Self:
+        self._store.units_opened += 1
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        return None
+
+    def commit(self) -> None:
+        if self._committed:
+            raise RuntimeError("unit of work already committed")
+        self._committed = True
+        self._store.state = self._work
+        self._store.commits += 1

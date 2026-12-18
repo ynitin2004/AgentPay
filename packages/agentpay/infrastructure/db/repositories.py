@@ -1,0 +1,676 @@
+"""SQLAlchemy Core repositories for the identity and event tables (DATA_MODEL §3, §8, §9, §12).
+
+A violated constraint is mapped to an application error by its name, read from the driver's
+diagnostics, never from error text (DATA_MODEL §1 "Constraint names"). Anything not listed in
+``_*_CONFLICTS`` propagates unchanged: the domain should have rejected that input first.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from collections.abc import Mapping
+from datetime import datetime
+from typing import Any
+
+import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.exc import IntegrityError
+
+from agentpay.application.errors import (
+    AgentNameConflictError,
+    ApplicationError,
+    CredentialHashCollisionError,
+    CredentialRotationConflictError,
+    RevokedRowUpdateError,
+    TenantNameConflictError,
+)
+from agentpay.application.repositories import (
+    AgentRow,
+    AgentWithCredential,
+    CredentialRow,
+    HumanAuthorityRow,
+    HumanPrincipalRow,
+    TenantMembershipRow,
+    TenantRow,
+)
+from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.identity.agents import AgentStatus
+from agentpay.identity.credentials import (
+    LAST_USED_WRITE_INTERVAL,
+    RevocationReason,
+    StoredCredential,
+)
+from agentpay.identity.principals import Role
+from agentpay.identity.scopes import Scope
+from agentpay.infrastructure.db.tables import (
+    CURRENT_CREDENTIAL_PREDICATE,
+    agent_credentials,
+    agents,
+    audit_events,
+    human_principals,
+    security_events,
+    tenant_memberships,
+    tenants,
+)
+
+logger = logging.getLogger(__name__)
+
+_TENANT_CONFLICTS: Mapping[str, type[ApplicationError]] = {
+    "tenants_name_ci_key": TenantNameConflictError,
+}
+_AGENT_CONFLICTS: Mapping[str, type[ApplicationError]] = {
+    "agents_tenant_name_ci_key": AgentNameConflictError,
+    "agents_revoked_is_terminal": RevokedRowUpdateError,
+}
+_CREDENTIAL_CONFLICTS: Mapping[str, type[ApplicationError]] = {
+    "agent_credentials_one_current_per_agent": CredentialRotationConflictError,
+    "agent_credentials_replaces_key": CredentialRotationConflictError,
+    "agent_credentials_credential_hash_key": CredentialHashCollisionError,
+    "agent_credentials_revoked_is_terminal": RevokedRowUpdateError,
+}
+
+_ACTIVE_OR_SUSPENDED = (AgentStatus.ACTIVE.value, AgentStatus.SUSPENDED.value)
+# Repeated verbatim (unqualified: only agent_credentials has this column) so the planner can
+# match agent_credentials_one_current_per_agent (DATA_MODEL §3.3).
+_IS_CURRENT = sa.text(f"({CURRENT_CREDENTIAL_PREDICATE})")
+
+_c = agent_credentials.c
+_a = agents.c
+
+# Labelled columns for the agent-credential join, which shares column names across tables.
+_CREDENTIAL_COLUMNS = [column.label(f"c_{column.name}") for column in agent_credentials.c]
+_AGENT_COLUMNS = [column.label(f"a_{column.name}") for column in agents.c]
+_JOIN = agents.join(agent_credentials, sa.and_(_c.tenant_id == _a.tenant_id, _c.agent_id == _a.id))
+
+
+def _constraint_name(error: IntegrityError) -> str | None:
+    diagnostics = getattr(error.orig, "diag", None)
+    name = getattr(diagnostics, "constraint_name", None)
+    return name if isinstance(name, str) else None
+
+
+def _raise_mapped(error: IntegrityError, mapping: Mapping[str, type[ApplicationError]]) -> None:
+    name = _constraint_name(error)
+    mapped = mapping.get(name) if name is not None else None
+    if mapped is None:
+        return
+    if issubclass(mapped, CredentialHashCollisionError):
+        logger.critical("credential.hash_collision", extra={"constraint": name})
+    elif issubclass(mapped, RevokedRowUpdateError):
+        logger.error("identity.revoked_row_update", extra={"constraint": name})
+    raise mapped() from error
+
+
+def _agent_row(row: sa.RowMapping, prefix: str = "") -> AgentRow:
+    return AgentRow(
+        id=row[f"{prefix}id"],
+        tenant_id=row[f"{prefix}tenant_id"],
+        name=row[f"{prefix}name"],
+        status=AgentStatus(row[f"{prefix}status"]),
+        created_at=row[f"{prefix}created_at"],
+        updated_at=row[f"{prefix}updated_at"],
+        revoked_at=row[f"{prefix}revoked_at"],
+    )
+
+
+def _revocation_reason(value: str | None) -> RevocationReason | None:
+    return None if value is None else RevocationReason(value)
+
+
+def _credential_row(row: sa.RowMapping, prefix: str = "") -> CredentialRow:
+    return CredentialRow(
+        id=row[f"{prefix}id"],
+        tenant_id=row[f"{prefix}tenant_id"],
+        agent_id=row[f"{prefix}agent_id"],
+        credential_hash=bytes(row[f"{prefix}credential_hash"]),
+        hash_key_id=row[f"{prefix}hash_key_id"],
+        scopes=tuple(Scope(value) for value in row[f"{prefix}scopes"]),
+        replaces_credential_id=row[f"{prefix}replaces_credential_id"],
+        created_at=row[f"{prefix}created_at"],
+        expires_at=row[f"{prefix}expires_at"],
+        revoked_at=row[f"{prefix}revoked_at"],
+        revocation_reason=_revocation_reason(row[f"{prefix}revocation_reason"]),
+        last_used_at=row[f"{prefix}last_used_at"],
+    )
+
+
+def _agent_with_credential(row: sa.RowMapping) -> AgentWithCredential:
+    return _agent_row(row, "a_"), _credential_row(row, "c_")
+
+
+class SqlTenantRepository:
+    """Implements ``agentpay.application.repositories.TenantRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, tenant: TenantRow) -> None:
+        try:
+            self._connection.execute(
+                sa.insert(tenants).values(
+                    id=tenant.id,
+                    name=tenant.name,
+                    status=tenant.status.value,
+                    created_at=tenant.created_at,
+                )
+            )
+        except IntegrityError as error:
+            _raise_mapped(error, _TENANT_CONFLICTS)
+            raise
+
+    def exists(self, tenant_id: uuid.UUID) -> bool:
+        row = self._connection.execute(
+            sa.select(tenants.c.id).where(tenants.c.id == tenant_id)
+        ).one_or_none()
+        return row is not None
+
+
+class SqlAgentRepository:
+    """Implements ``agentpay.application.repositories.AgentRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, agent: AgentRow) -> None:
+        try:
+            self._connection.execute(
+                sa.insert(agents).values(
+                    id=agent.id,
+                    tenant_id=agent.tenant_id,
+                    name=agent.name,
+                    status=agent.status.value,
+                    created_at=agent.created_at,
+                    updated_at=agent.updated_at,
+                    revoked_at=agent.revoked_at,
+                )
+            )
+        except IntegrityError as error:
+            _raise_mapped(error, _AGENT_CONFLICTS)
+            raise
+
+    def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(agents)
+                .where(_a.id == agent_id, _a.tenant_id == tenant_id)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _agent_row(row)
+
+    def update(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        *,
+        expected_status: AgentStatus,
+        name: str,
+        status: AgentStatus,
+        updated_at: datetime,
+    ) -> bool:
+        statement = (
+            sa.update(agents)
+            .where(
+                _a.id == agent_id,
+                _a.tenant_id == tenant_id,
+                _a.status == expected_status.value,
+            )
+            .values(name=name, status=status.value, updated_at=updated_at)
+        )
+        try:
+            result = self._connection.execute(statement)
+        except IntegrityError as error:
+            _raise_mapped(error, _AGENT_CONFLICTS)
+            raise
+        return result.rowcount == 1
+
+    def revoke(self, tenant_id: uuid.UUID, agent_id: uuid.UUID, now: datetime) -> bool:
+        statement = (
+            sa.update(agents)
+            .where(
+                _a.id == agent_id,
+                _a.tenant_id == tenant_id,
+                _a.status.in_(_ACTIVE_OR_SUSPENDED),
+            )
+            .values(status=AgentStatus.REVOKED.value, revoked_at=now, updated_at=now)
+        )
+        try:
+            result = self._connection.execute(statement)
+        except IntegrityError as error:
+            _raise_mapped(error, _AGENT_CONFLICTS)
+            raise
+        return result.rowcount == 1
+
+    def _select_with_current_credential(self, tenant_id: uuid.UUID) -> sa.Select[Any]:
+        return (
+            sa.select(*_AGENT_COLUMNS, *_CREDENTIAL_COLUMNS)
+            .select_from(_JOIN)
+            .where(_a.tenant_id == tenant_id, _IS_CURRENT)
+        )
+
+    def get_with_current_credential(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID
+    ) -> AgentWithCredential | None:
+        row = (
+            self._connection.execute(
+                self._select_with_current_credential(tenant_id).where(_a.id == agent_id)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _agent_with_credential(row)
+
+    def list_with_current_credential(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        status: AgentStatus | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[AgentWithCredential]:
+        statement = self._select_with_current_credential(tenant_id)
+        if status is not None:
+            statement = statement.where(_a.status == status.value)
+        if after is not None:
+            after_created_at, after_id = after
+            statement = statement.where(
+                sa.tuple_(_a.created_at, _a.id)
+                < sa.tuple_(
+                    sa.literal(after_created_at, _a.created_at.type),
+                    sa.literal(after_id, _a.id.type),
+                )
+            )
+        statement = statement.order_by(_a.created_at.desc(), _a.id.desc()).limit(limit)
+        rows = self._connection.execute(statement).mappings().all()
+        return [_agent_with_credential(row) for row in rows]
+
+
+class SqlCredentialRepository:
+    """Implements ``agentpay.application.repositories.CredentialRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def _execute_update(self, statement: sa.Update) -> sa.CursorResult[Any]:
+        try:
+            return self._connection.execute(statement)
+        except IntegrityError as error:
+            _raise_mapped(error, _CREDENTIAL_CONFLICTS)
+            raise
+
+    def add(self, credential: CredentialRow) -> None:
+        statement = sa.insert(agent_credentials).values(
+            id=credential.id,
+            tenant_id=credential.tenant_id,
+            agent_id=credential.agent_id,
+            credential_hash=credential.credential_hash,
+            hash_key_id=credential.hash_key_id,
+            scopes=[scope.value for scope in credential.scopes],
+            replaces_credential_id=credential.replaces_credential_id,
+            created_at=credential.created_at,
+            expires_at=credential.expires_at,
+            revoked_at=credential.revoked_at,
+            revocation_reason=(
+                None if credential.revocation_reason is None else credential.revocation_reason.value
+            ),
+            last_used_at=credential.last_used_at,
+        )
+        try:
+            self._connection.execute(statement)
+        except IntegrityError as error:
+            _raise_mapped(error, _CREDENTIAL_CONFLICTS)
+            raise
+
+    def lock_current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> CredentialRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(agent_credentials)
+                .where(_c.tenant_id == tenant_id, _c.agent_id == agent_id, _IS_CURRENT)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _credential_row(row)
+
+    def lock_unrevoked(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> list[CredentialRow]:
+        rows = (
+            self._connection.execute(
+                sa.select(agent_credentials)
+                .where(_c.tenant_id == tenant_id, _c.agent_id == agent_id, _c.revoked_at.is_(None))
+                .order_by(_c.id)
+                .with_for_update()
+            )
+            .mappings()
+            .all()
+        )
+        return [_credential_row(row) for row in rows]
+
+    def revoke_rotated(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, credential_id: uuid.UUID, now: datetime
+    ) -> bool:
+        result = self._execute_update(
+            sa.update(agent_credentials)
+            .where(
+                _c.id == credential_id,
+                _c.tenant_id == tenant_id,
+                _c.agent_id == agent_id,
+                _c.revoked_at.is_(None),
+            )
+            .values(revoked_at=now, revocation_reason=RevocationReason.ROTATED.value)
+        )
+        return result.rowcount == 1
+
+    def revoke_for_agent(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, now: datetime
+    ) -> list[uuid.UUID]:
+        result = self._execute_update(
+            sa.update(agent_credentials)
+            .where(_c.tenant_id == tenant_id, _c.agent_id == agent_id, _c.revoked_at.is_(None))
+            .values(revoked_at=now, revocation_reason=RevocationReason.AGENT_REVOKED.value)
+            .returning(_c.id)
+        )
+        return sorted(result.scalars().all())
+
+    def find_for_authentication(self, credential_id: uuid.UUID) -> StoredCredential | None:
+        # Unscoped by design: this read is how the tenant is learned (DATA_MODEL §9.6).
+        row = (
+            self._connection.execute(
+                sa.select(
+                    *_CREDENTIAL_COLUMNS,
+                    _a.name.label("a_name"),
+                    _a.status.label("a_status"),
+                )
+                .select_from(_JOIN)
+                .where(_c.id == credential_id)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        credential = _credential_row(row, "c_")
+        return StoredCredential(
+            credential_id=credential.id,
+            tenant_id=credential.tenant_id,
+            agent_id=credential.agent_id,
+            credential_hash=credential.credential_hash,
+            hash_key_id=credential.hash_key_id,
+            scopes=credential.scopes,
+            created_at=credential.created_at,
+            expires_at=credential.expires_at,
+            revoked_at=credential.revoked_at,
+            revocation_reason=credential.revocation_reason,
+            last_used_at=credential.last_used_at,
+            agent_name=row["a_name"],
+            agent_status=AgentStatus(row["a_status"]),
+        )
+
+    def lock_for_use(self, credential_id: uuid.UUID) -> bool:
+        # FOR UPDATE, not FOR NO KEY UPDATE: the re-hash changes credential_hash, a unique key,
+        # so the UPDATE that follows needs no stronger lock than the one held here. A locking
+        # read leaves the row version's creator unchanged, so it does not make the UPDATE
+        # re-run the foreign-key checks (see ``rehash``).
+        row = self._connection.execute(
+            sa.select(_c.id)
+            .where(_c.id == credential_id, _c.revoked_at.is_(None))
+            .with_for_update()
+        ).one_or_none()
+        return row is not None
+
+    def record_use(self, credential_id: uuid.UUID, now: datetime) -> bool:
+        threshold = now - LAST_USED_WRITE_INTERVAL
+        result = self._execute_update(
+            sa.update(agent_credentials)
+            .where(
+                _c.id == credential_id,
+                _c.revoked_at.is_(None),
+                sa.or_(_c.last_used_at.is_(None), _c.last_used_at < threshold),
+            )
+            .values(last_used_at=now)
+        )
+        return result.rowcount == 1
+
+    def rehash(
+        self,
+        credential_id: uuid.UUID,
+        *,
+        old_key_id: str,
+        new_hash: bytes,
+        new_key_id: str,
+        used_at: datetime,
+    ) -> bool:
+        # One statement for both writes (QA-M1-04-3). A second UPDATE of a row version this
+        # transaction already wrote re-runs the foreign-key checks even though no key changed,
+        # and the check's FOR KEY SHARE on the agent row waits behind a rotation or revocation
+        # that holds the agent and is queued on this credential: a deadlock.
+        still_under_old_key = _c.hash_key_id == old_key_id
+        use_due = sa.or_(
+            _c.last_used_at.is_(None), _c.last_used_at < used_at - LAST_USED_WRITE_INTERVAL
+        )
+        result = self._execute_update(
+            sa.update(agent_credentials)
+            .where(
+                _c.id == credential_id,
+                _c.revoked_at.is_(None),
+                sa.or_(still_under_old_key, use_due),
+            )
+            .values(
+                credential_hash=sa.case(
+                    (still_under_old_key, sa.literal(new_hash, _c.credential_hash.type)),
+                    else_=_c.credential_hash,
+                ),
+                hash_key_id=sa.case(
+                    (still_under_old_key, sa.literal(new_key_id, _c.hash_key_id.type)),
+                    else_=_c.hash_key_id,
+                ),
+                last_used_at=sa.case(
+                    (use_due, sa.literal(used_at, _c.last_used_at.type)),
+                    else_=_c.last_used_at,
+                ),
+            )
+        )
+        return result.rowcount == 1
+
+
+_p = human_principals.c
+_m = tenant_memberships.c
+
+
+class SqlHumanPrincipalRepository:
+    """Implements ``agentpay.application.repositories.HumanPrincipalRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def find_for_authentication(self, issuer: str, subject: str) -> HumanAuthorityRow | None:
+        # Unscoped by design: this read is how a human's tenant is learned (DATA_MODEL §9.7).
+        # Served by human_principals_issuer_subject_key and the unique index on
+        # tenant_memberships.human_principal_id; at most one row, since a human has at most
+        # one membership in M1 (ID-8).
+        row = (
+            self._connection.execute(
+                sa.select(_p.id, _p.platform_admin, _m.tenant_id, _m.tenant_admin, _m.approver)
+                .select_from(
+                    human_principals.outerjoin(tenant_memberships, _m.human_principal_id == _p.id)
+                )
+                .where(_p.issuer == issuer, _p.subject == subject)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        has_membership = row["tenant_id"] is not None
+        return HumanAuthorityRow(
+            human_principal_id=row["id"],
+            platform_admin=row["platform_admin"],
+            tenant_id=row["tenant_id"],
+            tenant_admin=has_membership and bool(row["tenant_admin"]),
+            approver=has_membership and bool(row["approver"]),
+        )
+
+    def add_if_absent(self, principal: HumanPrincipalRow) -> None:
+        self._connection.execute(
+            pg_insert(human_principals)
+            .values(
+                id=principal.id,
+                issuer=principal.issuer,
+                subject=principal.subject,
+                platform_admin=principal.platform_admin,
+                created_at=principal.created_at,
+                updated_at=principal.updated_at,
+            )
+            .on_conflict_do_nothing(index_elements=[_p.issuer, _p.subject])
+        )
+
+    def lock(self, issuer: str, subject: str) -> HumanPrincipalRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(human_principals)
+                .where(_p.issuer == issuer, _p.subject == subject)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        return HumanPrincipalRow(
+            id=row["id"],
+            issuer=row["issuer"],
+            subject=row["subject"],
+            platform_admin=row["platform_admin"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def set_platform_admin(
+        self, human_principal_id: uuid.UUID, platform_admin: bool, now: datetime
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(human_principals)
+            .where(_p.id == human_principal_id, _p.platform_admin.is_not(platform_admin))
+            .values(platform_admin=platform_admin, updated_at=now)
+        )
+        return result.rowcount == 1
+
+
+_ROLE_COLUMNS = {Role.TENANT_ADMIN: _m.tenant_admin, Role.APPROVER: _m.approver}
+
+
+class SqlTenantMembershipRepository:
+    """Implements ``agentpay.application.repositories.TenantMembershipRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add_if_absent(self, membership: TenantMembershipRow) -> bool:
+        result = self._connection.execute(
+            pg_insert(tenant_memberships)
+            .values(
+                id=membership.id,
+                tenant_id=membership.tenant_id,
+                human_principal_id=membership.human_principal_id,
+                tenant_admin=membership.tenant_admin,
+                approver=membership.approver,
+                created_at=membership.created_at,
+                updated_at=membership.updated_at,
+            )
+            .on_conflict_do_nothing(index_elements=[_m.human_principal_id])
+            .returning(_m.id)
+        )
+        return result.one_or_none() is not None
+
+    def lock_for_principal(self, human_principal_id: uuid.UUID) -> TenantMembershipRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(tenant_memberships)
+                .where(_m.human_principal_id == human_principal_id)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        return TenantMembershipRow(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            human_principal_id=row["human_principal_id"],
+            tenant_admin=row["tenant_admin"],
+            approver=row["approver"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def grant(
+        self, tenant_id: uuid.UUID, membership_id: uuid.UUID, role: Role, now: datetime
+    ) -> bool:
+        flag = _ROLE_COLUMNS[role]
+        result = self._connection.execute(
+            sa.update(tenant_memberships)
+            .where(_m.id == membership_id, _m.tenant_id == tenant_id, flag.is_(False))
+            .values({flag: True, _m.updated_at: now})
+        )
+        return result.rowcount == 1
+
+
+class SqlAuditEventRepository:
+    """Implements ``agentpay.application.repositories.AuditEventRepository``. Insert only:
+    the application role has no UPDATE or DELETE on ``audit_events`` (ID-10)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, record: AuditRecord) -> None:
+        self._connection.execute(
+            sa.insert(audit_events).values(
+                id=record.id,
+                tenant_id=record.tenant_id,
+                created_at=record.created_at,
+                actor_type=record.actor.actor_type.value,
+                actor_id=record.actor.actor_id,
+                action=record.action.value,
+                resource_type=None if record.resource_type is None else record.resource_type.value,
+                resource_id=record.resource_id,
+                correlation_id=record.correlation_id,
+                metadata=dict(record.metadata),
+            )
+        )
+
+
+class SqlSecurityEventRepository:
+    """Implements ``agentpay.application.repositories.SecurityEventRepository``. Insert only:
+    the application role has no UPDATE or DELETE on ``security_events`` (ID-10).
+
+    The table has no foreign keys (DATA_MODEL §3.7), so the insert takes no ``FOR KEY SHARE``
+    lock on ``agents`` or ``agent_credentials`` and cannot reverse the identity lock order of
+    the authentication transaction (ADR-063). Only the columns of the record are written;
+    nothing else from the request reaches the row.
+    """
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, record: SecurityEventRecord) -> None:
+        self._connection.execute(
+            sa.insert(security_events).values(
+                id=record.id,
+                created_at=record.created_at,
+                reason=record.reason.value,
+                principal_type=(
+                    None if record.principal_type is None else record.principal_type.value
+                ),
+                credential_id=record.credential_id,
+                human_issuer=record.human_issuer,
+                human_subject=record.human_subject,
+                request_method=record.request_method,
+                request_path=record.request_path,
+                client_address=record.client_address,
+                correlation_id=record.correlation_id,
+            )
+        )
