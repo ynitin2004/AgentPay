@@ -493,7 +493,8 @@ def test_expired_list_filter_and_approve_past_the_deadline(world: World) -> None
 
     late = world.act("approve", request_id)
 
-    problem(late, 409, "purchase_request_not_pending")
+    body = problem(late, 409, "purchase_request_not_pending")
+    assert (body["status"], body["request_status"]) == (409, "EXPIRED")
     row = world.request_row(request_id)
     assert row["status"] == "EXPIRED"
     assert world.hold(request_id)["status"] == "EXPIRED"
@@ -501,7 +502,8 @@ def test_expired_list_filter_and_approve_past_the_deadline(world: World) -> None
     expired = world.client.get(f"{PURCHASES}?status=EXPIRED", headers=world.human(world.admin))
     assert [item["request_id"] for item in expired.json()["data"]] == [request_id]
     # The key was not consumed: the same key gets the then-current answer.
-    problem(world.act("approve", request_id), 409, "purchase_request_not_pending")
+    retried = problem(world.act("approve", request_id), 409, "purchase_request_not_pending")
+    assert (retried["status"], retried["request_status"]) == (409, "EXPIRED")
     world.reconciled()
 
 
@@ -585,12 +587,15 @@ def test_a_request_that_is_not_pending_is_409(world: World) -> None:
         for action in ("approve", "deny"):
             response = world.act(action, created["request_id"], key=f"{action}-{created['status']}")
             body = problem(response, 409, "purchase_request_not_pending")
-            assert body["status"] == 409
+            # ADR-112: the request's status in its own member; `status` stays the HTTP code.
+            assert (body["status"], body["request_status"]) == (409, created["status"])
+    assert {denied["status"], authorized["status"]} == {"DENIED", "APPROVED"}
     assert world.approvals() == []
     request_id = world.pending()["request_id"]
     assert world.act("deny", request_id, key="first").status_code == 200
-    problem(world.act("approve", request_id, key="second"), 409, "purchase_request_not_pending")
-    problem(world.act("deny", request_id, key="third"), 409, "purchase_request_not_pending")
+    for action, key in (("approve", "second"), ("deny", "third")):
+        body = problem(world.act(action, request_id, key=key), 409, "purchase_request_not_pending")
+        assert (body["status"], body["request_status"]) == (409, "DENIED")
     assert len(world.approvals()) == 1
     world.reconciled()
 

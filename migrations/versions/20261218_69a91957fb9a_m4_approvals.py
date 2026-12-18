@@ -218,18 +218,23 @@ ALTER TABLE agentpay.idempotency_records
   ALTER COLUMN agent_id SET NOT NULL
 """
 
-# AP-6, ADR-107, for every role including the table owner. Born DENIED, PENDING_APPROVAL or
-# APPROVED; a terminal row refuses every UPDATE; any other UPDATE is one of the four M4
-# transitions, so a same-status write or a write to another column of an open row is refused.
-# A NULL status passes here and is refused by NOT NULL. SECURITY INVOKER (DATA_MODEL §3.8).
+# AP-6, ADR-107, ADR-111, for every role including the table owner. Born only in its creation
+# pair (DENY, DENIED), (REQUIRE_HUMAN_APPROVAL, PENDING_APPROVAL) or (AUTHORIZE, APPROVED): only a
+# human approval may decide a REQUIRE_HUMAN_APPROVAL request. A terminal row refuses every
+# UPDATE; any other UPDATE is one of the four M4 transitions, so a same-status write or a write
+# to another column of an open row is refused. A NULL decision or status passes here and is
+# refused by NOT NULL. SECURITY INVOKER (DATA_MODEL §3.8).
 # M5 replaces the body (CREATE OR REPLACE) with its wider transition list.
 REOPEN_FUNCTION = """
 CREATE FUNCTION agentpay.forbid_purchase_request_reopen() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    IF NEW.status NOT IN ('DENIED', 'PENDING_APPROVAL', 'APPROVED') THEN
-      RAISE EXCEPTION 'purchase request % must not be created %', NEW.id, NEW.status
+    IF (NEW.decision, NEW.status) NOT IN (('DENY', 'DENIED'),
+                                          ('REQUIRE_HUMAN_APPROVAL', 'PENDING_APPROVAL'),
+                                          ('AUTHORIZE', 'APPROVED')) THEN
+      RAISE EXCEPTION 'purchase request % must not be created % %', NEW.id, NEW.decision,
+                      NEW.status
             USING ERRCODE = 'check_violation', CONSTRAINT = 'purchase_requests_created_status';
     END IF;
   ELSIF OLD.status IN ('DENIED', 'EXPIRED', 'SUCCEEDED', 'FAILED', 'CANCELLED') THEN

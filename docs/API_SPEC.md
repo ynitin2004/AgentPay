@@ -313,7 +313,7 @@ No other M3 error code. `DAILY_LIMIT_EXCEEDED` is a **reason code** (§13.3), no
 
 | Code | Status | When | Extensions |
 | --- | --- | --- | --- |
-| `purchase_request_not_pending` | 409 | Approve or deny on a request of the caller's tenant whose status is not `PENDING_APPROVAL` (already approved, denied, expired, or never pending), **or** that was `PENDING_APPROVAL` but past its `expires_at`, in which case the same transaction first moves it to `EXPIRED` and expires its reservation (§16.5). Nothing else changes; no approval is recorded; the key is not consumed | `status`: the request's status after the call (for example `"EXPIRED"`) |
+| `purchase_request_not_pending` | 409 | Approve or deny on a request of the caller's tenant whose status is not `PENDING_APPROVAL` (already approved, denied, expired, or never pending), **or** that was `PENDING_APPROVAL` but past its `expires_at`, in which case the same transaction first moves it to `EXPIRED` and expires its reservation (§16.5). Nothing else changes; no approval is recorded; the key is not consumed | `request_status`: the request's status after the call (for example `"EXPIRED"`); not `status`, which is the RFC 9457 member holding `409` (§2.1, ADR-112) |
 | `purchase_request_busy` | 503 | Approve or deny could not lock the agent row (approve only), the purchase request, its reservation or its budget bucket within the database lock timeout (another approve, deny or the expiry job holds it). Carries `Retry-After: 1`. Whole transaction rolled back: no state change, no approval, no audit row, key not consumed. `detail` is fixed | — |
 
 M2 codes reused by M4 endpoints: `idempotency_key_required`, `invalid_idempotency_key`,
@@ -1530,7 +1530,7 @@ says what was judged, against which version, and when (ADR-026).
 | Identity | Human with `approver` in the request's tenant. Any agent credential → `403 principal_type_not_allowed` (R12, audited), whatever its scopes — this includes an agent trying to approve its own request (plan §9 "self-approval by agent"). Human without `approver` → `403 insufficient_role` (R14). A request of another tenant, an unknown ID, or a non-UUID path → `404 not_found` (R17, §3.6). The `platform_admin` flag grants nothing here. One human may hold `tenant_admin` and `approver` (ADR-056). |
 | Request | Body optional: absent, or a JSON object whose only allowed member is `note`. With a body, `Content-Type: application/json` (`415` otherwise). Server-owned members (§1.4, for example `status`, `decision`, `tenant_id`, `approver_id`, `expires_at`) → `422 forbidden_field` (R18); any other member, including purchase fields such as `amount_minor` or `merchant_id`, → `422 validation_error`. |
 | Idempotency | `Idempotency-Key` **required** (§16.7). |
-| Preconditions | (1) `status = PENDING_APPROVAL`, else `409 purchase_request_not_pending` with `status`, nothing changes. (2) Not expired: `now < expires_at`; otherwise the expiry is applied in this transaction (§16.5) and the call returns `409 purchase_request_not_pending` with `status: "EXPIRED"`. Every pre-M4 request whose reservation is gone has a deadline in the past (DATA_MODEL §18.3 backfill), so it takes this branch. (3) A pending, unexpired request always has a `HELD` reservation (DATA_MODEL AP-9); if it does not, `500 internal_error`, nothing changes (fail closed, never an approval without a hold). |
+| Preconditions | (1) `status = PENDING_APPROVAL`, else `409 purchase_request_not_pending` with `request_status` (the request's current status), nothing changes. (2) Not expired: `now < expires_at`; otherwise the expiry is applied in this transaction (§16.5) and the call returns `409 purchase_request_not_pending` with `request_status: "EXPIRED"`. Every pre-M4 request whose reservation is gone has a deadline in the past (DATA_MODEL §18.3 backfill), so it takes this branch. (3) A pending, unexpired request always has a `HELD` reservation (DATA_MODEL AP-9); if it does not, `500 internal_error`, nothing changes (fail closed, never an approval without a hold). |
 | State effect | One transaction (§16.9). Re-evaluate against the current policy (§16.6). **Outcome `APPROVED`:** purchase `PENDING_APPROVAL → APPROVED`; reservation stays `HELD` with its `expires_at` unchanged; approval `APPROVE`/`APPROVED` recorded with `revalidation`; audit `approval.approved`. **Outcome `DENIED`** (re-evaluation `DENY`): purchase `PENDING_APPROVAL → DENIED`; reservation `HELD → RELEASED` and the bucket's reserved total drops by the amount, exactly once; approval `APPROVE`/`DENIED` recorded with the denying `revalidation`; audit `approval.revalidation_denied`. No grant is issued (M5) and no event is written (M6). |
 | Response `200` | The PurchaseRequest representation (§6.14) in its new state, with `approval` populated. The same status code for both outcomes: a re-evaluation denial is a decision, not a transport error (OQ-M4-10); the client acts on `status`. No `Location`. |
 | Never settable | Everything except `note`: §8 Human `approver` (M4). |
@@ -1584,7 +1584,7 @@ Errors: as §16.3.
   reservation (ADR-050; M3's janitor starts from the reservation, M4-02 redesigns its candidate
   and lock order); (b) an approve or deny call that locks a pending request past its deadline
   (§16.3 precondition 2), which commits the expiry and returns `409 purchase_request_not_pending`
-  with `status: "EXPIRED"`.
+  with `request_status: "EXPIRED"`.
 - **Correctness never depends on the job:** a due but unswept request is not in the queue
   (§16.1), cannot be approved or denied, and (M5) cannot get a grant; its hold keeps counting
   until swept, the conservative direction (as §17.8).
@@ -1627,7 +1627,7 @@ Rules:
 - **Hard denials are never overridable** (ADR-028, A15, ADR-093). No body field, role or note can
   turn a hard code or `DAILY_LIMIT_EXCEEDED` into `APPROVED`. A request created `DENIED` (any
   hard code, including a creation-time `DAILY_LIMIT_EXCEEDED`) is terminal, never in the queue,
-  and approve on it is `409 purchase_request_not_pending` with `status: "DENIED"`.
+  and approve on it is `409 purchase_request_not_pending` with `request_status: "DENIED"`.
 - An unchanged policy version is still re-evaluated: the agent's status and the policy's expiry
   can change without a new version.
 - The approval is bound to the request named in the path, whose merchant, amount and currency
@@ -1694,12 +1694,12 @@ recorded as in §3.5.
 All serialise on the purchase-request row lock:
 
 - **approve / approve:** one `200`; the other `409 purchase_request_not_pending` with the
-  winner's resulting `status`. One approval row.
+  winner's resulting status in `request_status`. One approval row.
 - **approve / deny:** the first to lock wins; the other gets `409 purchase_request_not_pending`.
   The reservation ends exactly one way (stays `HELD`, or `RELEASED` once); never both.
 - **deny / deny:** one `200`, one `409`.
-- **approve or deny / expiry job:** job first → `409 purchase_request_not_pending`, `status:
-  "EXPIRED"`; call first (before the deadline) → its outcome, and the job later expires an
+- **approve or deny / expiry job:** job first → `409 purchase_request_not_pending`,
+  `request_status: "EXPIRED"`; call first (before the deadline) → its outcome, and the job later expires an
   `APPROVED` request at its deadline.
 - **approve / policy `PUT`:** approve evaluates whichever version had committed when it read
   the current version, and records that version in `revalidation`.
@@ -1728,5 +1728,5 @@ OQ-M4-2 → ADR-100 (storage ADR-106); OQ-M4-3, 8, 11 → ADR-101 (mechanism ADR
 | OQ-M4-8 | Pre-M4 rows: `PENDING_APPROVAL`/`APPROVED` requests whose reservation the M3 janitor already expired, and M2-era requests with no reservation. | A one-time sweep (migration-time backfill of `expires_at` from the reservation, or `created_at` when there is none, then the normal expiry path) moves them to `EXPIRED`, actor `system`, audited. Until swept, approve/deny treat them as expired. M4-02 designs it. |
 | OQ-M4-9 | A revoked agent's pending request at approval: plan §5 checks status, but the catalogue has only `AGENT_SUSPENDED`. | New hard code `AGENT_REVOKED`, produced only by re-evaluation; approve → `DENIED`, hold released. |
 | OQ-M4-10 | Approve whose re-evaluation denies: `200` with `status: DENIED`, or a `409`? | `200` with the representation (`status: DENIED`, `approval.outcome: DENIED`, reason codes in `revalidation`). A decision is never an error (§2.2 M2 rule), the outcome is recorded and audited, and the stored `200` replays consistently. |
-| OQ-M4-11 | Approve or deny on a pending request past its deadline. | Apply the expiry in the same transaction and return `409 purchase_request_not_pending`, `status: "EXPIRED"`; a retry gets the same answer. Keeps "`200` ⇔ this call changed the request by the human's action". |
-| OQ-M4-12 | Values set by this spec without an ADR. | Accept: `note` optional on both actions, 1–500 code points, never shown to agents or copied to audit; queue ordered by `expires_at` then `request_id`, listing only unexpired pending requests; error codes `purchase_request_not_pending` (`409`, extension `status`) and `purchase_request_busy` (`503`, `Retry-After: 1`); audit actions `approval.approved`, `approval.revalidation_denied`, `approval.denied`, `purchase_request.expired`, `approval.idempotency_conflict`; at most one approval per purchase request. |
+| OQ-M4-11 | Approve or deny on a pending request past its deadline. | Apply the expiry in the same transaction and return `409 purchase_request_not_pending`, `request_status: "EXPIRED"`; a retry gets the same answer. Keeps "`200` ⇔ this call changed the request by the human's action". |
+| OQ-M4-12 | Values set by this spec without an ADR. | Accept: `note` optional on both actions, 1–500 code points, never shown to agents or copied to audit; queue ordered by `expires_at` then `request_id`, listing only unexpired pending requests; error codes `purchase_request_not_pending` (`409`, extension `request_status`, renamed from `status` by ADR-112) and `purchase_request_busy` (`503`, `Retry-After: 1`); audit actions `approval.approved`, `approval.revalidation_denied`, `approval.denied`, `purchase_request.expired`, `approval.idempotency_conflict`; at most one approval per purchase request. |

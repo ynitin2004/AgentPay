@@ -576,38 +576,8 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
             "revalidation_reason_codes": _literal("'[0:0]={MERCHANT_BLOCKED}'::text[]"),
         },
     ),
-    # purchase_requests (ADR-107): REQUIRE_HUMAN_APPROVAL may end in any M4 state, so only
-    # AUTHORIZE and DENY have pairs to refuse.
-    (
-        "purchase_requests",
-        "purchase_requests_decision_status",
-        {"decision": "AUTHORIZE", "reason_codes": ["WITHIN_POLICY"]},
-    ),
-    (
-        "purchase_requests",
-        "purchase_requests_decision_status",
-        {"decision": "AUTHORIZE", "status": "DENIED", "reason_codes": ["WITHIN_POLICY"]},
-    ),
-    (
-        "purchase_requests",
-        "purchase_requests_decision_status",
-        {
-            "decision": "DENY",
-            "status": "PENDING_APPROVAL",
-            "reason_codes": ["MERCHANT_BLOCKED"],
-            "expires_at": None,
-        },
-    ),
-    (
-        "purchase_requests",
-        "purchase_requests_decision_status",
-        {
-            "decision": "DENY",
-            "status": "APPROVED",
-            "reason_codes": ["MERCHANT_BLOCKED"],
-            "expires_at": None,
-        },
-    ),
+    # purchase_requests_decision_status (ADR-107) is shadowed on insert by the trigger's
+    # creation-pair rule (ADR-111): see test_the_decision_status_check_rejects_on_its_own.
     # AP-7.
     ("purchase_requests", "purchase_requests_expiry_presence", {"expires_at": None}),
     (
@@ -754,6 +724,46 @@ def test_the_status_list_rejects_on_its_own(migrator: psycopg.Connection) -> Non
         w.add(w.purchase(status="EXPIRED", updated_at=NOW + TTL))
 
 
+# The reason codes each decision is stored with (purchase_requests_decision_reasons).
+DECISION_REASONS = {
+    "DENY": ["MERCHANT_BLOCKED"],
+    "REQUIRE_HUMAN_APPROVAL": ["AMOUNT_ABOVE_APPROVAL_THRESHOLD"],
+    "AUTHORIZE": ["WITHIN_POLICY"],
+}
+CREATION_PAIRS = {
+    ("DENY", "DENIED"),
+    ("REQUIRE_HUMAN_APPROVAL", "PENDING_APPROVAL"),
+    ("AUTHORIZE", "APPROVED"),
+}
+
+
+def _decided(w: World, decision: str, status: str) -> Row:
+    return w.purchase(decision=decision, status=status, reason_codes=DECISION_REASONS[decision])
+
+
+def test_the_decision_status_check_rejects_on_its_own(migrator: psycopg.Connection) -> None:
+    # On insert the trigger refuses every pair but the three creation pairs first (ADR-111), and
+    # on update it refuses any decision change; prove the CHECK itself with the trigger out of the
+    # way: AUTHORIZE is never pending or denied, DENY is only DENIED, and REQUIRE_HUMAN_APPROVAL
+    # may hold a human outcome. The DDL is rolled back.
+    with migrator.transaction(force_rollback=True):
+        migrator.execute(
+            "ALTER TABLE agentpay.purchase_requests DISABLE TRIGGER purchase_requests_forbid_reopen"
+        )
+        w = _build_world(migrator)
+        for decision, status in [
+            ("AUTHORIZE", "PENDING_APPROVAL"),
+            ("AUTHORIZE", "DENIED"),
+            ("DENY", "PENDING_APPROVAL"),
+            ("DENY", "APPROVED"),
+        ]:
+            _insert_rejected(migrator, "purchase_requests", _decided(w, decision, status),
+                             "purchase_requests_decision_status")  # fmt: skip
+        for status in ("APPROVED", "DENIED"):
+            w.add(_decided(w, "REQUIRE_HUMAN_APPROVAL", status))
+        migrator.execute("SET CONSTRAINTS ALL IMMEDIATE")
+
+
 def _declared_checks(conn: psycopg.Connection, tables: list[str]) -> set[str]:
     return {
         str(r[0])
@@ -772,8 +782,12 @@ def test_every_m4_check_constraint_has_a_rejection_case(migrator: psycopg.Connec
     assert _declared_checks(migrator, ["approvals"]) == {
         c for c in cases if c.startswith("approvals_")
     }
-    # These two have their own tests above (an UPDATE, and the trigger out of the way).
-    own_tests = {"purchase_requests_expiry_not_early", "purchase_requests_status_valid"}
+    # These have their own tests (an UPDATE, and the trigger out of the way).
+    own_tests = {
+        "purchase_requests_expiry_not_early",
+        "purchase_requests_status_valid",
+        "purchase_requests_decision_status",
+    }
     assert M4_CHECKS_ON_EARLIER_TABLES - own_tests <= cases
     assert (
         _declared_checks(migrator, ["purchase_requests", "idempotency_records"])
@@ -1092,6 +1106,43 @@ def test_a_request_is_born_denied_pending_or_approved_for_the_owner_too(
     owner_world: World,
 ) -> None:
     _born_only(owner_world)
+
+
+# ADR-111: every (decision, born status) pair outside the three creation pairs, including the
+# ones purchase_requests_decision_status admits because a transition reaches them.
+NOT_CREATION_PAIRS = sorted(
+    (decision, status)
+    for decision in DECISION_REASONS
+    for status in ("DENIED", "PENDING_APPROVAL", "APPROVED")
+    if (decision, status) not in CREATION_PAIRS
+)
+
+
+def _born_in_creation_pair_only(w: World) -> None:
+    for decision, status in NOT_CREATION_PAIRS:
+        _insert_rejected(w.conn, "purchase_requests", _decided(w, decision, status),
+                         "purchase_requests_created_status")  # fmt: skip
+    # Nor born EXPIRED, even with every CHECK satisfied (updated_at at the deadline).
+    for decision in ("REQUIRE_HUMAN_APPROVAL", "AUTHORIZE"):
+        _insert_rejected(
+            w.conn,
+            "purchase_requests",
+            _decided(w, decision, "EXPIRED") | {"updated_at": NOW + TTL},
+            "purchase_requests_created_status",
+        )
+    for decision, status in sorted(CREATION_PAIRS):
+        w.add(_decided(w, decision, status))
+    w.conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
+
+
+def test_a_request_is_born_only_in_its_creation_pair(world: World) -> None:
+    _born_in_creation_pair_only(world)
+
+
+def test_a_request_is_born_only_in_its_creation_pair_for_the_owner_too(
+    owner_world: World,
+) -> None:
+    _born_in_creation_pair_only(owner_world)
 
 
 # (from-row builder, to-status): the four M4 transitions (DATA_MODEL §18.4).

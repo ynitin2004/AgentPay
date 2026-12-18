@@ -333,10 +333,6 @@ def test_a_request_is_born_only_in_its_decision_status(
 # inserted already APPROVED (or DENIED) with no approval row: the database no longer refuses what
 # M2's decision_status_m2 refused at birth. AP-6 says born DENIED/PENDING_APPROVAL/APPROVED, and the
 # product rule (AGENTS.md) is that only a human approval moves such a request to APPROVED.
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-M4-03-2: a REQUIRE_HUMAN_APPROVAL request can be born APPROVED or DENIED",
-)
 @pytest.mark.parametrize("status", ["APPROVED", "DENIED"])
 def test_a_request_needing_approval_is_never_born_decided(world: World, status: str) -> None:
     w = world
@@ -495,17 +491,18 @@ def test_the_app_can_never_update_expires_at(world: World) -> None:
 def test_an_authorised_request_can_expire_but_is_never_pending_or_denied(
     owner_world: World,
 ) -> None:
-    # As the owner, through the CHECK alone: born APPROVED, then the trigger is satisfied by the
-    # legal transition APPROVED -> EXPIRED; DENIED and PENDING are refused by the CHECK at birth.
+    # As the owner: born APPROVED, then the legal transition APPROVED -> EXPIRED. DENIED and
+    # PENDING are refused at birth by the trigger's creation-pair rule (ADR-111) before the
+    # decision_status CHECK is reached (test_m4_schema.py checks that CHECK on its own).
     w = owner_world
     request_id = w.add(w.purchase("AUTHORIZE"))
     assert _move(w.conn, request_id, "EXPIRED", DUE) == 1
     for status in ("DENIED", "PENDING_APPROVAL"):
         _refused(w.conn, lambda s=status: w.add(w.purchase("AUTHORIZE", status=s)),
-                 "purchase_requests_decision_status")  # fmt: skip
+                 "purchase_requests_created_status")  # fmt: skip
     for status in ("APPROVED", "PENDING_APPROVAL"):
         _refused(w.conn, lambda s=status: w.add(w.purchase("DENY", status=s)),
-                 "purchase_requests_decision_status")  # fmt: skip
+                 "purchase_requests_created_status")  # fmt: skip
 
 
 # ---- approvals (§18.3, AP-1..AP-5) ----------------------------------------------------------

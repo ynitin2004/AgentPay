@@ -399,16 +399,15 @@ def purchase_requests_router(
                 caller.tenant_id, caller.actor, request_id, origin, ResourceType.PURCHASE_REQUEST
             )
             raise not_found_problem(origin) from None
-        except PurchaseRequestNotPendingError:
-            # API_SPEC §2.2 names this code's extension `status`, which is also the RFC 9457
-            # member holding 409 (and §2.1: extensions never override standard members). Until
-            # the contract gives the request's status a member of its own, none is sent; the
-            # client reads it with GET /v1/purchase-requests/{request_id}.
+        except PurchaseRequestNotPendingError as not_pending:
+            # `request_status`, not `status`: RFC 9457 reserves `status` for the HTTP code
+            # (API_SPEC §2.1, §2.2; ADR-112).
             raise problem(
                 ProblemCode.PURCHASE_REQUEST_NOT_PENDING,
                 409,
                 "The purchase request is not pending approval.",
                 origin,
+                request_status=not_pending.status.value,
             ) from None
         except IdempotencyKeyConflictError:
             raise problem(
