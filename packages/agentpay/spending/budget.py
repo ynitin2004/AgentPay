@@ -5,6 +5,8 @@
 - **Admission.** A reservation fits iff ``committed + reserved + amount <= limit``, all in one
   currency (``Money`` refuses mixing). The limit is inclusive. A refusal yields
   ``DAILY_LIMIT_EXCEEDED``, which the caller stores as the sole reason of a ``DENY`` (ADR-093).
+- **Re-check at approve (B').** ``committed + reserved <= limit`` with the hold already counted
+  (DATA_MODEL §18.7); ``still_fits``.
 - **Expiry.** ``expires_at = now + ttl``, fixed at creation (ADR-094). The TTL bounds match the
   ``RESERVATION_TTL_SECONDS`` setting (DATA_MODEL §17.12).
 """
@@ -68,6 +70,25 @@ def check_reservation(
     if total <= limit.amount_minor:
         return _FITS
     return _EXCEEDED
+
+
+def still_fits(*, reserved: Money, committed: Money, limit: Money) -> bool:
+    """Budget re-check B' at approve (DATA_MODEL §18.7, ADR-102 (3)): ``committed + reserved
+    <= limit``, inclusive.
+
+    The request's own hold is already inside ``reserved``, so its amount is not added again;
+    ``limit`` is the *current* policy version's daily limit, which may have been lowered while
+    the request was pending. Raises ``MoneyError(CURRENCY_MISMATCH)`` if the three values are
+    not in one currency.
+    """
+    for name, value in (("reserved", reserved), ("committed", committed), ("limit", limit)):
+        if not isinstance(value, Money):
+            raise TypeError(f"{name} must be Money")
+    for value in (reserved, committed):
+        # compare() raises MoneyError(CURRENCY_MISMATCH); no FX (plan §2).
+        value.compare(limit)
+    # Plain ints, as check_reservation: the sum may exceed BIGINT_MAX and still be "does not fit".
+    return committed.amount_minor + reserved.amount_minor <= limit.amount_minor
 
 
 def expiry_for(now: datetime, ttl_seconds: int) -> datetime:

@@ -17,6 +17,7 @@ from agentpay.spending import (
     budget_period_for,
     check_reservation,
     expiry_for,
+    still_fits,
 )
 
 S = ReservationStatus
@@ -242,3 +243,53 @@ def test_ttl_must_be_int(ttl: object) -> None:
 def test_naive_datetime_refused_for_expiry() -> None:
     with pytest.raises(ValueError, match="timezone-aware"):
         expiry_for(datetime(2026, 12, 18, 12, 0), 3600)
+
+
+# --- B': re-check at approve (DATA_MODEL §18.7, ADR-102 (3)) --------------------------------
+
+
+def fits_now(reserved: int, committed: int, limit: int, ccy: str = "INR") -> bool:
+    return still_fits(
+        reserved=Money(reserved, ccy), committed=Money(committed, ccy), limit=Money(limit, ccy)
+    )
+
+
+@pytest.mark.parametrize(("limit", "fits"), [(999, False), (1000, True), (1001, True)])
+def test_still_fits_limit_is_inclusive_with_the_hold_already_counted(
+    limit: int, fits: bool
+) -> None:
+    # The pending request's 500 is inside reserved (500 + another 200); committed 300.
+    assert fits_now(700, 300, limit) is fits
+
+
+def test_still_fits_does_not_add_the_amount_again() -> None:
+    # At creation 300 + 200 + 500 <= 1000 admitted the hold; unchanged limit still fits.
+    assert check(200, 300, 500, 1000)
+    assert fits_now(200 + 500, 300, 1000)
+
+
+def test_still_fits_counts_both_counters() -> None:
+    assert not fits_now(1, 0, 0)
+    assert not fits_now(0, 1, 0)
+    assert fits_now(0, 0, 0)
+
+
+@pytest.mark.parametrize("field", ["reserved", "committed", "limit"])
+def test_still_fits_refuses_mixed_currencies(field: str) -> None:
+    values = {"reserved": inr(1), "committed": inr(1), "limit": inr(10)}
+    values[field] = Money(1, "USD")
+    with pytest.raises(MoneyError):
+        still_fits(**values)
+
+
+@pytest.mark.parametrize("field", ["reserved", "committed", "limit"])
+def test_still_fits_refuses_non_money(field: str) -> None:
+    values: dict[str, object] = {"reserved": inr(1), "committed": inr(1), "limit": inr(10)}
+    values[field] = 1
+    with pytest.raises(TypeError):
+        still_fits(**values)  # type: ignore[arg-type]
+
+
+@given(wire, wire, wire)
+def test_still_fits_iff_counters_within_limit(reserved: int, committed: int, limit: int) -> None:
+    assert fits_now(reserved, committed, limit) is (committed + reserved <= limit)
