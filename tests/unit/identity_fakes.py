@@ -35,6 +35,7 @@ from agentpay.application.repositories import (
     HumanAuthorityRow,
     HumanPrincipalRow,
     IdempotencyRecordRow,
+    LockedPurchaseRequest,
     PolicyVersionRow,
     PurchaseRequestRow,
     SpendingPolicyRow,
@@ -43,7 +44,7 @@ from agentpay.application.repositories import (
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
-from agentpay.domain.purchase import Decision, PurchaseStatus
+from agentpay.domain.purchase import Decision, PurchaseStatus, can_transition
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
@@ -126,6 +127,13 @@ class IdentityStore:
     """Budget-bucket ``lock`` calls, committed or not (a DENY by policy must take none)."""
     lock_timeouts: list[int] = field(default_factory=list)
     """Every ``set_lock_timeout`` argument, in order."""
+    locked_purchase_requests: set[uuid.UUID] = field(default_factory=set)
+    """Requests another transaction holds: ``lock(skip_locked=True)`` skips them."""
+    bucket_settle_failures: dict[tuple[uuid.UUID, uuid.UUID, str, date], BaseException] = field(
+        default_factory=dict
+    )
+    """Raised by ``settle`` on that ``(tenant, agent, currency, period)`` bucket while set (a
+    lock-wait timeout or another database error)."""
 
     def factory(self) -> FakeUnitOfWork:
         return FakeUnitOfWork(self)
@@ -563,10 +571,58 @@ class FakePolicyVersions:
 
 
 class FakePurchaseRequests:
-    """Insert only, as the database grants in M2 (PR-8)."""
+    """Insert, read, and from M4 the conditional expiry transition (DATA_MODEL §18.9 E1). Lock
+    waits are not modelled: ``lock`` without ``skip_locked`` on a held row fails the test."""
 
-    def __init__(self, state: IdentityState) -> None:
+    def __init__(self, state: IdentityState, store: IdentityStore) -> None:
         self._s = state
+        self._store = store
+
+    def lock(
+        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, skip_locked: bool
+    ) -> LockedPurchaseRequest | None:
+        if request_id in self._store.locked_purchase_requests:
+            if skip_locked:
+                return None
+            raise AssertionError("a lock wait is not modelled by the fakes")
+        row = self._s.purchase_requests.get(request_id)
+        if row is None or row.tenant_id != tenant_id:
+            return None
+        return LockedPurchaseRequest(
+            id=row.id,
+            tenant_id=row.tenant_id,
+            agent_id=row.agent_id,
+            status=row.status,
+            decision=row.decision,
+            merchant_id=row.merchant_id,
+            amount_minor=row.amount_minor,
+            currency=row.currency,
+            expires_at=row.expires_at,
+        )
+
+    def expire(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        from_status: PurchaseStatus,
+        now: datetime,
+    ) -> datetime | None:
+        row = self._s.purchase_requests.get(request_id)
+        if (
+            row is None
+            or row.tenant_id != tenant_id
+            or row.status is not from_status
+            or row.expires_at is None
+            or row.expires_at > now
+        ):
+            return None
+        if not can_transition(row.status, PurchaseStatus.EXPIRED):
+            raise AssertionError("purchase_requests_transition")
+        self._s.purchase_requests[request_id] = dataclasses.replace(
+            row, status=PurchaseStatus.EXPIRED, updated_at=max(row.updated_at, now)
+        )
+        return row.expires_at
 
     def add(self, request: PurchaseRequestRow) -> None:
         if request.id in self._s.purchase_requests:
@@ -718,6 +774,11 @@ class FakeBudgetBuckets:
         commit: bool,
         now: datetime,
     ) -> bool:
+        failure = self._store.bucket_settle_failures.get(
+            (tenant_id, agent_id, currency, budget_period)
+        )
+        if failure is not None:
+            raise failure
         row = self._find(tenant_id, agent_id, currency, budget_period)
         if row is None:
             return False
@@ -882,7 +943,7 @@ class FakeUnitOfWork:
         self.tenant_memberships = FakeTenantMemberships(self._work)
         self.spending_policies = FakeSpendingPolicies(self._work)
         self.policy_versions = FakePolicyVersions(self._work)
-        self.purchase_requests = FakePurchaseRequests(self._work)
+        self.purchase_requests = FakePurchaseRequests(self._work, store)
         self.idempotency_records = FakeIdempotencyRecords(self._work, store)
         self.budget_buckets = FakeBudgetBuckets(self._work, store)
         self.spending_reservations = FakeSpendingReservations(self._work)

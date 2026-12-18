@@ -426,8 +426,26 @@ class IdempotencyRecordRow:
         return f"IdempotencyRecordRow(id={self.id!s}, resource_id={self.resource_id!s})"
 
 
+@dataclass(frozen=True, slots=True)
+class LockedPurchaseRequest:
+    """The columns of a purchase request read under its row lock (DATA_MODEL §18.8 step 3,
+    §18.9). Never ``purpose``, ``description``, the snapshot or the hash."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    status: PurchaseStatus
+    decision: Decision
+    merchant_id: str
+    amount_minor: int
+    currency: str
+    expires_at: datetime | None
+    """``None`` exactly for ``DENY`` (AP-7)."""
+
+
 class PurchaseRequestRepository(Protocol):
-    """``purchase_requests``: insert and read only in M2 (no ``UPDATE`` grant, PR-8)."""
+    """``purchase_requests``: insert, read, row lock, and from M4 the legal status transitions
+    (``UPDATE`` of ``status, updated_at`` only, DATA_MODEL §18.4, §18.5). Never ``DELETE``."""
 
     def add(self, request: PurchaseRequestRow) -> None:
         """Insert. Every constraint violation propagates (``500``, DATA_MODEL §16.14): the use
@@ -453,6 +471,27 @@ class PurchaseRequestRepository(Protocol):
     ) -> list[PurchaseRequestView]:
         """``created_at`` then ``id`` descending, strictly after the ``(created_at, id)``
         position when given (API_SPEC §6.15). No policy snapshot."""
+        ...
+
+    def lock(
+        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, skip_locked: bool
+    ) -> LockedPurchaseRequest | None:
+        """``SELECT ... FOR UPDATE`` (``SKIP LOCKED`` when ``skip_locked``), position 6 of the
+        global lock order (DATA_MODEL §18.12). ``None`` when absent, or, with ``skip_locked``,
+        when another transaction holds the row."""
+        ...
+
+    def expire(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        from_status: PurchaseStatus,
+        now: datetime,
+    ) -> datetime | None:
+        """§18.9 E1: ``UPDATE ... SET status = 'EXPIRED', updated_at = GREATEST(updated_at,
+        now) WHERE tenant_id AND id AND status = from_status AND expires_at <= now RETURNING
+        expires_at``. The deadline of the row it changed, or ``None`` when it changed none."""
         ...
 
 

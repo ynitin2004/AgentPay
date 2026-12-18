@@ -24,6 +24,7 @@ class AuditAction(StrEnum):
     POLICY_VERSION_CREATED = "policy.version_created"
     PURCHASE_REQUEST_CREATED = "purchase_request.created"
     PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT = "purchase_request.idempotency_conflict"
+    PURCHASE_REQUEST_EXPIRED = "purchase_request.expired"
     RESERVATION_EXPIRED = "reservation.expired"
 
 
@@ -73,7 +74,13 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     ),
     # A SHA-256 of the key, never the key (ADR-084).
     AuditAction.PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT: frozenset({"idempotency_key_sha256"}),
-    # Written by the reservation janitor, actor system (DATA_MODEL §17.11, ADR-096).
+    # Written by the expiry operation (janitor or a past-deadline approve/deny), actor system
+    # (DATA_MODEL §18.11, ADR-096, ADR-109). reservation_id and reservation_status are null when
+    # the request has no reservation (an M2-era row).
+    AuditAction.PURCHASE_REQUEST_EXPIRED: frozenset(
+        {"from_status", "expires_at", "reservation_id", "reservation_status", "source"}
+    ),
+    # Written beside purchase_request.expired when the hold moved, actor system (§17.11).
     AuditAction.RESERVATION_EXPIRED: frozenset(
         {"purchase_request_id", "agent_id", "amount_minor", "currency", "budget_period"}
     ),

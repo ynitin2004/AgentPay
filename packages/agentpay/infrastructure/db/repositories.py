@@ -39,6 +39,7 @@ from agentpay.application.repositories import (
     HumanAuthorityRow,
     HumanPrincipalRow,
     IdempotencyRecordRow,
+    LockedPurchaseRequest,
     PolicyLimitRow,
     PolicyVersionRow,
     PurchaseRequestRow,
@@ -895,10 +896,10 @@ def _sqlstate(error: DBAPIError) -> str | None:
 
 
 class SqlPurchaseRequestRepository:
-    """Implements ``agentpay.application.repositories.PurchaseRequestRepository``. Insert only
-    so far: from M4 the application role may update ``status`` and ``updated_at`` through a
-    legal transition (DATA_MODEL §18.4, §18.5), and nothing here does yet; never ``DELETE``.
-    Every constraint violation propagates as a ``500`` (DATA_MODEL §16.14, §18.13)."""
+    """Implements ``agentpay.application.repositories.PurchaseRequestRepository``. From M4 the
+    application role may update ``status`` and ``updated_at`` through a legal transition
+    (DATA_MODEL §18.4, §18.5); never ``DELETE``. Every constraint or trigger violation
+    propagates as a ``500`` (DATA_MODEL §16.14, §18.13)."""
 
     def __init__(self, connection: sa.Connection) -> None:
         self._connection = connection
@@ -968,6 +969,68 @@ class SqlPurchaseRequestRepository:
             )
         statement = statement.order_by(_pr.created_at.desc(), _pr.id.desc()).limit(limit)
         return [_purchase_view(row) for row in self._connection.execute(statement).mappings()]
+
+    def lock(
+        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, skip_locked: bool
+    ) -> LockedPurchaseRequest | None:
+        # FOR UPDATE needs the UPDATE column grant on status, updated_at (§18.5). A lock-wait
+        # timeout (skip_locked=False) propagates; the caller decides what it means (§18.13).
+        statement = (
+            sa.select(
+                _pr.id,
+                _pr.tenant_id,
+                _pr.agent_id,
+                _pr.status,
+                _pr.decision,
+                _pr.merchant_id,
+                _pr.amount_minor,
+                _pr.currency,
+                _pr.expires_at,
+            )
+            .where(_pr.tenant_id == tenant_id, _pr.id == request_id)
+            .with_for_update(skip_locked=skip_locked)
+        )
+        row = self._connection.execute(statement).mappings().one_or_none()
+        if row is None:
+            return None
+        return LockedPurchaseRequest(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            agent_id=row["agent_id"],
+            status=PurchaseStatus(row["status"]),
+            decision=Decision(row["decision"]),
+            merchant_id=row["merchant_id"],
+            amount_minor=row["amount_minor"],
+            currency=row["currency"],
+            expires_at=row["expires_at"],
+        )
+
+    def expire(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        from_status: PurchaseStatus,
+        now: datetime,
+    ) -> datetime | None:
+        # §18.9 E1. The deadline guard repeats the caller's check in the statement itself, so
+        # purchase_requests_expiry_not_early (AP-8) can never be what stops an early expiry.
+        statement = (
+            sa.update(purchase_requests)
+            .where(
+                _pr.tenant_id == tenant_id,
+                _pr.id == request_id,
+                _pr.status == from_status.value,
+                _pr.expires_at <= now,
+            )
+            .values(
+                status=PurchaseStatus.EXPIRED.value,
+                updated_at=sa.func.greatest(_pr.updated_at, sa.literal(now, _pr.updated_at.type)),
+            )
+            .returning(_pr.expires_at)
+        )
+        row = self._connection.execute(statement).one_or_none()
+        return None if row is None else row.expires_at
 
 
 def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:

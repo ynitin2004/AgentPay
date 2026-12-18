@@ -57,7 +57,16 @@ def test_catalogue_matches_data_model() -> None:
         "policy.version_created",
         "purchase_request.created",
         "purchase_request.idempotency_conflict",
+        "purchase_request.expired",
         "reservation.expired",
+    }
+    # DATA_MODEL §18.11.
+    assert METADATA_KEYS[AuditAction.PURCHASE_REQUEST_EXPIRED] == {
+        "from_status",
+        "expires_at",
+        "reservation_id",
+        "reservation_status",
+        "source",
     }
     # DATA_MODEL §17.11.
     assert METADATA_KEYS[AuditAction.RESERVATION_EXPIRED] == {

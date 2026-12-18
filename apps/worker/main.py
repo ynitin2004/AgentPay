@@ -1,9 +1,11 @@
-"""Worker process entrypoint: the janitor loop (DATA_MODEL §16.11, §17.8; ADR-087).
+"""Worker process entrypoint: the janitor loop (DATA_MODEL §16.11, §17.8, §18.9; ADR-087,
+ADR-109).
 
 Connects as ``agentpay_app`` and, every ``AGENTPAY_JANITOR_INTERVAL_SECONDS``, runs one
-idempotency purge pass and then one reservation expiry pass. Each batch or reservation is its
-own short transaction and no network call happens inside one. SIGTERM and SIGINT stop the loop
-after the current batch or reservation.
+idempotency purge pass and then one expiry pass over due open purchase requests and their
+holds. Each batch or request is its own short transaction and no network call happens inside
+one. SIGTERM and SIGINT stop the loop after the current batch or request. The expiry pass keeps
+its M3 log names (``reservation_janitor.pass_*``).
 """
 
 from __future__ import annotations
@@ -16,7 +18,10 @@ from types import FrameType
 
 from sqlalchemy.exc import DBAPIError
 
-from agentpay.application.expire_reservations import ExpiryResult, expire_reservations
+from agentpay.application.expire_purchase_requests import (
+    ExpiryResult,
+    expire_purchase_requests,
+)
 from agentpay.application.purge_idempotency_records import (
     PurgeResult,
     purge_idempotency_records,
@@ -24,7 +29,7 @@ from agentpay.application.purge_idempotency_records import (
 from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.db.engine import create_app_engine
 from agentpay.infrastructure.db.idempotency_janitor import SqlExpiredIdempotencyRecords
-from agentpay.infrastructure.db.reservation_janitor import SqlReservationExpiryStore
+from agentpay.infrastructure.db.reservation_janitor import SqlPurchaseRequestExpiryStore
 from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.infrastructure.settings import Settings
 from agentpay.observability.correlation import new_correlation_id
@@ -36,7 +41,7 @@ PurgePass = Callable[[Callable[[], bool]], PurgeResult]
 """One purge pass, given the stop check it consults between batches."""
 
 ExpiryPass = Callable[[Callable[[], bool]], ExpiryResult]
-"""One reservation expiry pass, given the stop check it consults between reservations."""
+"""One request expiry pass, given the stop check it consults between requests."""
 
 
 def run_janitor(
@@ -94,7 +99,7 @@ def main() -> None:
     # MissingDatabaseCredentialError and the process exits before any pass.
     engine = create_app_engine(settings)
     records = SqlExpiredIdempotencyRecords(engine)
-    reservations = SqlReservationExpiryStore(engine)
+    requests = SqlPurchaseRequestExpiryStore(engine)
     clock = SystemClock()
     ids = UuidV7Generator()
     stop = threading.Event()
@@ -110,9 +115,9 @@ def main() -> None:
         return purge_idempotency_records(records, clock, should_stop=should_stop)
 
     def expire(should_stop: Callable[[], bool]) -> ExpiryResult:
-        # One correlation ID per pass ties its reservation.expired audit rows together.
-        return expire_reservations(
-            reservations,
+        # One correlation ID per pass ties its expiry audit rows together.
+        return expire_purchase_requests(
+            requests,
             clock,
             ids,
             correlation_id=new_correlation_id(),
