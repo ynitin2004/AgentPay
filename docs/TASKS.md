@@ -136,7 +136,7 @@ M3-03.** M3-04 alone edits `settings.py`. Until the user decides ADR-092–094, 
 
 | ID | Role | Task | Check |
 | --- | --- | --- | --- |
-| [ ] M4-01 | DES | API spec: approvals queue, approve, deny, with human identity and idempotency; what the approver sees | Spec complete |
+| [x] M4-01 | DES | API spec: approvals queue, approve, deny, with human identity and idempotency; what the approver sees | Spec complete |
 | [ ] M4-02 | ARC | Human principal model and local JWT verifier design; `approvals` table; revalidation rules as a decision table (policy now denies / threshold changed / unchanged) | Docs updated; ADR if anything new |
 | [ ] M4-03 | DEV | Reuse M1 human auth for approval endpoints; `approver` role checks | Unit tests |
 | [ ] M4-04 | DEV | Approve/deny use cases: lock request + reservation, re-evaluate current policy and expiry, persist approval + audit atomically; deny releases | Integration tests |
