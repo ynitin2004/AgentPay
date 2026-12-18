@@ -16,7 +16,9 @@ from agentpay.application.repositories import (
     AuditEventRepository,
     CredentialRepository,
     HumanPrincipalRepository,
+    IdempotencyRecordRepository,
     PolicyVersionRepository,
+    PurchaseRequestRepository,
     SecurityEventRepository,
     SpendingPolicyRepository,
     TenantMembershipRepository,
@@ -47,6 +49,12 @@ class UnitOfWork(Protocol):
     def policy_versions(self) -> PolicyVersionRepository: ...
 
     @property
+    def purchase_requests(self) -> PurchaseRequestRepository: ...
+
+    @property
+    def idempotency_records(self) -> IdempotencyRecordRepository: ...
+
+    @property
     def audit_events(self) -> AuditEventRepository: ...
 
     @property
@@ -62,6 +70,11 @@ class UnitOfWork(Protocol):
     ) -> None: ...
 
     def commit(self) -> None: ...
+
+    def set_lock_timeout(self, milliseconds: int) -> None:
+        """Bound every row-lock wait for the rest of this transaction (``SET LOCAL
+        lock_timeout``). A wait past it raises; the repository says what it maps to."""
+        ...
 
 
 UnitOfWorkFactory = Callable[[], UnitOfWork]

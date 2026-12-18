@@ -22,6 +22,8 @@ class AuditAction(StrEnum):
     REQUEST_REJECTED = "request.rejected"
     MEMBERSHIP_ROLE_GRANTED = "membership.role_granted"
     POLICY_VERSION_CREATED = "policy.version_created"
+    PURCHASE_REQUEST_CREATED = "purchase_request.created"
+    PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT = "purchase_request.idempotency_conflict"
 
 
 class ResourceType(StrEnum):
@@ -53,6 +55,12 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     AuditAction.POLICY_VERSION_CREATED: frozenset(
         {"agent_id", "policy_id", "version", "content_hash"}
     ),
+    # Never purpose or description: caller (LLM) text stays out of the audit (§16.12).
+    AuditAction.PURCHASE_REQUEST_CREATED: frozenset(
+        {"decision", "reason_codes", "policy_version_id", "merchant_id", "amount_minor", "currency"}
+    ),
+    # A SHA-256 of the key, never the key (ADR-084).
+    AuditAction.PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT: frozenset({"idempotency_key_sha256"}),
 }
 
 AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "agent_revoked"})

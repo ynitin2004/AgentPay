@@ -10,7 +10,7 @@ Owner: `qa`. Rules come from `AGENTS.md` (Testing), `STANDARDS.md` §4–§6, an
 | 1. Fast | `tests/unit` (`tests/property` from M1) | Nothing | `make check` | the five lines of the `check` recipe (§2) | Every commit (G1) |
 | 2. Integration | `tests/integration` (`tests/contract` from M2) | Docker | `make test-integration` (also runs `tests/security`) | `uv run pytest tests/integration tests/security` | Every PR (G2); CI job `integration`, step "Integration and security tests" |
 | 3. Concurrency + security | `tests/concurrency`, `tests/security` | Docker (concurrency); nothing (current security tests) | `make test-concurrency`; security runs under `make test-integration` | `uv run pytest tests/concurrency` / `uv run pytest tests/security` | Every PR touching spending, grants, idempotency, auth, approvals, or the identity schema. CI runs both on every PR (M1-24): job `integration`, steps "Integration and security tests" and "Concurrency tests" |
-| 4. Failure injection | `tests/failure` | Compose stack | planned `make test-failure` | — | End of M5 and M6, then every milestone |
+| 4. Failure injection | `tests/failure` | Docker (database faults, from M2-07); Compose stack (broker and simulator faults, M5-M6) | planned `make test-failure` | `uv run pytest tests/failure` | Every PR: CI job `integration`, step "Failure-injection tests" (its own process, one container at a time). Compose-stack scenarios at the end of M5 and M6, then every milestone |
 | 5. Load | `load/` (k6) | Compose stack | planned `make bench` | — | End of M3, M5, M6, M9 |
 | All | `tests/` | Docker | `make test` | `uv run pytest tests` | Milestone gate (G3) |
 
@@ -26,6 +26,7 @@ Run everything from the repository root after `uv sync`.
 | Commit gate (G1) | `make check` | `uv run ruff check .` · `uv run ruff format --check .` · `uv run mypy packages apps` · `uv run lint-imports` · `uv run pytest tests/unit` |
 | Integration tier (as CI runs it) | `make test-integration` | `uv run pytest tests/integration tests/security` |
 | Concurrency tier (as CI runs it) | `make test-concurrency` | `uv run pytest tests/concurrency` |
+| Failure-injection tier (as CI runs it) | — | `uv run pytest tests/failure` |
 | Everything | `make test` | `uv run pytest tests` |
 | Only integration-marked tests | — | `uv run pytest -m integration` |
 | Everything except Docker tests | — | `uv run pytest -m "not integration"` |

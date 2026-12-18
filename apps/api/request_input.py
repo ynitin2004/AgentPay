@@ -1,5 +1,7 @@
-"""Request input for the human-only endpoints, read only after the caller is authorised
-(API_SPEC §1.4, §1.6, §5; DATA_MODEL §9.8, §14).
+"""Request input for the human-only endpoints and ``POST /v1/purchase-requests``, read only
+after the caller is authorised (API_SPEC §1.4, §1.6, §5; DATA_MODEL §9.8, §14). The purchase
+endpoint requires ``Idempotency-Key`` instead of refusing it (``InputRules``,
+``400 idempotency_key_required`` / ``invalid_idempotency_key``, API_SPEC §5.2).
 
 FastAPI would parse a declared body parameter before any dependency runs, so an
 unauthenticated caller could learn how its body was parsed (API_SPEC §1.6 note). Instead no
@@ -38,6 +40,8 @@ from fastapi import Depends, Request
 from pydantic import BaseModel, ValidationError
 
 from agentpay.application.context import PlatformAdminContext, RequestOrigin
+from agentpay.application.create_purchase_request import check_idempotency_key
+from agentpay.application.errors import InvalidIdempotencyKeyError
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.audit.actions import SERVER_OWNED_FIELDS
 from agentpay.audit.records import Actor
@@ -82,6 +86,9 @@ class InputRules:
     nullable_fields: frozenset[str] = frozenset()
     """Body fields whose contract allows ``null`` (policy ``base_version``, ``valid_until``);
     every other top-level ``null`` is refused here."""
+    idempotency_key_required: bool = False
+    """``POST /v1/purchase-requests`` only (API_SPEC §5.2): the key is required and checked
+    instead of refused with ``idempotency_not_supported``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +98,8 @@ class AdminRequest[C]:
     body: Mapping[str, Any]
     """The decoded JSON object; empty when the endpoint takes no body."""
     query: Mapping[str, str]
+    idempotency_key: str | None = None
+    """The checked ``Idempotency-Key``; set exactly when the rules require one."""
 
 
 def problem(
@@ -165,9 +174,14 @@ def admin_input[C: AuthorisedCaller](
     ) -> AdminRequest[Any]:
         caller, raw = received
         origin = request_origin(request)
+        key = _idempotency_key(request, raw, rules, origin)
         body = _check(request, raw, rules, caller, origin, record)
         return AdminRequest(
-            caller=caller, origin=origin, body=body, query=dict(request.query_params)
+            caller=caller,
+            origin=origin,
+            body=body,
+            query=dict(request.query_params),
+            idempotency_key=key,
         )
 
     return checked_input
@@ -184,7 +198,11 @@ def _check(
     mutating = rules.body is not BodyRule.IGNORED
     if mutating and raw:
         _require_json_media_type(request, origin)
-    if mutating and IDEMPOTENCY_KEY_HEADER in request.headers:
+    if (
+        mutating
+        and not rules.idempotency_key_required
+        and IDEMPOTENCY_KEY_HEADER in request.headers
+    ):
         raise problem(
             ProblemCode.IDEMPOTENCY_NOT_SUPPORTED,
             400,
@@ -231,6 +249,37 @@ def _check(
     if errors:
         raise validation_error(origin, errors)
     return decoded if rules.body is BodyRule.JSON_OBJECT else {}
+
+
+def _idempotency_key(
+    request: Request, raw: bytes, rules: InputRules, origin: RequestOrigin
+) -> str | None:
+    """The required ``Idempotency-Key``, after the media type and before the body checks
+    (API_SPEC §1.6 step 6). The value is never echoed or logged."""
+    if not rules.idempotency_key_required:
+        return None
+    if raw:
+        _require_json_media_type(request, origin)
+    values = request.headers.getlist(IDEMPOTENCY_KEY_HEADER)
+    if not values:
+        raise problem(
+            ProblemCode.IDEMPOTENCY_KEY_REQUIRED,
+            400,
+            "This endpoint requires an Idempotency-Key header.",
+            origin,
+        )
+    try:
+        if len(values) != 1:
+            raise InvalidIdempotencyKeyError()
+        return check_idempotency_key(values[0])
+    except InvalidIdempotencyKeyError:
+        raise problem(
+            ProblemCode.INVALID_IDEMPOTENCY_KEY,
+            400,
+            "The Idempotency-Key must be sent once, as 1 to 128 characters from"
+            " A-Z, a-z, 0-9, '.', '_', ':' and '-', and must not contain a credential.",
+            origin,
+        ) from None
 
 
 def _require_json_media_type(request: Request, origin: RequestOrigin) -> None:

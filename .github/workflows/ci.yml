@@ -156,11 +156,16 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: uv run pytest tests/concurrency -rfE 2>&1 | tee pytest-concurrency.txt
+      # Failure-injection tests (plan §10, docs/FAILURE_MATRIX.md), also in their own process.
+      - name: Failure-injection tests
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: uv run pytest tests/failure -rfE 2>&1 | tee pytest-failure.txt
       - name: Report test failures as annotations
         if: ${{ failure() }}
         shell: bash
         run: |
-          for f in pytest-integration.txt pytest-concurrency.txt; do
+          for f in pytest-integration.txt pytest-concurrency.txt pytest-failure.txt; do
             [ -f "$f" ] || continue
             grep -E '^(FAILED|ERROR) ' "$f" | head -20 | cut -c1-400 | sed 's/^/::error title=pytest::/' || true
             grep -E '^E +' "$f" | head -20 | cut -c1-400 | sed 's/^/::error title=detail::/' || true

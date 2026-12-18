@@ -16,13 +16,14 @@ from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from agentpay.application.errors import (
     AgentNameConflictError,
     ApplicationError,
     CredentialHashCollisionError,
     CredentialRotationConflictError,
+    IdempotencyInProgressError,
     InvariantViolationError,
     PolicyVersionConflictError,
     RevokedRowUpdateError,
@@ -34,8 +35,10 @@ from agentpay.application.repositories import (
     CredentialRow,
     HumanAuthorityRow,
     HumanPrincipalRow,
+    IdempotencyRecordRow,
     PolicyLimitRow,
     PolicyVersionRow,
+    PurchaseRequestRow,
     SpendingPolicyRow,
     TenantMembershipRow,
     TenantRow,
@@ -55,8 +58,10 @@ from agentpay.infrastructure.db.tables import (
     agents,
     audit_events,
     human_principals,
+    idempotency_records,
     policy_limits,
     policy_versions,
+    purchase_requests,
     security_events,
     spending_policies,
     tenant_memberships,
@@ -354,6 +359,20 @@ class SqlCredentialRepository:
         except IntegrityError as error:
             _raise_mapped(error, _CREDENTIAL_CONFLICTS)
             raise
+
+    def get(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, credential_id: uuid.UUID
+    ) -> CredentialRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(agent_credentials).where(
+                    _c.id == credential_id, _c.tenant_id == tenant_id, _c.agent_id == agent_id
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _credential_row(row)
 
     def lock_current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> CredentialRow | None:
         row = (
@@ -851,6 +870,148 @@ class SqlPolicyVersionRepository:
                 )
             )
         return result
+
+
+_pr = purchase_requests.c
+_ir = idempotency_records.c
+
+# PostgreSQL lock_not_available: SET LOCAL lock_timeout expired while waiting on a row.
+_LOCK_NOT_AVAILABLE = "55P03"
+
+
+def _sqlstate(error: DBAPIError) -> str | None:
+    state = getattr(error.orig, "sqlstate", None)
+    return state if isinstance(state, str) else None
+
+
+class SqlPurchaseRequestRepository:
+    """Implements ``agentpay.application.repositories.PurchaseRequestRepository``. Insert only:
+    the application role has no ``UPDATE`` or ``DELETE`` on ``purchase_requests`` (PR-8).
+    Every constraint violation propagates as a ``500`` (DATA_MODEL §16.14)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, request: PurchaseRequestRow) -> None:
+        self._connection.execute(
+            sa.insert(purchase_requests).values(
+                id=request.id,
+                tenant_id=request.tenant_id,
+                agent_id=request.agent_id,
+                merchant_id=request.merchant_id,
+                amount_minor=request.amount_minor,
+                currency=request.currency,
+                purpose=request.purpose,
+                description=request.description,
+                status=request.status.value,
+                decision=request.decision.value,
+                reason_codes=[code.value for code in request.reason_codes],
+                policy_version_id=request.policy_version_id,
+                # sa.null(): a Python None would be stored as the JSON value null, not SQL NULL.
+                policy_snapshot=(
+                    sa.null() if request.policy_snapshot is None else dict(request.policy_snapshot)
+                ),
+                request_hash=request.request_hash,
+                created_at=request.created_at,
+                updated_at=request.updated_at,
+            )
+        )
+
+
+class SqlIdempotencyRecordRepository:
+    """Implements ``agentpay.application.repositories.IdempotencyRecordRepository``. The
+    application role may update only ``response_status`` and ``response_body`` and may delete
+    (ADR-087, DATA_MODEL §16.4). ``idempotency_records_scope_key`` is handled by ``ON
+    CONFLICT``; if it were ever raised it propagates as a ``500`` (§16.14)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def claim(self, record: IdempotencyRecordRow) -> bool:
+        statement = (
+            pg_insert(idempotency_records)
+            .values(
+                id=record.id,
+                tenant_id=record.tenant_id,
+                agent_id=record.agent_id,
+                operation=record.operation,
+                idempotency_key=record.idempotency_key,
+                request_hash=record.request_hash,
+                resource_id=record.resource_id,
+                created_at=record.created_at,
+                expires_at=record.expires_at,
+            )
+            .on_conflict_do_nothing(constraint="idempotency_records_scope_key")
+            .returning(_ir.id)
+        )
+        return self._waiting(statement).one_or_none() is not None
+
+    def get(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, operation: str, idempotency_key: str
+    ) -> IdempotencyRecordRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(idempotency_records).where(
+                    _ir.tenant_id == tenant_id,
+                    _ir.agent_id == agent_id,
+                    _ir.operation == operation,
+                    _ir.idempotency_key == idempotency_key,
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        body = row["response_body"]
+        return IdempotencyRecordRow(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            agent_id=row["agent_id"],
+            operation=row["operation"],
+            idempotency_key=row["idempotency_key"],
+            request_hash=bytes(row["request_hash"]),
+            resource_id=row["resource_id"],
+            response_status=row["response_status"],
+            response_body=None if body is None else bytes(body),
+            created_at=row["created_at"],
+            expires_at=row["expires_at"],
+        )
+
+    def delete_expired(self, tenant_id: uuid.UUID, record_id: uuid.UUID, now: datetime) -> bool:
+        statement = sa.delete(idempotency_records).where(
+            _ir.id == record_id, _ir.tenant_id == tenant_id, _ir.expires_at <= now
+        )
+        return self._waiting(statement).rowcount == 1
+
+    def complete(
+        self,
+        tenant_id: uuid.UUID,
+        record_id: uuid.UUID,
+        *,
+        response_status: int,
+        response_body: bytes,
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(idempotency_records)
+            .where(
+                _ir.id == record_id,
+                _ir.tenant_id == tenant_id,
+                _ir.response_body.is_(None),
+            )
+            .values(response_status=response_status, response_body=response_body)
+        )
+        return result.rowcount == 1
+
+    def _waiting(self, statement: sa.Executable) -> sa.CursorResult[Any]:
+        """A statement that may wait on another transaction's claim or takeover of the same
+        scope; a wait past the lock timeout is ``409 idempotency_in_progress`` (§16.14)."""
+        try:
+            return self._connection.execute(statement)
+        except DBAPIError as error:
+            if _sqlstate(error) == _LOCK_NOT_AVAILABLE:
+                raise IdempotencyInProgressError() from error
+            raise
 
 
 class SqlAuditEventRepository:
