@@ -1,5 +1,5 @@
-"""The SQLAlchemy identity tables name the same tables, columns, constraints, and indexes as
-the M1 migration, without a database.
+"""The SQLAlchemy tables name the same tables, columns, constraints, and indexes as the M1
+identity migration and the M2 migration (f4472ce48603), without a database.
 
 This is the fast drift check. The authoritative one builds a database from the metadata and
 compares its catalog with the migrated database
@@ -28,6 +28,7 @@ MIGRATION = (
 )
 HARDENING = MIGRATION.with_name("20261217_4f0ffc4a5b5a_schema_hardening.py")
 PATH_AND_REASON = MIGRATION.with_name("20261217_446d3cbf2d46_security_events_path_and_reason.py")
+M2 = MIGRATION.with_name("20261218_f4472ce48603_m2_policies_purchases.py")
 TABLE_DDL = (
     "TENANTS",
     "AGENTS",
@@ -37,12 +38,23 @@ TABLE_DDL = (
     "AUDIT_EVENTS",
     "SECURITY_EVENTS",
 )
+M2_TABLE_DDL = (
+    "SPENDING_POLICIES",
+    "POLICY_VERSIONS",
+    "POLICY_LIMITS",
+    "PURCHASE_REQUESTS",
+    "IDEMPOTENCY_RECORDS",
+)
 
 _CREATE_TABLE = re.compile(r"CREATE TABLE agentpay\.(\w+) \(")
 _COLUMN = re.compile(
-    r"^\s+(\w+)\s+(uuid|text\[\]|text|timestamptz|bytea|boolean|jsonb|inet)\s+(NOT NULL|NULL)",
+    r"^\s+(\w+)\s+"
+    r"(uuid|text\[\]|text|timestamptz|bytea|boolean|jsonb|inet|integer|bigint|smallint|char\(3\))"
+    r"\s+(NOT NULL|NULL)",
     re.MULTILINE,
 )
+# Added outside a CREATE TABLE: ALTER TABLE agentpay.<table> ADD CONSTRAINT <name>.
+_ADDED_CONSTRAINT = re.compile(r"ALTER TABLE agentpay\.(\w+) ADD CONSTRAINT (\w+)\s")
 _CONSTRAINT = re.compile(r"CONSTRAINT (\w+)\s")
 _INDEX = re.compile(r"CREATE (?:UNIQUE )?INDEX (\w+) ON agentpay\.(\w+) ")
 
@@ -65,14 +77,32 @@ def path_and_reason() -> ModuleType:
     return _load("m1_path_and_reason_migration", PATH_AND_REASON)
 
 
-def _migration_tables(migration: ModuleType) -> dict[str, str]:
+@pytest.fixture(scope="module")
+def m2() -> ModuleType:
+    return _load("m2_policies_purchases_migration", M2)
+
+
+def _tables_in(module: ModuleType, names: tuple[str, ...]) -> dict[str, str]:
     found: dict[str, str] = {}
-    for name in TABLE_DDL:
-        ddl = getattr(migration, name)
+    for name in names:
+        ddl = getattr(module, name)
         match = _CREATE_TABLE.search(ddl)
         assert match is not None, name
         found[match.group(1)] = ddl
     return found
+
+
+def _migration_tables(migration: ModuleType) -> dict[str, str]:
+    return _tables_in(migration, TABLE_DDL)
+
+
+def _all_tables(migration: ModuleType, m2: ModuleType) -> dict[str, str]:
+    return _migration_tables(migration) | _tables_in(m2, M2_TABLE_DDL)
+
+
+def _m2_added_constraints(m2: ModuleType) -> set[tuple[str, str]]:
+    added = set(_ADDED_CONSTRAINT.findall(m2.CURRENT_VERSION_FKEY))
+    return added | {(table, constraint) for table, constraint in m2.NAME_CHECKS}
 
 
 def _type_name(column: sa.Column[Any]) -> str:
@@ -83,30 +113,36 @@ def _type_name(column: sa.Column[Any]) -> str:
     }.get(rendered, rendered)
 
 
-def test_the_metadata_has_exactly_the_migrations_tables(migration: ModuleType) -> None:
+def test_the_metadata_has_exactly_the_migrations_tables(
+    migration: ModuleType, m2: ModuleType
+) -> None:
     assert set(tables.metadata.tables) == {
-        f"agentpay.{name}" for name in _migration_tables(migration)
+        f"agentpay.{name}" for name in _all_tables(migration, m2)
     }
 
 
-def test_columns_types_and_nullability_match(migration: ModuleType) -> None:
-    for name, ddl in _migration_tables(migration).items():
+def test_columns_types_and_nullability_match(migration: ModuleType, m2: ModuleType) -> None:
+    for name, ddl in _all_tables(migration, m2).items():
         expected = [(c, t, n == "NULL") for c, t, n in _COLUMN.findall(ddl)]
         table = tables.metadata.tables[f"agentpay.{name}"]
         actual = [(c.name, _type_name(c), bool(c.nullable)) for c in table.columns]
         assert actual == expected, name
 
 
-def test_constraint_names_match(migration: ModuleType, path_and_reason: ModuleType) -> None:
-    for name, ddl in _migration_tables(migration).items():
+def test_constraint_names_match(
+    migration: ModuleType, path_and_reason: ModuleType, m2: ModuleType
+) -> None:
+    for name, ddl in _all_tables(migration, m2).items():
         table = tables.metadata.tables[f"agentpay.{name}"]
         actual = {str(c.name) for c in table.constraints}
         added = {constraint for t, constraint, _ in path_and_reason.ADDED if t == name}
+        added |= {constraint for t, constraint in _m2_added_constraints(m2) if t == name}
         assert actual == set(_CONSTRAINT.findall(ddl)) | added, name
 
 
-def test_index_names_match(migration: ModuleType) -> None:
-    expected = {(index, table) for index, table in _INDEX.findall("\n".join(migration.INDEXES))}
+def test_index_names_match(migration: ModuleType, m2: ModuleType) -> None:
+    statements = "\n".join((*migration.INDEXES, *m2.INDEXES))
+    expected = {(index, table) for index, table in _INDEX.findall(statements)}
     actual = {
         (str(index.name), table.name)
         for table in tables.metadata.sorted_tables
@@ -167,14 +203,30 @@ def test_the_hardening_revision_replaces_checks_of_the_identity_revision(
 
 
 def test_the_metadata_checks_are_the_latest_definitions(
-    hardening: ModuleType, path_and_reason: ModuleType
+    hardening: ModuleType, path_and_reason: ModuleType, m2: ModuleType
 ) -> None:
     checks = _check_texts()
     latest = {constraint: after for _t, constraint, _b, after in hardening.CHANGES}
     latest |= {constraint: after for _t, constraint, _b, after in path_and_reason.CHANGES}
     latest |= {constraint: definition for _t, constraint, definition in path_and_reason.ADDED}
+    latest["audit_events_resource_type_valid"] = m2._resource_type_check(m2.RESOURCE_TYPES_AFTER)
+    latest |= {constraint: m2.NAME_CHECK for _t, constraint in m2.NAME_CHECKS}
     for constraint, definition in latest.items():
         assert checks[constraint] == definition, constraint
+
+
+def test_the_m2_revision_widens_the_m1_resource_types_and_follows_m1_23(
+    migration: ModuleType, path_and_reason: ModuleType, m2: ModuleType
+) -> None:
+    assert m2.down_revision == path_and_reason.revision
+    # The downgrade restores the identity revision's list verbatim.
+    before = m2._resource_type_check(m2.RESOURCE_TYPES_BEFORE)
+    assert f"audit_events_resource_type_valid CHECK ( {before})" in " ".join(
+        migration.AUDIT_EVENTS.split()
+    )
+    widened = (*m2.RESOURCE_TYPES_BEFORE, "policy_version", "purchase_request")
+    assert widened == m2.RESOURCE_TYPES_AFTER
+    assert m2.NAME_CHECK == "name !~* 'agp_'"
 
 
 def test_the_path_and_reason_revision_replaces_the_previous_definitions(

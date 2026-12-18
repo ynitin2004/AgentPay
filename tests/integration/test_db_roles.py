@@ -175,6 +175,22 @@ def test_application_role_cannot_create_a_function_in_the_app_schema(
     )
 
 
+def test_application_role_may_delete_from_idempotency_records_and_no_other_schema_table(
+    migrator: psycopg.Connection,
+) -> None:
+    # ADR-062, ADR-087, DATA_MODEL §16.4: the only DELETE the migrations leave the application
+    # role is on idempotency_records (expired-record takeover and the janitor).
+    rows = migrator.execute(
+        "SELECT c.relname, has_table_privilege(%s, c.oid, 'DELETE')"
+        " FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+        " WHERE n.nspname = %s AND c.relkind IN ('r', 'p', 'v', 'm', 'f') ORDER BY 1",
+        (APP_ROLE, SCHEMA),
+    ).fetchall()
+
+    assert len(rows) >= 12
+    assert {str(name) for name, deletable in rows if deletable} == {"idempotency_records"}
+
+
 # ---- application role on a migrator-owned table ----------------------------------------------
 
 
