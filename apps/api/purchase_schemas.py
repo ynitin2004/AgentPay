@@ -71,6 +71,15 @@ class PurchaseRequestResponse(BaseModel):
         )
 
 
+class PurchaseRequestListResponse(BaseModel):
+    """API_SPEC §1.5 envelope of §6.15."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    data: list[PurchaseRequestResponse]
+    next_cursor: str | None
+
+
 def render_purchase_request(view: PurchaseRequestView) -> bytes:
     """The ``201`` body bytes (UTF-8 JSON) for one purchase request."""
     return PurchaseRequestResponse.of(view).model_dump_json().encode("utf-8")

@@ -28,12 +28,15 @@ so a name that passes here never trips a ``CHECK`` and becomes a 500:
   the edge rule above does not see them (QA-M1-04-2).
 - Rejected anywhere (ADR-089): ``agp_`` in any letter case, after NFKC folding and with
   every default-ignorable code point removed (ADR-090), so a stored name can never hold an
-  agent credential. The message does not repeat the value.
+  agent credential. The message does not repeat the value. The check is shared with purchase
+  text (``agentpay.domain.credential_marker``).
 """
 
 from __future__ import annotations
 
 import unicodedata
+
+from agentpay.domain.credential_marker import contains_credential_prefix, is_default_ignorable
 
 MIN_NAME_LENGTH = 1
 MAX_NAME_LENGTH = 100
@@ -66,19 +69,10 @@ def normalize_name(value: str) -> str:
         raise InvalidNameError(
             "name must not start or end with whitespace or an invisible character"
         )
-    visible = "".join(character for character in name if not _is_default_ignorable(character))
-    if _CREDENTIAL_PREFIX in unicodedata.normalize("NFKC", visible).casefold():
+    # ADR-089, ADR-090: stricter than the database CHECK, which sees only the stored NFC text.
+    if contains_credential_prefix(name):
         raise InvalidNameError("name must not contain the agent credential prefix")
     return name
-
-
-# ADR-089 (QA-M1-O1). Judged on the NFKC case fold of the NFC name: stricter than the database
-# CHECK (``name !~* 'agp_'``), which sees only the stored NFC text, so a refused name never
-# reaches it, and a compatibility look-alike (full-width letters, U+FF3F, U+FE4D-U+FE4F) that
-# a reader would take for the prefix is refused too. ADR-090 (QA-M2-13-O1): default-ignorable
-# code points are removed before the fold, since they render as nothing and a reader still
-# sees the prefix ("ag" + U+200D + "p_"). The name is still stored as NFC, unchanged.
-_CREDENTIAL_PREFIX = "agp_"
 
 
 def _without_trailing_modifiers(name: str) -> str:
@@ -92,27 +86,6 @@ def _without_trailing_modifiers(name: str) -> str:
 
 _EDGE_CATEGORIES = frozenset({"Zs", "Zl", "Zp", "Cf"})
 
-# Default_Ignorable_Code_Point, DerivedCoreProperties.txt of Unicode 15.0 (the version Python
-# 3.12's unicodedata ships). The standard library exposes no lookup for this property.
-_DEFAULT_IGNORABLE_RANGES = (
-    (0x00AD, 0x00AD),
-    (0x034F, 0x034F),
-    (0x061C, 0x061C),
-    (0x115F, 0x1160),
-    (0x17B4, 0x17B5),
-    (0x180B, 0x180F),
-    (0x200B, 0x200F),
-    (0x202A, 0x202E),
-    (0x2060, 0x206F),
-    (0x3164, 0x3164),
-    (0xFE00, 0xFE0F),
-    (0xFEFF, 0xFEFF),
-    (0xFFA0, 0xFFA0),
-    (0xFFF0, 0xFFF8),
-    (0x1BCA0, 0x1BCA3),
-    (0x1D173, 0x1D17A),
-    (0xE0000, 0xE0FFF),
-)
 # Not default-ignorable, but they render blank: U+2800 BRAILLE PATTERN BLANK (QA-M1-04-4),
 # U+1D159 MUSICAL SYMBOL NULL NOTEHEAD and U+16FE4 KHITAN SMALL SCRIPT FILLER (QA-M1-22-1).
 _OTHER_BLANK = frozenset(chr(code_point) for code_point in (0x2800, 0x1D159, 0x16FE4))
@@ -133,11 +106,6 @@ _HANGUL_FILLERS = frozenset(chr(code_point) for code_point in (0x115F, 0x1160, 0
 _REJECTED_ANYWHERE = _BIDI_CONTROLS | _HANGUL_FILLERS
 
 
-def _is_default_ignorable(character: str) -> bool:
-    code_point = ord(character)
-    return any(first <= code_point <= last for first, last in _DEFAULT_IGNORABLE_RANGES)
-
-
 def _is_trailing_modifier(character: str) -> bool:
     code_point = ord(character)
     return any(first <= code_point <= last for first, last in _TRAILING_MODIFIER_RANGES)
@@ -148,5 +116,5 @@ def _blank_at_edge(character: str) -> bool:
         character.isspace()
         or unicodedata.category(character) in _EDGE_CATEGORIES
         or character in _OTHER_BLANK
-        or _is_default_ignorable(character)
+        or is_default_ignorable(character)
     )

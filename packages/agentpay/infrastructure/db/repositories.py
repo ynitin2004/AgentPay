@@ -29,6 +29,7 @@ from agentpay.application.errors import (
     RevokedRowUpdateError,
     TenantNameConflictError,
 )
+from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.application.repositories import (
     AgentRow,
     AgentWithCredential,
@@ -44,6 +45,7 @@ from agentpay.application.repositories import (
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import (
     LAST_USED_WRITE_INTERVAL,
@@ -916,6 +918,101 @@ class SqlPurchaseRequestRepository:
                 updated_at=request.updated_at,
             )
         )
+
+    def get(
+        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> PurchaseRequestView | None:
+        statement = _select_purchase_views(tenant_id).where(_pr.id == request_id)
+        if agent_id is not None:
+            statement = statement.where(_pr.agent_id == agent_id)
+        row = self._connection.execute(statement).mappings().one_or_none()
+        return None if row is None else _purchase_view(row)
+
+    def list_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None,
+        status: PurchaseStatus | None,
+        decision: Decision | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[PurchaseRequestView]:
+        # Walks purchase_requests_tenant_created_idx, or ..._tenant_agent_created_idx with an
+        # agent; status and decision are filtered on that scan (DATA_MODEL §16.3).
+        statement = _select_purchase_views(tenant_id)
+        if agent_id is not None:
+            statement = statement.where(_pr.agent_id == agent_id)
+        if status is not None:
+            statement = statement.where(_pr.status == status.value)
+        if decision is not None:
+            statement = statement.where(_pr.decision == decision.value)
+        if after is not None:
+            after_created_at, after_id = after
+            statement = statement.where(
+                sa.tuple_(_pr.created_at, _pr.id)
+                < sa.tuple_(
+                    sa.literal(after_created_at, _pr.created_at.type),
+                    sa.literal(after_id, _pr.id.type),
+                )
+            )
+        statement = statement.order_by(_pr.created_at.desc(), _pr.id.desc()).limit(limit)
+        return [_purchase_view(row) for row in self._connection.execute(statement).mappings()]
+
+
+def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
+    """Every representation column and the judged version's number; never ``policy_snapshot``
+    or ``request_hash`` (ADR-083 (2))."""
+    return (
+        sa.select(
+            _pr.id,
+            _pr.tenant_id,
+            _pr.agent_id,
+            _pr.merchant_id,
+            _pr.amount_minor,
+            _pr.currency,
+            _pr.purpose,
+            _pr.description,
+            _pr.status,
+            _pr.decision,
+            _pr.reason_codes,
+            _pr.policy_version_id,
+            _pv.version.label("policy_version"),
+            _pr.created_at,
+            _pr.updated_at,
+        )
+        .select_from(
+            purchase_requests.outerjoin(
+                policy_versions,
+                sa.and_(
+                    _pv.tenant_id == _pr.tenant_id,
+                    _pv.agent_id == _pr.agent_id,
+                    _pv.id == _pr.policy_version_id,
+                ),
+            )
+        )
+        .where(_pr.tenant_id == tenant_id)
+    )
+
+
+def _purchase_view(row: sa.RowMapping) -> PurchaseRequestView:
+    return PurchaseRequestView(
+        request_id=row["id"],
+        tenant_id=row["tenant_id"],
+        agent_id=row["agent_id"],
+        merchant_id=row["merchant_id"],
+        amount_minor=row["amount_minor"],
+        currency=row["currency"],
+        purpose=row["purpose"],
+        description=row["description"],
+        status=PurchaseStatus(row["status"]),
+        decision=Decision(row["decision"]),
+        reason_codes=tuple(ReasonCode(code) for code in row["reason_codes"]),
+        policy_version_id=row["policy_version_id"],
+        policy_version=row["policy_version"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
 
 
 class SqlIdempotencyRecordRepository:

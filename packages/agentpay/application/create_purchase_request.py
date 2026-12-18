@@ -8,10 +8,11 @@ Decisions:
 
 - Text rules for ``purpose`` and ``description`` (API_SPEC §1.4 "Strings", ADR-089): NFC first,
   then length in code points, no control characters, no whitespace or invisible character
-  (``Zs``, ``Zl``, ``Zp``, ``Cf``) at either end, no ``agp_`` in any letter case. The extra
-  name-only rules (bidi controls, ADR-090's invisible-character removal) are not applied: the
-  spec scopes them to names. Surrogate code points are refused everywhere, because they cannot
-  be stored as UTF-8 and would otherwise become a ``500``.
+  (``Zs``, ``Zl``, ``Zp``, ``Cf``) at either end, no ``agp_`` in any letter case, judged as
+  ADR-090 judges names (default-ignorable code points removed, NFKC, case fold; coordinator
+  decision for M2-08). The other name-only rules (bidi controls, Hangul fillers) are not
+  applied: the spec scopes them to names. Surrogate code points are refused everywhere,
+  because they cannot be stored as UTF-8 and would otherwise become a ``500``.
 - One transaction in §16.8 order: lock timeout, agent ``FOR SHARE``, credential re-check
   (ADR-083), idempotency claim, policy read, evaluation, purchase, audit, stored response.
   The ``201`` body is rendered once by the API's renderer and the same bytes are stored and
@@ -57,6 +58,7 @@ from agentpay.application.unit_of_work import UnitOfWork, UnitOfWorkFactory
 from agentpay.audit.actions import AuditAction, ResourceType
 from agentpay.audit.records import AuditRecord
 from agentpay.domain.canonical import policy_content_hash, request_hash
+from agentpay.domain.credential_marker import contains_credential_prefix
 from agentpay.domain.money import MAX_WIRE_AMOUNT_MINOR, Money
 from agentpay.domain.purchase import initial_status
 from agentpay.identity.agents import AgentStatus
@@ -187,8 +189,9 @@ def _text(field: str, value: str, *, minimum: int, maximum: int) -> str:
         raise InvalidPurchaseRequestError(
             field, "Must not start or end with whitespace or an invisible character."
         )
-    if _CREDENTIAL_MARKER in text.casefold():
-        # ADR-089: a credential pasted into stored text; the value is never echoed.
+    if contains_credential_prefix(text):
+        # ADR-089, ADR-090: a credential pasted into stored text, also when hidden by invisible
+        # characters or look-alikes; the value is never echoed and the stored text is ``text``.
         raise InvalidPurchaseRequestError(field, "Must not contain a credential-shaped value.")
     return text
 

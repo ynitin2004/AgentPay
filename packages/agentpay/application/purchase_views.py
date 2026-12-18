@@ -32,3 +32,9 @@ class PurchaseRequestView:
 
     def __repr__(self) -> str:
         return f"PurchaseRequestView(request_id={self.request_id!s})"
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseRequestPage:
+    items: tuple[PurchaseRequestView, ...]
+    has_more: bool

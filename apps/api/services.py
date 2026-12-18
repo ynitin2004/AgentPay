@@ -10,8 +10,10 @@ from agentpay.application.create_purchase_request import CreatePurchaseRequest
 from agentpay.application.create_tenant import CreateTenant
 from agentpay.application.get_agent import GetAgent
 from agentpay.application.get_current_policy import GetCurrentPolicy
+from agentpay.application.get_purchase_request import GetPurchaseRequest
 from agentpay.application.list_agents import ListAgents
 from agentpay.application.list_policy_versions import ListPolicyVersions
+from agentpay.application.list_purchase_requests import ListPurchaseRequests
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.application.register_agent import RegisterAgent
 from agentpay.application.revoke_agent import RevokeAgent
@@ -43,7 +45,10 @@ class PolicyServices:
 
 @dataclass(frozen=True, slots=True)
 class PurchaseServices:
-    """The use cases the purchase-request router calls (DATA_MODEL §16.8, API_SPEC §6.14)."""
+    """The use cases the purchase-request router calls (DATA_MODEL §16.8, API_SPEC
+    §6.14-§6.16)."""
 
     create_purchase_request: CreatePurchaseRequest
+    list_purchase_requests: ListPurchaseRequests
+    get_purchase_request: GetPurchaseRequest
     record_rejection: RecordRejection

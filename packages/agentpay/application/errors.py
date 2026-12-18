@@ -58,6 +58,13 @@ class PolicyVersionConflictError(ApplicationError):
         self.current_version = current_version
 
 
+class PurchaseRequestNotFoundError(ApplicationError):
+    """No such request visible to the caller: unknown, another tenant's, or (for an agent)
+    another agent's request are indistinguishable (API_SPEC §6.16)."""
+
+    code = "not_found"
+
+
 class PolicyNotFoundError(ApplicationError):
     """The agent exists in the caller's tenant but has no policy version yet."""
 
