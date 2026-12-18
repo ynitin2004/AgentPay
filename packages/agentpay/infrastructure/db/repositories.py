@@ -1,4 +1,5 @@
-"""SQLAlchemy Core repositories for the identity and event tables (DATA_MODEL §3, §8, §9, §12).
+"""SQLAlchemy Core repositories for the identity, event and policy tables (DATA_MODEL §3, §8,
+§9, §12, §16.3, §16.14).
 
 A violated constraint is mapped to an application error by its name, read from the driver's
 diagnostics, never from error text (DATA_MODEL §1 "Constraint names"). Anything not listed in
@@ -9,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -22,6 +23,8 @@ from agentpay.application.errors import (
     ApplicationError,
     CredentialHashCollisionError,
     CredentialRotationConflictError,
+    InvariantViolationError,
+    PolicyVersionConflictError,
     RevokedRowUpdateError,
     TenantNameConflictError,
 )
@@ -31,6 +34,9 @@ from agentpay.application.repositories import (
     CredentialRow,
     HumanAuthorityRow,
     HumanPrincipalRow,
+    PolicyLimitRow,
+    PolicyVersionRow,
+    SpendingPolicyRow,
     TenantMembershipRow,
     TenantRow,
 )
@@ -49,7 +55,10 @@ from agentpay.infrastructure.db.tables import (
     agents,
     audit_events,
     human_principals,
+    policy_limits,
+    policy_versions,
     security_events,
+    spending_policies,
     tenant_memberships,
     tenants,
 )
@@ -195,6 +204,28 @@ class SqlAgentRepository:
                 sa.select(agents)
                 .where(_a.id == agent_id, _a.tenant_id == tenant_id)
                 .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _agent_row(row)
+
+    def lock_shared(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(agents)
+                .where(_a.id == agent_id, _a.tenant_id == tenant_id)
+                .with_for_update(read=True)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _agent_row(row)
+
+    def get(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(agents).where(_a.id == agent_id, _a.tenant_id == tenant_id)
             )
             .mappings()
             .one_or_none()
@@ -617,6 +648,209 @@ class SqlTenantMembershipRepository:
             .values({flag: True, _m.updated_at: now})
         )
         return result.rowcount == 1
+
+
+_sp = spending_policies.c
+_pv = policy_versions.c
+_pl = policy_limits.c
+
+
+class SqlSpendingPolicyRepository:
+    """Implements ``agentpay.application.repositories.SpendingPolicyRepository``. The
+    application role may update only ``current_version`` and ``updated_at`` (DATA_MODEL §16.4).
+    ``spending_policies_agent_key`` is handled by ``ON CONFLICT``; if it were ever raised it
+    propagates as a ``500`` (§16.14)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add_if_absent(self, policy: SpendingPolicyRow) -> bool:
+        result = self._connection.execute(
+            pg_insert(spending_policies)
+            .values(
+                id=policy.id,
+                tenant_id=policy.tenant_id,
+                agent_id=policy.agent_id,
+                current_version=policy.current_version,
+                created_at=policy.created_at,
+                updated_at=policy.updated_at,
+            )
+            .on_conflict_do_nothing(constraint="spending_policies_agent_key")
+            .returning(_sp.id)
+        )
+        return result.one_or_none() is not None
+
+    def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> SpendingPolicyRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(spending_policies)
+                .where(_sp.tenant_id == tenant_id, _sp.agent_id == agent_id)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        return SpendingPolicyRow(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            agent_id=row["agent_id"],
+            current_version=row["current_version"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def advance(
+        self, tenant_id: uuid.UUID, policy_id: uuid.UUID, *, expected_version: int, now: datetime
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(spending_policies)
+            .where(
+                _sp.id == policy_id,
+                _sp.tenant_id == tenant_id,
+                _sp.current_version == expected_version,
+            )
+            .values(current_version=expected_version + 1, updated_at=now)
+        )
+        return result.rowcount == 1
+
+
+class SqlPolicyVersionRepository:
+    """Implements ``agentpay.application.repositories.PolicyVersionRepository``. Insert and
+    select only: the application role has no ``UPDATE`` or ``DELETE`` on ``policy_versions``
+    or ``policy_limits`` (PR-4)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, version: PolicyVersionRow) -> None:
+        try:
+            self._connection.execute(
+                sa.insert(policy_versions).values(
+                    id=version.id,
+                    tenant_id=version.tenant_id,
+                    agent_id=version.agent_id,
+                    policy_id=version.policy_id,
+                    version=version.version,
+                    allowed_merchants=list(version.allowed_merchants),
+                    blocked_merchants=list(version.blocked_merchants),
+                    valid_until=version.valid_until,
+                    content_hash=version.content_hash,
+                    created_by=version.created_by,
+                    effective_at=version.effective_at,
+                    created_at=version.created_at,
+                )
+            )
+        except IntegrityError as error:
+            if _constraint_name(error) == "policy_versions_policy_version_key":
+                # Unreachable behind the policy row lock (DATA_MODEL §16.14).
+                logger.error("policy.version_number_taken", extra={"version": version.version})
+                raise PolicyVersionConflictError(version.version) from error
+            raise
+        self._connection.execute(
+            sa.insert(policy_limits),
+            [
+                {
+                    "tenant_id": version.tenant_id,
+                    "policy_version_id": version.id,
+                    "currency": limit.currency,
+                    "per_transaction_max_minor": limit.per_transaction_max_minor,
+                    "approval_threshold_minor": limit.approval_threshold_minor,
+                    "daily_limit_minor": limit.daily_limit_minor,
+                }
+                for limit in version.limits
+            ],
+        )
+
+    def current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> PolicyVersionRow | None:
+        statement = (
+            sa.select(policy_versions)
+            .select_from(
+                policy_versions.join(
+                    spending_policies,
+                    sa.and_(
+                        _sp.id == _pv.policy_id,
+                        _sp.current_version == _pv.version,
+                        _sp.tenant_id == _pv.tenant_id,
+                    ),
+                )
+            )
+            .where(_sp.tenant_id == tenant_id, _sp.agent_id == agent_id)
+        )
+        rows = self._with_limits(tenant_id, self._connection.execute(statement).mappings().all())
+        return rows[0] if rows else None
+
+    def list_versions(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        *,
+        before_version: int | None,
+        limit: int,
+    ) -> list[PolicyVersionRow]:
+        # Through the agent's policy ID, so the read walks policy_versions_policy_version_key
+        # backwards (DATA_MODEL §16.3).
+        policy_id = (
+            sa.select(_sp.id)
+            .where(_sp.tenant_id == tenant_id, _sp.agent_id == agent_id)
+            .scalar_subquery()
+        )
+        statement = sa.select(policy_versions).where(
+            _pv.policy_id == policy_id, _pv.tenant_id == tenant_id
+        )
+        if before_version is not None:
+            statement = statement.where(_pv.version < before_version)
+        statement = statement.order_by(_pv.version.desc()).limit(limit)
+        return self._with_limits(tenant_id, self._connection.execute(statement).mappings().all())
+
+    def _with_limits(
+        self, tenant_id: uuid.UUID, rows: Sequence[sa.RowMapping]
+    ) -> list[PolicyVersionRow]:
+        if not rows:
+            return []
+        limit_rows = self._connection.execute(
+            sa.select(policy_limits)
+            .where(
+                _pl.tenant_id == tenant_id,
+                _pl.policy_version_id.in_([row["id"] for row in rows]),
+            )
+            .order_by(_pl.policy_version_id, _pl.currency)
+        ).mappings()
+        limits: dict[uuid.UUID, list[PolicyLimitRow]] = {}
+        for limit in limit_rows:
+            limits.setdefault(limit["policy_version_id"], []).append(
+                PolicyLimitRow(
+                    currency=limit["currency"],
+                    per_transaction_max_minor=limit["per_transaction_max_minor"],
+                    approval_threshold_minor=limit["approval_threshold_minor"],
+                    daily_limit_minor=limit["daily_limit_minor"],
+                )
+            )
+        result = []
+        for row in rows:
+            version_limits = limits.get(row["id"])
+            if not version_limits:
+                # DM-9: a version without limits would deny every currency; fail closed loudly.
+                raise InvariantViolationError("a policy version has no limits")
+            result.append(
+                PolicyVersionRow(
+                    id=row["id"],
+                    tenant_id=row["tenant_id"],
+                    agent_id=row["agent_id"],
+                    policy_id=row["policy_id"],
+                    version=row["version"],
+                    limits=tuple(version_limits),
+                    allowed_merchants=tuple(sorted(row["allowed_merchants"])),
+                    blocked_merchants=tuple(sorted(row["blocked_merchants"])),
+                    valid_until=row["valid_until"],
+                    content_hash=bytes(row["content_hash"]),
+                    created_by=row["created_by"],
+                    effective_at=row["effective_at"],
+                    created_at=row["created_at"],
+                )
+            )
+        return result
 
 
 class SqlAuditEventRepository:

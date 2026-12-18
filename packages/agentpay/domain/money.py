@@ -34,6 +34,9 @@ from enum import StrEnum
 from typing import Final, Self
 
 BIGINT_MAX: Final = 2**63 - 1
+MAX_WIRE_AMOUNT_MINOR: Final = 2**53 - 1
+"""The largest amount the API accepts or stores (API_SPEC §1.7, ADR-081): exact in IEEE-754
+clients. ``Money`` itself allows up to ``BIGINT_MAX`` for internal sums."""
 
 # The closed set of currencies the domain accepts. One constant so that adding a currency
 # is a single reviewed change. Open question Q11 (DECISIONS.md) asks whether INR is the

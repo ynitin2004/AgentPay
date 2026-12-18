@@ -1,7 +1,8 @@
 """The audit action catalogue and its per-action metadata allow-lists (DATA_MODEL §11.1).
 
 The database checks only the action's format; this enum is the catalogue (DATA_MODEL §3.6).
-No metadata value is ever a secret, token, hash, or presented credential.
+No metadata value is ever a secret, token, credential or grant hash, or presented credential;
+the only hash allowed is a non-secret content hash where DATA_MODEL §16.12 names one.
 """
 
 from __future__ import annotations
@@ -20,13 +21,18 @@ class AuditAction(StrEnum):
     RESOURCE_NOT_FOUND = "resource.not_found"
     REQUEST_REJECTED = "request.rejected"
     MEMBERSHIP_ROLE_GRANTED = "membership.role_granted"
+    POLICY_VERSION_CREATED = "policy.version_created"
 
 
 class ResourceType(StrEnum):
+    """Mirrors ``audit_events_resource_type_valid`` (DATA_MODEL §16.4)."""
+
     TENANT = "tenant"
     AGENT = "agent"
     AGENT_CREDENTIAL = "agent_credential"
     TENANT_MEMBERSHIP = "tenant_membership"
+    POLICY_VERSION = "policy_version"
+    PURCHASE_REQUEST = "purchase_request"
 
 
 METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
@@ -42,6 +48,11 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     AuditAction.RESOURCE_NOT_FOUND: frozenset({"requested_id_valid", "method", "path"}),
     AuditAction.REQUEST_REJECTED: frozenset({"forbidden_fields", "method", "path"}),
     AuditAction.MEMBERSHIP_ROLE_GRANTED: frozenset({"human_principal_id", "role"}),
+    # content_hash is the policy document's content hash (hex), not a credential or grant
+    # hash; DATA_MODEL §16.12 allows it for this action only.
+    AuditAction.POLICY_VERSION_CREATED: frozenset(
+        {"agent_id", "policy_id", "version", "content_hash"}
+    ),
 }
 
 AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "agent_revoked"})
@@ -75,6 +86,20 @@ SERVER_OWNED_FIELDS = frozenset(
         "platform_admin",
         "actor_type",
         "actor_id",
+        # M2 additions (API_SPEC §1.4).
+        "request_id",
+        "decision",
+        "reason_codes",
+        "policy_id",
+        "policy_version_id",
+        "policy_version",
+        "version",
+        "request_hash",
+        "content_hash",
+        "idempotency_key",
+        "policy_snapshot",
+        "created_by",
+        "effective_at",
     }
 )
 """API_SPEC §1.4: names a caller can never set, except where an endpoint allows one. The API

@@ -13,7 +13,8 @@ order of checks:
    as ``request.rejected`` in the caller's tenant, or as a ``security_events`` row with reason
    ``forbidden_field`` for a platform admin with no tenant (R18, ADR-073);
 4. ``422 validation_error`` for malformed JSON, a body that is not an object, a duplicate key,
-   ``null``, unknown query parameters, or a body on an endpoint that takes none.
+   ``null`` (unless the endpoint allows it for that field), unknown query parameters, or a
+   body on an endpoint that takes none.
 
 Field-level validation (types, unknown fields) is done by the route with the endpoint's
 transport model, and the business rules by the use case; both answer ``422
@@ -78,6 +79,9 @@ class InputRules:
     allowed_owned_fields: frozenset[str] = frozenset()
     """Server-owned names this endpoint accepts (``scopes`` on register, ``status`` on PATCH)."""
     query_fields: frozenset[str] = frozenset()
+    nullable_fields: frozenset[str] = frozenset()
+    """Body fields whose contract allows ``null`` (policy ``base_version``, ``valid_until``);
+    every other top-level ``null`` is refused here."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +226,7 @@ def _check(
         errors[:0] = [
             error_item(["body", name], "Must not be null.", "null_not_allowed")
             for name, value in decoded.items()
-            if value is None
+            if value is None and name not in rules.nullable_fields
         ]
     if errors:
         raise validation_error(origin, errors)
