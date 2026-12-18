@@ -1,10 +1,12 @@
-"""Repository protocols for the identity tables (DATA_MODEL §3, §14).
+"""Repository protocols for the identity tables (DATA_MODEL §3, §14) and the M2 policy tables
+(DATA_MODEL §16.3, §16.15).
 
 Every tenant-owned method takes ``tenant_id``, except the two ``find_for_authentication``
 methods, which are how the tenant is learned (DATA_MODEL §9.6, §9.7), and the admin CLI's
 ``TenantMembershipRepository.lock_for_principal`` (§9.10). Methods named ``lock*`` take
-``SELECT ... FOR UPDATE`` row locks, in the order human principals -> memberships and
-agents -> credentials (ADR-063, DATA_MODEL §10).
+``SELECT ... FOR UPDATE`` row locks (``lock_shared``: ``FOR SHARE``), in the order human
+principals -> memberships and agents -> credentials -> spending policies (ADR-063, ADR-088,
+DATA_MODEL §10, §16.10).
 Conditional updates return whether a row changed, so a stale caller sees ``False`` instead of a
 silent success.
 """
@@ -12,11 +14,14 @@ silent success.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
+from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.principals import Role
@@ -86,6 +91,17 @@ class AgentRepository(Protocol):
         """``SELECT ... FOR UPDATE`` the agent in the tenant; ``None`` if it is not there."""
         ...
 
+    def lock_shared(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        """``SELECT ... FOR SHARE`` the agent in the tenant; ``None`` if it is not there.
+
+        Keeps rotate, revoke and update (``FOR UPDATE``) out until commit while other share
+        holders run in parallel (policy ``PUT``, purchase creation; DATA_MODEL §16.10)."""
+        ...
+
+    def get(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        """The agent in the tenant, unlocked; ``None`` if it is not there."""
+        ...
+
     def update(
         self,
         tenant_id: uuid.UUID,
@@ -127,6 +143,14 @@ class CredentialRepository(Protocol):
         """Insert. Raises ``CredentialRotationConflictError`` if the agent already has a current
         credential or ``replaces_credential_id`` was already replaced, and
         ``CredentialHashCollisionError`` on a duplicate hash."""
+        ...
+
+    def get(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, credential_id: uuid.UUID
+    ) -> CredentialRow | None:
+        """The credential of the agent in the tenant, unlocked; ``None`` if it is not there.
+        The purchase-creation re-check (DATA_MODEL §16.8 step 2) reads it under the agent's
+        share lock, which keeps rotate and revoke out until commit."""
         ...
 
     def lock_current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> CredentialRow | None: ...
@@ -252,6 +276,211 @@ class TenantMembershipRepository(Protocol):
     ) -> bool:
         """Set the role's flag and ``updated_at`` if the flag is not already set. Role flags
         only go from ``false`` to ``true`` in M1 (DATA_MODEL §8.3)."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class SpendingPolicyRow:
+    """One ``spending_policies`` row: the agent's policy and its current version number."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    current_version: int
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyLimitRow:
+    """One ``policy_limits`` row of a version (integer minor units, DATA_MODEL §16.3)."""
+
+    currency: str
+    per_transaction_max_minor: int
+    approval_threshold_minor: int
+    daily_limit_minor: int
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyVersionRow:
+    """One immutable ``policy_versions`` row with its ``policy_limits`` rows.
+
+    ``limits`` is ordered by currency and the merchant lists in code-point order, the order
+    of the canonical document (DATA_MODEL §16.7 (2))."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    policy_id: uuid.UUID
+    version: int
+    limits: tuple[PolicyLimitRow, ...]
+    allowed_merchants: tuple[str, ...]
+    blocked_merchants: tuple[str, ...]
+    valid_until: datetime | None
+    content_hash: bytes
+    created_by: uuid.UUID
+    effective_at: datetime
+    created_at: datetime
+
+    def __repr__(self) -> str:
+        return f"PolicyVersionRow(id={self.id!s}, version={self.version})"
+
+
+class SpendingPolicyRepository(Protocol):
+    """``spending_policies``: the per-agent serialisation point of a policy ``PUT`` (§16.9).
+    Nothing deletes a policy; only ``current_version`` and ``updated_at`` ever change."""
+
+    def add_if_absent(self, policy: SpendingPolicyRow) -> bool:
+        """``INSERT ... ON CONFLICT ON CONSTRAINT spending_policies_agent_key DO NOTHING``;
+        ``True`` if this row was inserted. Waits on a concurrent uncommitted insert for the
+        same agent, then returns ``False`` if that one committed."""
+        ...
+
+    def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> SpendingPolicyRow | None:
+        """``SELECT ... FOR UPDATE`` the agent's policy; ``None`` if the agent has none."""
+        ...
+
+    def advance(
+        self, tenant_id: uuid.UUID, policy_id: uuid.UUID, *, expected_version: int, now: datetime
+    ) -> bool:
+        """``current_version = expected_version + 1`` if it is still ``expected_version``."""
+        ...
+
+
+class PolicyVersionRepository(Protocol):
+    """``policy_versions`` and ``policy_limits``: insert and read only (PR-4)."""
+
+    def add(self, version: PolicyVersionRow) -> None:
+        """Insert the version and one ``policy_limits`` row per limit. Raises
+        ``PolicyVersionConflictError`` if the version number is taken
+        (``policy_versions_policy_version_key``, DATA_MODEL §16.14)."""
+        ...
+
+    def current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> PolicyVersionRow | None:
+        """The version ``spending_policies.current_version`` points at; ``None`` if the agent
+        has no policy."""
+        ...
+
+    def list_versions(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        *,
+        before_version: int | None,
+        limit: int,
+    ) -> list[PolicyVersionRow]:
+        """Version descending, strictly below ``before_version`` when given."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseRequestRow:
+    """One ``purchase_requests`` row (DATA_MODEL §16.3). ``policy_snapshot`` is the canonical
+    policy document (§16.7 (2)) and is ``None`` exactly when ``policy_version_id`` is."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    merchant_id: str
+    amount_minor: int
+    currency: str
+    purpose: str
+    description: str | None
+    status: PurchaseStatus
+    decision: Decision
+    reason_codes: tuple[ReasonCode, ...]
+    policy_version_id: uuid.UUID | None
+    policy_snapshot: Mapping[str, object] | None
+    request_hash: bytes
+    created_at: datetime
+    updated_at: datetime
+
+    def __repr__(self) -> str:
+        # purpose and description are caller text and stay out of logs.
+        return f"PurchaseRequestRow(id={self.id!s}, decision={self.decision.value})"
+
+
+@dataclass(frozen=True, slots=True)
+class IdempotencyRecordRow:
+    """One ``idempotency_records`` row (DATA_MODEL §16.3, §16.5). ``response_*`` are ``None``
+    only inside the creating transaction."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    operation: str
+    idempotency_key: str
+    request_hash: bytes
+    resource_id: uuid.UUID
+    response_status: int | None
+    response_body: bytes | None
+    created_at: datetime
+    expires_at: datetime
+
+    def __repr__(self) -> str:
+        # The key is caller input that may be pasted from anywhere; never printed.
+        return f"IdempotencyRecordRow(id={self.id!s}, resource_id={self.resource_id!s})"
+
+
+class PurchaseRequestRepository(Protocol):
+    """``purchase_requests``: insert and read only in M2 (no ``UPDATE`` grant, PR-8)."""
+
+    def add(self, request: PurchaseRequestRow) -> None:
+        """Insert. Every constraint violation propagates (``500``, DATA_MODEL §16.14): the use
+        case validated the row first."""
+        ...
+
+    def get(
+        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> PurchaseRequestView | None:
+        """The request in ``tenant_id``, and of ``agent_id`` when given, with its judged
+        version's number; never the policy snapshot (ADR-083 (2)). ``None`` when absent."""
+        ...
+
+    def list_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None,
+        status: PurchaseStatus | None,
+        decision: Decision | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[PurchaseRequestView]:
+        """``created_at`` then ``id`` descending, strictly after the ``(created_at, id)``
+        position when given (API_SPEC §6.15). No policy snapshot."""
+        ...
+
+
+class IdempotencyRecordRepository(Protocol):
+    """``idempotency_records`` claim-first protocol (DATA_MODEL §16.8 steps 3, 3a, 8)."""
+
+    def claim(self, record: IdempotencyRecordRow) -> bool:
+        """``INSERT ... ON CONFLICT ON CONSTRAINT idempotency_records_scope_key DO NOTHING``;
+        ``True`` if this row was inserted. Waits on a concurrent uncommitted claim of the same
+        scope; a lock-wait timeout raises ``IdempotencyInProgressError``."""
+        ...
+
+    def get(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, operation: str, idempotency_key: str
+    ) -> IdempotencyRecordRow | None:
+        """The committed record of the scope, unlocked; ``None`` if there is none."""
+        ...
+
+    def delete_expired(self, tenant_id: uuid.UUID, record_id: uuid.UUID, now: datetime) -> bool:
+        """Delete the record if ``expires_at <= now`` (takeover of an expired key, F-49).
+        A lock-wait timeout raises ``IdempotencyInProgressError``."""
+        ...
+
+    def complete(
+        self,
+        tenant_id: uuid.UUID,
+        record_id: uuid.UUID,
+        *,
+        response_status: int,
+        response_body: bytes,
+    ) -> bool:
+        """Store the response on a claimed record whose response is still empty."""
         ...
 
 

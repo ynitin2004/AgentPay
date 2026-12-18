@@ -54,6 +54,27 @@ def test_catalogue_matches_data_model() -> None:
         "resource.not_found",
         "request.rejected",
         "membership.role_granted",
+        "policy.version_created",
+        "purchase_request.created",
+        "purchase_request.idempotency_conflict",
+    }
+    # DATA_MODEL §16.12.
+    assert METADATA_KEYS[AuditAction.PURCHASE_REQUEST_CREATED] == {
+        "decision",
+        "reason_codes",
+        "policy_version_id",
+        "merchant_id",
+        "amount_minor",
+        "currency",
+    }
+    assert METADATA_KEYS[AuditAction.PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT] == {
+        "idempotency_key_sha256"
+    }
+    assert METADATA_KEYS[AuditAction.POLICY_VERSION_CREATED] == {
+        "agent_id",
+        "policy_id",
+        "version",
+        "content_hash",
     }
     assert METADATA_KEYS[AuditAction.AGENT_CREATED] == {
         "name",
@@ -89,6 +110,8 @@ def test_resource_types_match_the_database_check() -> None:
         "agent",
         "agent_credential",
         "tenant_membership",
+        "policy_version",
+        "purchase_request",
     }
 
 

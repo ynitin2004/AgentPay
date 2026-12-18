@@ -10,7 +10,7 @@ Owner: `qa`. Rules come from `AGENTS.md` (Testing), `STANDARDS.md` §4–§6, an
 | 1. Fast | `tests/unit` (`tests/property` from M1) | Nothing | `make check` | the five lines of the `check` recipe (§2) | Every commit (G1) |
 | 2. Integration | `tests/integration` (`tests/contract` from M2) | Docker | `make test-integration` (also runs `tests/security`) | `uv run pytest tests/integration tests/security` | Every PR (G2); CI job `integration`, step "Integration and security tests" |
 | 3. Concurrency + security | `tests/concurrency`, `tests/security` | Docker (concurrency); nothing (current security tests) | `make test-concurrency`; security runs under `make test-integration` | `uv run pytest tests/concurrency` / `uv run pytest tests/security` | Every PR touching spending, grants, idempotency, auth, approvals, or the identity schema. CI runs both on every PR (M1-24): job `integration`, steps "Integration and security tests" and "Concurrency tests" |
-| 4. Failure injection | `tests/failure` | Compose stack | planned `make test-failure` | — | End of M5 and M6, then every milestone |
+| 4. Failure injection | `tests/failure` | Docker (database faults, from M2-07); Compose stack (broker and simulator faults, M5-M6) | planned `make test-failure` | `uv run pytest tests/failure` | Every PR: CI job `integration`, step "Failure-injection tests" (its own process, one container at a time). Compose-stack scenarios at the end of M5 and M6, then every milestone |
 | 5. Load | `load/` (k6) | Compose stack | planned `make bench` | — | End of M3, M5, M6, M9 |
 | All | `tests/` | Docker | `make test` | `uv run pytest tests` | Milestone gate (G3) |
 
@@ -26,6 +26,7 @@ Run everything from the repository root after `uv sync`.
 | Commit gate (G1) | `make check` | `uv run ruff check .` · `uv run ruff format --check .` · `uv run mypy packages apps` · `uv run lint-imports` · `uv run pytest tests/unit` |
 | Integration tier (as CI runs it) | `make test-integration` | `uv run pytest tests/integration tests/security` |
 | Concurrency tier (as CI runs it) | `make test-concurrency` | `uv run pytest tests/concurrency` |
+| Failure-injection tier (as CI runs it) | — | `uv run pytest tests/failure` |
 | Everything | `make test` | `uv run pytest tests` |
 | Only integration-marked tests | — | `uv run pytest -m integration` |
 | Everything except Docker tests | — | `uv run pytest -m "not integration"` |
@@ -685,9 +686,65 @@ Fixed and now asserted normally:
   directly after a visible character, and are still refused at the start, as the whole name,
   or after whitespace or an invisible character;
   `UQ::test_a_trailing_modifier_is_allowed_only_directly_after_a_visible_character`).
-- Observation QA-M1-O1 (Low, for design): an agent or tenant name may contain a whole
-  `agp_<id>_<secret>`; it is stored and returned as given (the log formatter redacts it). No
-  rule refuses it, unlike correlation IDs (ADR-069) and paths (ADR-072).
+- Observation QA-M1-O1 (Low, for design): an agent or tenant name could contain a whole
+  `agp_<id>_<secret>`. **Closed 2026-12-18 (QA on `8039320`)** by ADR-089: M2-13 (API `422`,
+  NFKC look-alikes included; `tests/integration/test_admin_endpoints_qa.py`,
+  `tests/security/test_credential_shaped_names.py`) and M2-04a's `CHECK`s
+  (`tests/integration/test_m2_schema_qa.py`). Residual QA-M2-13-O1 (Low, for design): an
+  invisible character inside the prefix (U+00AD, U+200D) is still accepted.
+- M2-04a QA (2026-12-18, `8039320` with uncommitted QA tests):
+  `tests/integration/test_m2_schema_qa.py` (121 passed, 2 xfailed) checks §16.3–§16.4 from
+  the DDL: privileges, the M2-only status list, money and currency ranges, tenant-consistent
+  composite FKs, both deferred FKs, the idempotency scope key, the ADR-089 `CHECK`s and an
+  exact catalogue round trip. Defect QA-M2-04a-1 (Low): the merchant-list `CHECK`s accept
+  an element containing `,` (`{"x,y"}` joins to a valid list), contrary to the §16.3 comment;
+  `agentpay.policy` refuses it, so only a writer that bypasses it is exposed (strict xfail
+  `test_the_database_refuses_a_comma_inside_a_merchant_element`).
+  `test_identity_schema_qa.py`'s NOT NULL tests now cover the five §16.3 tables.
+- M2-07/M2-09/M2-10/M2-11 QA (2026-12-18, `2df40aa` with uncommitted QA tests), all over HTTP
+  against real PostgreSQL and asserted from the rows:
+  `tests/integration/test_create_purchase_request_qa.py` (37: human token, missing scope,
+  expired and revoked credentials, rotation keeps the key scope, body-supplied
+  `tenant_id`/`agent_id`/outcome fields, unknown fields, every §1.7 amount token incl.
+  `"6499900"`, `agp_` in any case in `purpose`/`description`, oversized body, key rules incl. the
+  128-character boundary, replay writes no row of any kind, five altered payloads all `409` with
+  the record unchanged, each request judged by the version current at it with the snapshot
+  hashing to that version, a `DENY` with three hard codes, one audit row per purchase in its
+  transaction); `tests/integration/test_policy_decision_matrix_qa.py` (28: every hard reason
+  alone and combined, the §13.3 skips, all ADR-080 boundaries, threshold `0` and `= max`, an
+  expired and a future `valid_until`, per-currency limits); `tests/unit/test_purchase_status_qa.py`
+  (83: every status pair against §16.6); `tests/concurrency/test_idempotency_same_key_races.py`
+  (C-2, C-3, mixed payloads, and a claim held past the 2 s lock timeout → `409
+  idempotency_in_progress`; 12 contenders forced to meet behind the agent row lock; each test
+  ends with `INVARIANT_SQL`: one created-audit row per purchase in its transaction, every record
+  matching its purchase, no status outside the M2 set);
+  `tests/integration/test_idempotency_janitor_qa.py` (2: the real janitor removes only the
+  expired record, purchases stay, the freed key is a new purchase, the live key replays).
+- M2-08 QA (2026-12-18, `7ecbe95` with the uncommitted QA file), over HTTP against real
+  PostgreSQL: `tests/integration/test_list_purchase_requests_qa.py` (31 passed, 8.1 s, run
+  alone under the Docker lock). Covers: an agent sees only its own requests and another
+  agent's ID is the same `404` body as an unknown ID with an R17 row naming the caller; a
+  `purchase:read`-only agent lists `[]` and cannot create; `agent_id` from an agent (own,
+  other, malformed, empty) is `422 forbidden_field` and audited; `tenant_admin`, `approver`
+  and both see the tenant in the documented order; another tenant's agent and human get
+  empty lists and `404`s; a human with no membership and a platform admin get `403
+  insufficient_role` with `required_role: "approver"`; a revoked agent gets `401` and its
+  history stays readable by humans; detail bytes equal the creation body for `AUTHORIZE`,
+  `REQUIRE_HUMAN_APPROVAL`, `DENY` and `POLICY_NOT_CONFIGURED` (null version) also after a
+  newer policy version, list items equal them, no `policy_snapshot`/`request_hash`; reads
+  and pagination write no audit or security-event row; status/decision/agent filters
+  against an oracle over the stored rows, case-sensitive enums, duplicate parameters `422`;
+  order with five requests forced onto one `created_at` (table owner `UPDATE`) walked at
+  limits 1, 2, 3, 100 equals (`created_at`, `id`) descending computed in Python; default page
+  50 and limits 1/100 on 52 rows, ten malformed limits `422`; a cursor reused with any of
+  six other filter sets is `400 invalid_cursor`, also an agent presenting a human's
+  agent-filtered cursor; agent-list and policy-history cursors and 28 tampered cursors
+  (version, timestamp and UUID spellings, extra or missing keys, duplicate key, float, NaN,
+  non-object, non-UTF-8, padding, over 256 characters) are `400` with no echo and no rows
+  written (the test also allows `422` for a NUL value only); a stolen and a far-future edited cursor never return rows outside the
+  presenter's tenant, or for an agent outside its own requests; detail with any query
+  parameter is `422`; ADR-090 in `purpose`/`description` (see SECURITY.md). No defect found.
+  Not mutation-checked.
 
 ## 5. Rules
 

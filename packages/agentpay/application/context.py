@@ -39,6 +39,21 @@ class AdminContext:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentContext:
+    """An authenticated agent: tenant, agent and the credential it presented, all from the
+    verified credential and its stored row (ADR-014), never from the request body."""
+
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    credential_id: uuid.UUID
+    correlation_id: str
+
+    @property
+    def actor(self) -> Actor:
+        return Actor.agent(self.agent_id)
+
+
+@dataclass(frozen=True, slots=True)
 class PlatformAdminContext:
     """A human holding the server-side ``platform_admin`` flag (ADR-057), its audit actor, and
     the request's correlation ID.

@@ -7,10 +7,12 @@ subclasses in ``agentpay.identity`` (``422 validation_error``).
 
 from __future__ import annotations
 
+import uuid
 from typing import ClassVar
 
 from agentpay.application.ports import AuthenticationUnavailableCause
 from agentpay.domain.principals import ActorType
+from agentpay.identity.rejections import AuthFailureReason
 
 
 class ApplicationError(Exception):
@@ -41,6 +43,87 @@ class CredentialRotationConflictError(ApplicationError):
     """``replaces_credential_id`` is not the agent's current credential (lost race or stale)."""
 
     code = "credential_rotation_conflict"
+
+
+class PolicyVersionConflictError(ApplicationError):
+    """A policy ``PUT`` whose ``base_version`` is not the agent's current version and whose
+    document differs from the current one (ADR-082). ``current_version`` is ``None`` when the
+    agent has no policy; after a bypassed lock (``policy_versions_policy_version_key``) it is
+    the version found to exist, a lower bound of the current one (DATA_MODEL §16.14)."""
+
+    code = "policy_version_conflict"
+
+    def __init__(self, current_version: int | None) -> None:
+        super().__init__("policy version conflict")
+        self.current_version = current_version
+
+
+class PurchaseRequestNotFoundError(ApplicationError):
+    """No such request visible to the caller: unknown, another tenant's, or (for an agent)
+    another agent's request are indistinguishable (API_SPEC §6.16)."""
+
+    code = "not_found"
+
+
+class PolicyNotFoundError(ApplicationError):
+    """The agent exists in the caller's tenant but has no policy version yet."""
+
+    code = "policy_not_found"
+
+
+class InvalidPolicyError(ValueError):
+    """A policy document that breaks API_SPEC §13.1 (``422 validation_error``). ``field`` is
+    the body field it concerns; the message never echoes caller input."""
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+class InvalidPurchaseRequestError(ValueError):
+    """A purchase-request body that breaks API_SPEC §6.14 / §1.4 / §1.7 (``422
+    validation_error``). ``field`` is the body field; the message never echoes caller input."""
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
+class InvalidIdempotencyKeyError(ApplicationError):
+    """``Idempotency-Key`` present but not 1-128 of ``[A-Za-z0-9._:-]``, or containing
+    ``agp_`` (API_SPEC §5.2, ADR-084). The value is never echoed or logged."""
+
+    code = "invalid_idempotency_key"
+
+
+class IdempotencyKeyConflictError(ApplicationError):
+    """Same idempotency scope, different canonical request hash (ADR-023). ``resource_id`` is
+    the purchase request the key already created; it goes to the audit row, not the caller."""
+
+    code = "idempotency_key_conflict"
+
+    def __init__(self, resource_id: uuid.UUID) -> None:
+        super().__init__("idempotency key conflict")
+        self.resource_id = resource_id
+
+
+class IdempotencyInProgressError(ApplicationError):
+    """The first request with this key did not finish within the lock wait (DATA_MODEL §16.8
+    step 3, §16.14). Nothing was created; the caller retries."""
+
+    code = "idempotency_in_progress"
+
+
+class CredentialNoLongerValidError(ApplicationError):
+    """The identity re-check inside a create transaction (ADR-083) found the agent revoked or
+    the presenting credential revoked or expired since authentication: ``401``. ``reason`` is
+    the ``AuthFailureReason`` value recorded as ``auth.rejected`` (R6-R8)."""
+
+    code = "credential_revoked"
+
+    def __init__(self, reason: AuthFailureReason) -> None:
+        super().__init__(f"credential no longer valid ({reason.value})")
+        self.reason = reason
 
 
 class AuthenticationUnavailableError(ApplicationError):

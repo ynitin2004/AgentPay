@@ -14,9 +14,15 @@ from agentpay.application.authenticate_agent import AuthenticateAgent
 from agentpay.application.authenticate_human import AuthenticateHuman
 from agentpay.application.authenticate_request import AuthenticateAgentRequest
 from agentpay.application.authentication_rejections import AuthenticationRejections
+from agentpay.application.create_policy_version import CreatePolicyVersion
+from agentpay.application.create_purchase_request import CreatePurchaseRequest
 from agentpay.application.create_tenant import CreateTenant
 from agentpay.application.get_agent import GetAgent
+from agentpay.application.get_current_policy import GetCurrentPolicy
+from agentpay.application.get_purchase_request import GetPurchaseRequest
 from agentpay.application.list_agents import ListAgents
+from agentpay.application.list_policy_versions import ListPolicyVersions
+from agentpay.application.list_purchase_requests import ListPurchaseRequests
 from agentpay.application.ports import (
     AUTHENTICATION_UNAVAILABLE_PRINCIPAL_TYPES,
     AuthenticationUnavailableCause,
@@ -34,6 +40,8 @@ from agentpay.application.rotate_credential import RotateCredential
 from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.application.update_agent import UpdateAgent
 from agentpay.audit.records import SecurityEventReason
+from agentpay.identity.human_access import HumanAuthority
+from agentpay.identity.scopes import Scope
 from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.infrastructure.random_secrets import TokenSecretGenerator
@@ -45,14 +53,17 @@ from agentpay.infrastructure.readiness import (
 )
 from agentpay.infrastructure.settings import Settings
 from agentpay.observability.metrics import AuthenticationMetrics
-from apps.api.auth import AgentAuthentication, AgentAuthServices, HumanAccess
+from apps.api.auth import AgentAuthentication, AgentAuthServices, HumanAccess, ReaderAccess
 from apps.api.errors import install_error_handlers
 from apps.api.health import ReadinessProbe, health_router
 from apps.api.middleware import RequestContextMiddleware
+from apps.api.purchase_schemas import render_purchase_request
 from apps.api.request_size import RequestBodyLimitMiddleware
 from apps.api.routers.agents import agents_router
+from apps.api.routers.policies import policies_router
+from apps.api.routers.purchase_requests import purchase_requests_router
 from apps.api.routers.tenants import tenants_router
-from apps.api.services import IdentityAdminServices
+from apps.api.services import IdentityAdminServices, PolicyServices, PurchaseServices
 
 
 def readiness_probe(checks: Sequence[ReadinessCheck], timeout_seconds: float) -> ReadinessProbe:
@@ -120,18 +131,55 @@ def identity_admin_services(
     )
 
 
+def policy_services(
+    uow_factory: UnitOfWorkFactory,
+    record_failures: RejectionRecordFailureCounter,
+    counter: SecurityEventCounter,
+) -> PolicyServices:
+    """Wire the policy use cases (DATA_MODEL §16.9, API_SPEC §6.11-§6.13)."""
+    clock = SystemClock()
+    ids = UuidV7Generator()
+    return PolicyServices(
+        create_policy_version=CreatePolicyVersion(uow_factory, clock, ids),
+        get_current_policy=GetCurrentPolicy(uow_factory, clock),
+        list_policy_versions=ListPolicyVersions(uow_factory, clock),
+        record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
+    )
+
+
+def purchase_services(
+    uow_factory: UnitOfWorkFactory,
+    record_failures: RejectionRecordFailureCounter,
+    counter: SecurityEventCounter,
+) -> PurchaseServices:
+    """Wire the purchase-request use cases (DATA_MODEL §16.8, API_SPEC §6.14)."""
+    clock = SystemClock()
+    ids = UuidV7Generator()
+    return PurchaseServices(
+        create_purchase_request=CreatePurchaseRequest(
+            uow_factory, clock, ids, render_purchase_request
+        ),
+        list_purchase_requests=ListPurchaseRequests(uow_factory),
+        get_purchase_request=GetPurchaseRequest(uow_factory),
+        record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
+    )
+
+
 def create_app(
     settings: Settings,
     readiness_checks: Sequence[ReadinessCheck] | None = None,
     agent_auth: AgentAuthServices | None = None,
     identity_admin: IdentityAdminServices | None = None,
+    policies: PolicyServices | None = None,
+    purchases: PurchaseServices | None = None,
 ) -> FastAPI:
     """Build the API. ``readiness_checks`` defaults to ``dependency_readiness_checks``.
 
     ``agent_auth`` is what every endpoint authenticates with; without it they answer
     ``503 authentication_unavailable`` (fail closed). The human-only endpoints also need
-    ``identity_admin`` and fail closed the same way without it. The process entrypoint always
-    supplies both.
+    ``identity_admin`` (tenants and agents) or ``policies`` (policy endpoints), and the
+    purchase-request endpoint ``purchases``; each fails closed the same way without it. The
+    process entrypoint always supplies all of them.
 
     Raises ``ValueError`` if ``readiness_checks`` is empty: ``/readyz`` must check at least one
     dependency, or it would report ready with nothing verified.
@@ -153,6 +201,21 @@ def create_app(
     app.include_router(
         agents_router(
             AgentAuthentication(agent_auth).principal, human_access.tenant_admin, identity_admin
+        )
+    )
+    policy_access = HumanAccess(agent_auth if policies is not None else None)
+    app.include_router(policies_router(policy_access.tenant_admin, policies))
+    purchase_auth = agent_auth if purchases is not None else None
+    purchase_access = AgentAuthentication(purchase_auth)
+    # ADR-083 (2): an agent reads its own requests; tenant admins and approvers read all.
+    purchase_reader = ReaderAccess(purchase_auth).agent_or_human(
+        Scope.PURCHASE_READ,
+        (HumanAuthority.TENANT_ADMIN, HumanAuthority.APPROVER),
+        reported=HumanAuthority.APPROVER,
+    )
+    app.include_router(
+        purchase_requests_router(
+            purchase_access.context(Scope.PURCHASE_CREATE), purchase_reader, purchases
         )
     )
     return app

@@ -410,8 +410,8 @@ def test_a_full_identity_flow_leaves_no_raw_credential_or_token_in_logs_or_rows(
         assert client.get("/v1/agents/me", headers={"Authorization": f"Bearer {second}"}).is_success
         client.get(f"/v1/agents/{second}", headers={"X-Correlation-ID": second})
         client.get(f"/v1/agents/x%3Ftoken={second}")
-        # Not sent as an agent name: a name is client data and is stored as given (observation
-        # QA-M1-O1 in docs/TESTING.md: no rule refuses agp_ in a name).
+        # Not sent as an agent name: a name containing agp_ is refused (ADR-089, M2-13; see
+        # the credential-shaped-name test below).
         revoked = client.post(f"/v1/agents/{agent['agent_id']}/revoke")
         assert revoked.status_code == 200, revoked.text
         assert (
@@ -456,3 +456,48 @@ class _CapturingHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         self.lines.append(self.format(record))
+
+
+# ---- M2-13: credential-shaped names are refused and never echoed (ADR-089, QA-M1-O1) ----------
+
+FULL_WIDTH_AGP_ = "".join(map(chr, (0xFF41, 0xFF47, 0xFF50, 0xFF3F)))  # NFKC folds it to agp_
+
+
+@pytest.mark.parametrize("shape", ["x{m}agp_y", "AGP_{m}", "{m}aGp_", FULL_WIDTH_AGP_ + "{m}"])
+def test_a_credential_shaped_name_is_refused_on_create_tenant_register_and_rename(
+    client: TestClient, caller: Caller, app: psycopg.Connection, shape: str
+) -> None:
+    tenant = _create_tenant(client, caller)
+    agent = _register(client)
+    marker = uuid.uuid4().hex
+    name = shape.format(m=marker)
+    before_counts = _tenant_counts(app, tenant["tenant_id"])
+    before_agent = _state(app, agent["agent_id"])
+    handler = _CapturingHandler()
+    root = logging.getLogger()
+    old_level = root.level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        responses = [
+            client.post("/v1/tenants", json={"name": name}),
+            client.post("/v1/agents", json={"name": name, "scopes": ["purchase:read"]}),
+            client.patch(f"/v1/agents/{agent['agent_id']}", json={"name": name}),
+        ]
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(old_level)
+
+    for response in responses:
+        assert response.status_code == 422, response.text
+        assert response.headers["content-type"].startswith("application/problem+json")
+        body = response.json()
+        assert body["code"] == "validation_error"
+        assert [error["location"] for error in body["errors"]] == [["body", "name"]]
+        assert marker not in response.text
+        assert "agp_" not in response.text.casefold()
+    assert _tenants_named(app, name) == 0
+    assert _tenant_counts(app, tenant["tenant_id"]) == before_counts
+    assert _state(app, agent["agent_id"]) == before_agent
+    assert handler.lines, "nothing was logged, so the search below proves nothing"
+    assert not [line for line in handler.lines if marker in line]

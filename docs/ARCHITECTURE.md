@@ -99,7 +99,7 @@ flowchart LR
 | --- | --- | --- | --- | --- |
 | API | `apps/api` | Authenticates agents and humans; runs synchronous use cases; returns decisions; claims executions and returns 202 | PostgreSQL, Redis | M0 (health), M1–M5 (features) |
 | Execution worker | `apps/worker`, role `execution-worker` | Dispatches claimed executions to the simulator, retries, settles results | PostgreSQL, simulator; Redpanda from M6 | M5 |
-| Janitor | `apps/worker`, role `janitor` | Idempotency retention (M2), reservation and request expiry (M3, M4), grant expiry and stale-execution sweep (M5, ADR-051) | PostgreSQL | M2 job, process in Compose by M5-10 |
+| Janitor | `apps/worker`, role `janitor` | Idempotency retention (M2), reservation and request expiry (M3, M4), grant expiry and stale-execution sweep (M5, ADR-051) | PostgreSQL | M2 (M2-11): `python -m apps.worker`, Compose service `worker` |
 | Outbox publisher | `apps/worker`, role `outbox-publisher` | Publishes unpublished outbox rows, marks them after broker ack | PostgreSQL, Redpanda | M6 |
 | Webhook sender | `apps/worker`, role `webhook-sender` | Signed customer webhooks | PostgreSQL | M8, only if M8-05 says yes |
 | Merchant simulator | `apps/merchant-simulator` | Simulated purchase; one durable result per `execution_id`; admin-only scenario config | Its own durable store (see gap G10) | M5 |
@@ -604,7 +604,7 @@ an ADR is proposed.
 | G11 | Relationship between request `expires_at`, reservation `expires_at`, and the retry window; the janitor must never expire a reservation whose purchase is `EXECUTING` | Rule stated in §8.2; values not set | M3-01, M5-02 |
 | G12 | Authentication failures with an unknown credential have no tenant, but `audit_events.tenant_id` is tenant-owned | Resolved: `security_events` (ADR-058); table in `docs/DATA_MODEL.md` §3.7 | — |
 | G13 | No task builds request-size limits, or alert rules for outbox backlog age (A20) | Request-size limit built in M1-11 (API_SPEC §1.3, `apps/api/request_size.py`); backlog alert not resolved | M6-12 |
-| G14 | The janitor job exists from M2-11, but the worker process enters Compose only at M5-10 | Not resolved | Coordinator / M2 |
+| G14 | The janitor job exists from M2-11, but the worker process enters Compose only at M5-10 | Resolved: M2-11 adds the worker process to Compose (service `worker`) | — |
 | G15 | `approvals.idempotency_key` column vs the shared `idempotency_records` table for approval idempotency | Not resolved | M4-01, M4-02 |
 | G16 | Policy re-evaluation is required "at approval and execution"; grant issuance sits between. §8.1 re-evaluates at both issuance and execute claim | Confirm | M5-02 |
 

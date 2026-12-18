@@ -1,5 +1,7 @@
-"""Request input for the human-only endpoints, read only after the caller is authorised
-(API_SPEC §1.4, §1.6, §5; DATA_MODEL §9.8, §14).
+"""Request input for the human-only endpoints and ``POST /v1/purchase-requests``, read only
+after the caller is authorised (API_SPEC §1.4, §1.6, §5; DATA_MODEL §9.8, §14). The purchase
+endpoint requires ``Idempotency-Key`` instead of refusing it (``InputRules``,
+``400 idempotency_key_required`` / ``invalid_idempotency_key``, API_SPEC §5.2).
 
 FastAPI would parse a declared body parameter before any dependency runs, so an
 unauthenticated caller could learn how its body was parsed (API_SPEC §1.6 note). Instead no
@@ -13,7 +15,8 @@ order of checks:
    as ``request.rejected`` in the caller's tenant, or as a ``security_events`` row with reason
    ``forbidden_field`` for a platform admin with no tenant (R18, ADR-073);
 4. ``422 validation_error`` for malformed JSON, a body that is not an object, a duplicate key,
-   ``null``, unknown query parameters, or a body on an endpoint that takes none.
+   ``null`` (unless the endpoint allows it for that field), unknown query parameters, or a
+   body on an endpoint that takes none.
 
 Field-level validation (types, unknown fields) is done by the route with the endpoint's
 transport model, and the business rules by the use case; both answer ``422
@@ -36,7 +39,9 @@ from typing import Annotated, Any, NoReturn, Protocol
 from fastapi import Depends, Request
 from pydantic import BaseModel, ValidationError
 
-from agentpay.application.context import PlatformAdminContext, RequestOrigin
+from agentpay.application.context import AgentContext, PlatformAdminContext, RequestOrigin
+from agentpay.application.create_purchase_request import check_idempotency_key
+from agentpay.application.errors import InvalidIdempotencyKeyError
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.audit.actions import SERVER_OWNED_FIELDS
 from agentpay.audit.records import Actor
@@ -78,6 +83,16 @@ class InputRules:
     allowed_owned_fields: frozenset[str] = frozenset()
     """Server-owned names this endpoint accepts (``scopes`` on register, ``status`` on PATCH)."""
     query_fields: frozenset[str] = frozenset()
+    nullable_fields: frozenset[str] = frozenset()
+    """Body fields whose contract allows ``null`` (policy ``base_version``, ``valid_until``);
+    every other top-level ``null`` is refused here."""
+    idempotency_key_required: bool = False
+    """``POST /v1/purchase-requests`` only (API_SPEC §5.2): the key is required and checked
+    instead of refused with ``idempotency_not_supported``."""
+    agent_query_fields: frozenset[str] | None = None
+    """The query parameters an agent caller may send, when fewer than ``query_fields``
+    (``GET /v1/purchase-requests``: no ``agent_id``, ADR-083 (2)). A server-owned name
+    outside it is ``422 forbidden_field`` for an agent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +102,8 @@ class AdminRequest[C]:
     body: Mapping[str, Any]
     """The decoded JSON object; empty when the endpoint takes no body."""
     query: Mapping[str, str]
+    idempotency_key: str | None = None
+    """The checked ``Idempotency-Key``; set exactly when the rules require one."""
 
 
 def problem(
@@ -161,9 +178,14 @@ def admin_input[C: AuthorisedCaller](
     ) -> AdminRequest[Any]:
         caller, raw = received
         origin = request_origin(request)
+        key = _idempotency_key(request, raw, rules, origin)
         body = _check(request, raw, rules, caller, origin, record)
         return AdminRequest(
-            caller=caller, origin=origin, body=body, query=dict(request.query_params)
+            caller=caller,
+            origin=origin,
+            body=body,
+            query=dict(request.query_params),
+            idempotency_key=key,
         )
 
     return checked_input
@@ -180,7 +202,11 @@ def _check(
     mutating = rules.body is not BodyRule.IGNORED
     if mutating and raw:
         _require_json_media_type(request, origin)
-    if mutating and IDEMPOTENCY_KEY_HEADER in request.headers:
+    if (
+        mutating
+        and not rules.idempotency_key_required
+        and IDEMPOTENCY_KEY_HEADER in request.headers
+    ):
         raise problem(
             ProblemCode.IDEMPOTENCY_NOT_SUPPORTED,
             400,
@@ -188,6 +214,9 @@ def _check(
             origin,
         )
     query = request.query_params.multi_items()
+    query_fields = rules.query_fields
+    if rules.agent_query_fields is not None and isinstance(caller, AgentContext):
+        query_fields = rules.agent_query_fields
     decoded: Any = None
     body_error: dict[str, Any] | None = None
     if mutating and (raw or rules.body is BodyRule.JSON_OBJECT):
@@ -199,7 +228,7 @@ def _check(
         for name in names
         if name in SERVER_OWNED_FIELDS
         and not (location == "body" and name in rules.allowed_owned_fields)
-        and not (location == "query" and name in rules.query_fields)
+        and not (location == "query" and name in query_fields)
     ]
     if forbidden:
         _record_forbidden(caller, sorted({name for _, name in forbidden}), origin, record)
@@ -213,7 +242,7 @@ def _check(
                 for location, name in forbidden
             ],
         )
-    errors = _query_errors(query, rules)
+    errors = _query_errors(query, query_fields)
     if body_error is not None:
         errors.insert(0, body_error)
     elif rules.body is BodyRule.EMPTY and raw:
@@ -222,11 +251,42 @@ def _check(
         errors[:0] = [
             error_item(["body", name], "Must not be null.", "null_not_allowed")
             for name, value in decoded.items()
-            if value is None
+            if value is None and name not in rules.nullable_fields
         ]
     if errors:
         raise validation_error(origin, errors)
     return decoded if rules.body is BodyRule.JSON_OBJECT else {}
+
+
+def _idempotency_key(
+    request: Request, raw: bytes, rules: InputRules, origin: RequestOrigin
+) -> str | None:
+    """The required ``Idempotency-Key``, after the media type and before the body checks
+    (API_SPEC §1.6 step 6). The value is never echoed or logged."""
+    if not rules.idempotency_key_required:
+        return None
+    if raw:
+        _require_json_media_type(request, origin)
+    values = request.headers.getlist(IDEMPOTENCY_KEY_HEADER)
+    if not values:
+        raise problem(
+            ProblemCode.IDEMPOTENCY_KEY_REQUIRED,
+            400,
+            "This endpoint requires an Idempotency-Key header.",
+            origin,
+        )
+    try:
+        if len(values) != 1:
+            raise InvalidIdempotencyKeyError()
+        return check_idempotency_key(values[0])
+    except InvalidIdempotencyKeyError:
+        raise problem(
+            ProblemCode.INVALID_IDEMPOTENCY_KEY,
+            400,
+            "The Idempotency-Key must be sent once, as 1 to 128 characters from"
+            " A-Z, a-z, 0-9, '.', '_', ':' and '-', and must not contain a credential.",
+            origin,
+        ) from None
 
 
 def _require_json_media_type(request: Request, origin: RequestOrigin) -> None:
@@ -289,11 +349,13 @@ def _decode(raw: bytes) -> tuple[Any, dict[str, Any] | None]:
     return decoded, None
 
 
-def _query_errors(query: list[tuple[str, str]], rules: InputRules) -> list[dict[str, Any]]:
+def _query_errors(
+    query: list[tuple[str, str]], query_fields: frozenset[str]
+) -> list[dict[str, Any]]:
     errors: list[dict[str, Any]] = []
     seen: set[str] = set()
     for name, _ in query:
-        if name not in rules.query_fields:
+        if name not in query_fields:
             # The name is caller input and is not echoed.
             errors.append(error_item(["query"], "Unknown query parameter.", "extra_forbidden"))
         elif name in seen:

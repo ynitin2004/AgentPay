@@ -150,10 +150,16 @@ class RecordRejection:
         self._write(AuditAction.ACCESS_DENIED, build)
 
     def not_found(
-        self, tenant_id: uuid.UUID, actor: Actor, requested_id: str, origin: RequestOrigin
+        self,
+        tenant_id: uuid.UUID,
+        actor: Actor,
+        requested_id: str,
+        origin: RequestOrigin,
+        resource_type: ResourceType = ResourceType.AGENT,
     ) -> None:
         """R17: ``resource.not_found`` in the caller's tenant. The requested ID is stored only
-        when it is a canonical UUID, as ``resource_id``; never as text. Never raises."""
+        when it is a canonical UUID, as ``resource_id`` of ``resource_type`` (the kind the path
+        names); never as text. Never raises."""
 
         def build() -> AuditRecord:
             resource_id = canonical_uuid(requested_id)
@@ -163,7 +169,7 @@ class RecordRejection:
                 created_at=self._clock.now(),
                 actor=actor,
                 action=AuditAction.RESOURCE_NOT_FOUND,
-                resource_type=None if resource_id is None else ResourceType.AGENT,
+                resource_type=None if resource_id is None else resource_type,
                 resource_id=resource_id,
                 correlation_id=origin.correlation_id,
                 metadata={

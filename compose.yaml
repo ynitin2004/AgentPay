@@ -11,7 +11,8 @@
 # *_PUBLISHED_PORT variables (in a .env file next to this one, or in the shell).
 #
 # Memory limits (Docker on the development machine has about 7.6 GiB):
-#   postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (Seastar --memory 1G), api 512 MiB.
+#   postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (Seastar --memory 1G), api 512 MiB,
+#   worker 256 MiB.
 
 name: agentpay
 
@@ -129,6 +130,35 @@ services:
       redpanda:
         condition: service_healthy
     mem_limit: 512m
+    restart: unless-stopped
+
+  worker:
+    # Same image as the API, different entrypoint. M2 runs one role: the idempotency janitor
+    # (docs/DATA_MODEL.md §16.11). It needs PostgreSQL only: no pepper, Redis, or Redpanda.
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agentpay-api:local
+    command: ["python", "-m", "apps.worker"]
+    environment:
+      AGENTPAY_ENVIRONMENT: local
+      AGENTPAY_LOG_LEVEL: ${AGENTPAY_LOG_LEVEL:-INFO}
+      AGENTPAY_POSTGRES_HOST: postgres
+      AGENTPAY_POSTGRES_PORT: "5432"
+      AGENTPAY_POSTGRES_DB: ${POSTGRES_DB:-agentpay}
+      # Connects as the application role, like the API (ADR-087: no third role).
+      AGENTPAY_POSTGRES_APP_PASSWORD: ${AGENTPAY_POSTGRES_APP_PASSWORD:-agentpay-local-only}
+      AGENTPAY_JANITOR_INTERVAL_SECONDS: ${AGENTPAY_JANITOR_INTERVAL_SECONDS:-300}
+    # The image's HEALTHCHECK probes the API's /healthz, which this process does not serve.
+    # The worker has no port; a crash exits the process and the restart policy brings it back.
+    healthcheck:
+      disable: true
+    # SIGTERM stops the loop after the current batch (one short transaction).
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 256m
     restart: unless-stopped
 
 volumes:

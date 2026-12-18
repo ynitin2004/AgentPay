@@ -1,6 +1,6 @@
 """FastAPI dependencies that authenticate callers and check what they may call (API_SPEC §1.6
 steps 3 to 5, §3.5; DATA_MODEL §9.6, §9.8): agent endpoints and their scopes, and the
-human-only endpoints (``HumanAccess``).
+human-only endpoints (``HumanAccess``), and reads open to both types (``ReaderAccess``).
 
 Every ``Authorization`` header value the request carried is passed on as received, so a
 second header (R2) cannot hide behind the first. The request columns of a rejection record are
@@ -25,7 +25,12 @@ from agentpay.application.authenticate_request import (
     AuthenticateAgentRequest,
     AuthenticationFailed,
 )
-from agentpay.application.context import AdminContext, PlatformAdminContext, RequestOrigin
+from agentpay.application.context import (
+    AdminContext,
+    AgentContext,
+    PlatformAdminContext,
+    RequestOrigin,
+)
 from agentpay.application.errors import AuthenticationUnavailableError
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.audit.records import Actor, client_address_from_peer, normalise_request_path
@@ -129,20 +134,26 @@ class AgentAuthentication:
         ) -> AgentPrincipal:
             if not missing_scopes(principal.scopes, required):
                 return principal
-            origin = request_origin(request)
-            if self._services is not None:
-                self._services.record_rejection.insufficient_scope(principal, required, origin)
-            raise ProblemError(
-                ProblemDetails(
-                    code=ProblemCode.INSUFFICIENT_SCOPE,
-                    status=403,
-                    detail=_INSUFFICIENT_SCOPE_DETAIL,
-                    correlation_id=origin.correlation_id,
-                    extensions={"required_scopes": [scope.value for scope in required]},
-                )
-            )
+            raise _insufficient_scope(self._services, principal, required, request_origin(request))
 
         return scoped_agent
+
+    def context(self, *scopes: Scope) -> Callable[..., AgentContext]:
+        """``require_scopes``, then the ``AgentContext`` the agent use cases take: tenant,
+        agent and credential from the verified credential only (ADR-014)."""
+        scoped = self.require_scopes(*scopes)
+
+        def agent_context(
+            request: Request, principal: Annotated[AgentPrincipal, Depends(scoped)]
+        ) -> AgentContext:
+            return AgentContext(
+                tenant_id=principal.tenant_id,
+                agent_id=principal.agent_id,
+                credential_id=principal.credential_id,
+                correlation_id=request_origin(request).correlation_id,
+            )
+
+        return agent_context
 
 
 HUMAN_ONLY = ("human",)
@@ -207,17 +218,94 @@ class HumanAccess:
             raise _principal_type_not_allowed(HUMAN_ONLY, _HUMAN_ONLY_DETAIL, origin)
         decision = check_human_authority(result, required)
         if not decision.allowed:
-            services.record_rejection.insufficient_role(result, required, origin)
-            raise ProblemError(
-                ProblemDetails(
-                    code=ProblemCode.INSUFFICIENT_ROLE,
-                    status=403,
-                    detail=_INSUFFICIENT_ROLE_DETAIL,
-                    correlation_id=origin.correlation_id,
-                    extensions={"required_role": required.value},
-                )
-            )
+            raise _insufficient_role(services, result, required, origin)
         return result
+
+
+class ReaderAccess:
+    """Dependencies for read endpoints open to both principal types (API_SPEC §6.15, §6.16,
+    ADR-083 (2)): an agent holding a scope, or a human holding one of several tenant roles.
+
+    R1-R11 answer as everywhere. An agent without the scope is ``403 insufficient_scope``
+    (R16); a human without any of the roles is ``403 insufficient_role`` (R14) with
+    ``required_role`` naming ``reported``, the least role that is enough. Neither type is
+    refused as the wrong type. Without ``services`` every request fails closed (``503``).
+    """
+
+    def __init__(self, services: AgentAuthServices | None) -> None:
+        self._services = services
+
+    def agent_or_human(
+        self, scope: Scope, roles: tuple[HumanAuthority, ...], reported: HumanAuthority
+    ) -> Callable[..., AgentContext | AdminContext]:
+        if not roles or reported not in roles or HumanAuthority.PLATFORM_ADMIN in roles:
+            raise ValueError("roles must be tenant roles and include the reported one")
+        required_scope = (scope,)
+
+        def reader(request: Request) -> AgentContext | AdminContext:
+            origin = request_origin(request)
+            services = _require(self._services, origin)
+            result = _authenticate(services, request, origin)
+            if isinstance(result, AgentPrincipal):
+                if missing_scopes(result.scopes, required_scope):
+                    raise _insufficient_scope(services, result, required_scope, origin)
+                return AgentContext(
+                    tenant_id=result.tenant_id,
+                    agent_id=result.agent_id,
+                    credential_id=result.credential_id,
+                    correlation_id=origin.correlation_id,
+                )
+            if not any(check_human_authority(result, role).allowed for role in roles):
+                raise _insufficient_role(services, result, reported, origin)
+            # A tenant role was allowed, so the human has a tenant and a principal row.
+            if result.tenant_id is None or result.human_principal_id is None:
+                raise RuntimeError("a human with a tenant role always has a tenant and a row")
+            return AdminContext(
+                tenant_id=result.tenant_id,
+                actor=Actor.human(result.human_principal_id),
+                correlation_id=origin.correlation_id,
+            )
+
+        return reader
+
+
+def _insufficient_scope(
+    services: AgentAuthServices | None,
+    principal: AgentPrincipal,
+    required: tuple[Scope, ...],
+    origin: RequestOrigin,
+) -> ProblemError:
+    """R16, recorded as ``access.denied``."""
+    if services is not None:
+        services.record_rejection.insufficient_scope(principal, required, origin)
+    return ProblemError(
+        ProblemDetails(
+            code=ProblemCode.INSUFFICIENT_SCOPE,
+            status=403,
+            detail=_INSUFFICIENT_SCOPE_DETAIL,
+            correlation_id=origin.correlation_id,
+            extensions={"required_scopes": [scope.value for scope in required]},
+        )
+    )
+
+
+def _insufficient_role(
+    services: AgentAuthServices,
+    principal: HumanPrincipal,
+    required: HumanAuthority,
+    origin: RequestOrigin,
+) -> ProblemError:
+    """R14/R15, recorded in the human's tenant or as a security event."""
+    services.record_rejection.insufficient_role(principal, required, origin)
+    return ProblemError(
+        ProblemDetails(
+            code=ProblemCode.INSUFFICIENT_ROLE,
+            status=403,
+            detail=_INSUFFICIENT_ROLE_DETAIL,
+            correlation_id=origin.correlation_id,
+            extensions={"required_role": required.value},
+        )
+    )
 
 
 def _require(services: AgentAuthServices | None, origin: RequestOrigin) -> AgentAuthServices:

@@ -1,4 +1,4 @@
-"""SQLAlchemy Unit of Work: one connection, one transaction, the identity and event
+"""SQLAlchemy Unit of Work: one connection, one transaction, the identity, event and policy
 repositories."""
 
 from __future__ import annotations
@@ -14,7 +14,11 @@ from agentpay.infrastructure.db.repositories import (
     SqlAuditEventRepository,
     SqlCredentialRepository,
     SqlHumanPrincipalRepository,
+    SqlIdempotencyRecordRepository,
+    SqlPolicyVersionRepository,
+    SqlPurchaseRequestRepository,
     SqlSecurityEventRepository,
+    SqlSpendingPolicyRepository,
     SqlTenantMembershipRepository,
     SqlTenantRepository,
 )
@@ -35,6 +39,10 @@ class SqlUnitOfWork:
         self._credentials: SqlCredentialRepository | None = None
         self._human_principals: SqlHumanPrincipalRepository | None = None
         self._tenant_memberships: SqlTenantMembershipRepository | None = None
+        self._spending_policies: SqlSpendingPolicyRepository | None = None
+        self._policy_versions: SqlPolicyVersionRepository | None = None
+        self._purchase_requests: SqlPurchaseRequestRepository | None = None
+        self._idempotency_records: SqlIdempotencyRecordRepository | None = None
         self._audit_events: SqlAuditEventRepository | None = None
         self._security_events: SqlSecurityEventRepository | None = None
         self._committed = False
@@ -55,6 +63,10 @@ class SqlUnitOfWork:
         self._credentials = SqlCredentialRepository(connection)
         self._human_principals = SqlHumanPrincipalRepository(connection)
         self._tenant_memberships = SqlTenantMembershipRepository(connection)
+        self._spending_policies = SqlSpendingPolicyRepository(connection)
+        self._policy_versions = SqlPolicyVersionRepository(connection)
+        self._purchase_requests = SqlPurchaseRequestRepository(connection)
+        self._idempotency_records = SqlIdempotencyRecordRepository(connection)
         self._audit_events = SqlAuditEventRepository(connection)
         self._security_events = SqlSecurityEventRepository(connection)
         return self
@@ -77,6 +89,15 @@ class SqlUnitOfWork:
             raise RuntimeError("unit of work already committed")
         self._require_connection().commit()
         self._committed = True
+
+    def set_lock_timeout(self, milliseconds: int) -> None:
+        if type(milliseconds) is not int or milliseconds < 1:
+            raise ValueError("the lock timeout is a positive number of milliseconds")
+        # set_config(..., true) is SET LOCAL: it ends with this transaction.
+        self._require_connection().execute(
+            sa.text("SELECT set_config('lock_timeout', :value, true)"),
+            {"value": f"{milliseconds}ms"},
+        )
 
     def _require_connection(self) -> sa.Connection:
         if self._connection is None:
@@ -112,6 +133,30 @@ class SqlUnitOfWork:
         if self._tenant_memberships is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._tenant_memberships
+
+    @property
+    def spending_policies(self) -> SqlSpendingPolicyRepository:
+        if self._spending_policies is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._spending_policies
+
+    @property
+    def policy_versions(self) -> SqlPolicyVersionRepository:
+        if self._policy_versions is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._policy_versions
+
+    @property
+    def purchase_requests(self) -> SqlPurchaseRequestRepository:
+        if self._purchase_requests is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._purchase_requests
+
+    @property
+    def idempotency_records(self) -> SqlIdempotencyRecordRepository:
+        if self._idempotency_records is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._idempotency_records
 
     @property
     def audit_events(self) -> SqlAuditEventRepository:

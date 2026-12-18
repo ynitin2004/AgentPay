@@ -1,4 +1,5 @@
-"""SQLAlchemy Core repositories for the identity and event tables (DATA_MODEL §3, §8, §9, §12).
+"""SQLAlchemy Core repositories for the identity, event and policy tables (DATA_MODEL §3, §8,
+§9, §12, §16.3, §16.14).
 
 A violated constraint is mapped to an application error by its name, read from the driver's
 diagnostics, never from error text (DATA_MODEL §1 "Constraint names"). Anything not listed in
@@ -9,32 +10,42 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from agentpay.application.errors import (
     AgentNameConflictError,
     ApplicationError,
     CredentialHashCollisionError,
     CredentialRotationConflictError,
+    IdempotencyInProgressError,
+    InvariantViolationError,
+    PolicyVersionConflictError,
     RevokedRowUpdateError,
     TenantNameConflictError,
 )
+from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.application.repositories import (
     AgentRow,
     AgentWithCredential,
     CredentialRow,
     HumanAuthorityRow,
     HumanPrincipalRow,
+    IdempotencyRecordRow,
+    PolicyLimitRow,
+    PolicyVersionRow,
+    PurchaseRequestRow,
+    SpendingPolicyRow,
     TenantMembershipRow,
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import (
     LAST_USED_WRITE_INTERVAL,
@@ -49,7 +60,12 @@ from agentpay.infrastructure.db.tables import (
     agents,
     audit_events,
     human_principals,
+    idempotency_records,
+    policy_limits,
+    policy_versions,
+    purchase_requests,
     security_events,
+    spending_policies,
     tenant_memberships,
     tenants,
 )
@@ -201,6 +217,28 @@ class SqlAgentRepository:
         )
         return None if row is None else _agent_row(row)
 
+    def lock_shared(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(agents)
+                .where(_a.id == agent_id, _a.tenant_id == tenant_id)
+                .with_for_update(read=True)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _agent_row(row)
+
+    def get(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(agents).where(_a.id == agent_id, _a.tenant_id == tenant_id)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _agent_row(row)
+
     def update(
         self,
         tenant_id: uuid.UUID,
@@ -323,6 +361,20 @@ class SqlCredentialRepository:
         except IntegrityError as error:
             _raise_mapped(error, _CREDENTIAL_CONFLICTS)
             raise
+
+    def get(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, credential_id: uuid.UUID
+    ) -> CredentialRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(agent_credentials).where(
+                    _c.id == credential_id, _c.tenant_id == tenant_id, _c.agent_id == agent_id
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _credential_row(row)
 
     def lock_current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> CredentialRow | None:
         row = (
@@ -617,6 +669,446 @@ class SqlTenantMembershipRepository:
             .values({flag: True, _m.updated_at: now})
         )
         return result.rowcount == 1
+
+
+_sp = spending_policies.c
+_pv = policy_versions.c
+_pl = policy_limits.c
+
+
+class SqlSpendingPolicyRepository:
+    """Implements ``agentpay.application.repositories.SpendingPolicyRepository``. The
+    application role may update only ``current_version`` and ``updated_at`` (DATA_MODEL §16.4).
+    ``spending_policies_agent_key`` is handled by ``ON CONFLICT``; if it were ever raised it
+    propagates as a ``500`` (§16.14)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add_if_absent(self, policy: SpendingPolicyRow) -> bool:
+        result = self._connection.execute(
+            pg_insert(spending_policies)
+            .values(
+                id=policy.id,
+                tenant_id=policy.tenant_id,
+                agent_id=policy.agent_id,
+                current_version=policy.current_version,
+                created_at=policy.created_at,
+                updated_at=policy.updated_at,
+            )
+            .on_conflict_do_nothing(constraint="spending_policies_agent_key")
+            .returning(_sp.id)
+        )
+        return result.one_or_none() is not None
+
+    def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> SpendingPolicyRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(spending_policies)
+                .where(_sp.tenant_id == tenant_id, _sp.agent_id == agent_id)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        return SpendingPolicyRow(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            agent_id=row["agent_id"],
+            current_version=row["current_version"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def advance(
+        self, tenant_id: uuid.UUID, policy_id: uuid.UUID, *, expected_version: int, now: datetime
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(spending_policies)
+            .where(
+                _sp.id == policy_id,
+                _sp.tenant_id == tenant_id,
+                _sp.current_version == expected_version,
+            )
+            .values(current_version=expected_version + 1, updated_at=now)
+        )
+        return result.rowcount == 1
+
+
+class SqlPolicyVersionRepository:
+    """Implements ``agentpay.application.repositories.PolicyVersionRepository``. Insert and
+    select only: the application role has no ``UPDATE`` or ``DELETE`` on ``policy_versions``
+    or ``policy_limits`` (PR-4)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, version: PolicyVersionRow) -> None:
+        try:
+            self._connection.execute(
+                sa.insert(policy_versions).values(
+                    id=version.id,
+                    tenant_id=version.tenant_id,
+                    agent_id=version.agent_id,
+                    policy_id=version.policy_id,
+                    version=version.version,
+                    allowed_merchants=list(version.allowed_merchants),
+                    blocked_merchants=list(version.blocked_merchants),
+                    valid_until=version.valid_until,
+                    content_hash=version.content_hash,
+                    created_by=version.created_by,
+                    effective_at=version.effective_at,
+                    created_at=version.created_at,
+                )
+            )
+        except IntegrityError as error:
+            if _constraint_name(error) == "policy_versions_policy_version_key":
+                # Unreachable behind the policy row lock (DATA_MODEL §16.14).
+                logger.error("policy.version_number_taken", extra={"version": version.version})
+                raise PolicyVersionConflictError(version.version) from error
+            raise
+        self._connection.execute(
+            sa.insert(policy_limits),
+            [
+                {
+                    "tenant_id": version.tenant_id,
+                    "policy_version_id": version.id,
+                    "currency": limit.currency,
+                    "per_transaction_max_minor": limit.per_transaction_max_minor,
+                    "approval_threshold_minor": limit.approval_threshold_minor,
+                    "daily_limit_minor": limit.daily_limit_minor,
+                }
+                for limit in version.limits
+            ],
+        )
+
+    def current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> PolicyVersionRow | None:
+        statement = (
+            sa.select(policy_versions)
+            .select_from(
+                policy_versions.join(
+                    spending_policies,
+                    sa.and_(
+                        _sp.id == _pv.policy_id,
+                        _sp.current_version == _pv.version,
+                        _sp.tenant_id == _pv.tenant_id,
+                    ),
+                )
+            )
+            .where(_sp.tenant_id == tenant_id, _sp.agent_id == agent_id)
+        )
+        rows = self._with_limits(tenant_id, self._connection.execute(statement).mappings().all())
+        return rows[0] if rows else None
+
+    def list_versions(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        *,
+        before_version: int | None,
+        limit: int,
+    ) -> list[PolicyVersionRow]:
+        # Through the agent's policy ID, so the read walks policy_versions_policy_version_key
+        # backwards (DATA_MODEL §16.3).
+        policy_id = (
+            sa.select(_sp.id)
+            .where(_sp.tenant_id == tenant_id, _sp.agent_id == agent_id)
+            .scalar_subquery()
+        )
+        statement = sa.select(policy_versions).where(
+            _pv.policy_id == policy_id, _pv.tenant_id == tenant_id
+        )
+        if before_version is not None:
+            statement = statement.where(_pv.version < before_version)
+        statement = statement.order_by(_pv.version.desc()).limit(limit)
+        return self._with_limits(tenant_id, self._connection.execute(statement).mappings().all())
+
+    def _with_limits(
+        self, tenant_id: uuid.UUID, rows: Sequence[sa.RowMapping]
+    ) -> list[PolicyVersionRow]:
+        if not rows:
+            return []
+        limit_rows = self._connection.execute(
+            sa.select(policy_limits)
+            .where(
+                _pl.tenant_id == tenant_id,
+                _pl.policy_version_id.in_([row["id"] for row in rows]),
+            )
+            .order_by(_pl.policy_version_id, _pl.currency)
+        ).mappings()
+        limits: dict[uuid.UUID, list[PolicyLimitRow]] = {}
+        for limit in limit_rows:
+            limits.setdefault(limit["policy_version_id"], []).append(
+                PolicyLimitRow(
+                    currency=limit["currency"],
+                    per_transaction_max_minor=limit["per_transaction_max_minor"],
+                    approval_threshold_minor=limit["approval_threshold_minor"],
+                    daily_limit_minor=limit["daily_limit_minor"],
+                )
+            )
+        result = []
+        for row in rows:
+            version_limits = limits.get(row["id"])
+            if not version_limits:
+                # DM-9: a version without limits would deny every currency; fail closed loudly.
+                raise InvariantViolationError("a policy version has no limits")
+            result.append(
+                PolicyVersionRow(
+                    id=row["id"],
+                    tenant_id=row["tenant_id"],
+                    agent_id=row["agent_id"],
+                    policy_id=row["policy_id"],
+                    version=row["version"],
+                    limits=tuple(version_limits),
+                    allowed_merchants=tuple(sorted(row["allowed_merchants"])),
+                    blocked_merchants=tuple(sorted(row["blocked_merchants"])),
+                    valid_until=row["valid_until"],
+                    content_hash=bytes(row["content_hash"]),
+                    created_by=row["created_by"],
+                    effective_at=row["effective_at"],
+                    created_at=row["created_at"],
+                )
+            )
+        return result
+
+
+_pr = purchase_requests.c
+_ir = idempotency_records.c
+
+# PostgreSQL lock_not_available: SET LOCAL lock_timeout expired while waiting on a row.
+_LOCK_NOT_AVAILABLE = "55P03"
+
+
+def _sqlstate(error: DBAPIError) -> str | None:
+    state = getattr(error.orig, "sqlstate", None)
+    return state if isinstance(state, str) else None
+
+
+class SqlPurchaseRequestRepository:
+    """Implements ``agentpay.application.repositories.PurchaseRequestRepository``. Insert only:
+    the application role has no ``UPDATE`` or ``DELETE`` on ``purchase_requests`` (PR-8).
+    Every constraint violation propagates as a ``500`` (DATA_MODEL §16.14)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, request: PurchaseRequestRow) -> None:
+        self._connection.execute(
+            sa.insert(purchase_requests).values(
+                id=request.id,
+                tenant_id=request.tenant_id,
+                agent_id=request.agent_id,
+                merchant_id=request.merchant_id,
+                amount_minor=request.amount_minor,
+                currency=request.currency,
+                purpose=request.purpose,
+                description=request.description,
+                status=request.status.value,
+                decision=request.decision.value,
+                reason_codes=[code.value for code in request.reason_codes],
+                policy_version_id=request.policy_version_id,
+                # sa.null(): a Python None would be stored as the JSON value null, not SQL NULL.
+                policy_snapshot=(
+                    sa.null() if request.policy_snapshot is None else dict(request.policy_snapshot)
+                ),
+                request_hash=request.request_hash,
+                created_at=request.created_at,
+                updated_at=request.updated_at,
+            )
+        )
+
+    def get(
+        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> PurchaseRequestView | None:
+        statement = _select_purchase_views(tenant_id).where(_pr.id == request_id)
+        if agent_id is not None:
+            statement = statement.where(_pr.agent_id == agent_id)
+        row = self._connection.execute(statement).mappings().one_or_none()
+        return None if row is None else _purchase_view(row)
+
+    def list_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None,
+        status: PurchaseStatus | None,
+        decision: Decision | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[PurchaseRequestView]:
+        # Walks purchase_requests_tenant_created_idx, or ..._tenant_agent_created_idx with an
+        # agent; status and decision are filtered on that scan (DATA_MODEL §16.3).
+        statement = _select_purchase_views(tenant_id)
+        if agent_id is not None:
+            statement = statement.where(_pr.agent_id == agent_id)
+        if status is not None:
+            statement = statement.where(_pr.status == status.value)
+        if decision is not None:
+            statement = statement.where(_pr.decision == decision.value)
+        if after is not None:
+            after_created_at, after_id = after
+            statement = statement.where(
+                sa.tuple_(_pr.created_at, _pr.id)
+                < sa.tuple_(
+                    sa.literal(after_created_at, _pr.created_at.type),
+                    sa.literal(after_id, _pr.id.type),
+                )
+            )
+        statement = statement.order_by(_pr.created_at.desc(), _pr.id.desc()).limit(limit)
+        return [_purchase_view(row) for row in self._connection.execute(statement).mappings()]
+
+
+def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
+    """Every representation column and the judged version's number; never ``policy_snapshot``
+    or ``request_hash`` (ADR-083 (2))."""
+    return (
+        sa.select(
+            _pr.id,
+            _pr.tenant_id,
+            _pr.agent_id,
+            _pr.merchant_id,
+            _pr.amount_minor,
+            _pr.currency,
+            _pr.purpose,
+            _pr.description,
+            _pr.status,
+            _pr.decision,
+            _pr.reason_codes,
+            _pr.policy_version_id,
+            _pv.version.label("policy_version"),
+            _pr.created_at,
+            _pr.updated_at,
+        )
+        .select_from(
+            purchase_requests.outerjoin(
+                policy_versions,
+                sa.and_(
+                    _pv.tenant_id == _pr.tenant_id,
+                    _pv.agent_id == _pr.agent_id,
+                    _pv.id == _pr.policy_version_id,
+                ),
+            )
+        )
+        .where(_pr.tenant_id == tenant_id)
+    )
+
+
+def _purchase_view(row: sa.RowMapping) -> PurchaseRequestView:
+    return PurchaseRequestView(
+        request_id=row["id"],
+        tenant_id=row["tenant_id"],
+        agent_id=row["agent_id"],
+        merchant_id=row["merchant_id"],
+        amount_minor=row["amount_minor"],
+        currency=row["currency"],
+        purpose=row["purpose"],
+        description=row["description"],
+        status=PurchaseStatus(row["status"]),
+        decision=Decision(row["decision"]),
+        reason_codes=tuple(ReasonCode(code) for code in row["reason_codes"]),
+        policy_version_id=row["policy_version_id"],
+        policy_version=row["policy_version"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+class SqlIdempotencyRecordRepository:
+    """Implements ``agentpay.application.repositories.IdempotencyRecordRepository``. The
+    application role may update only ``response_status`` and ``response_body`` and may delete
+    (ADR-087, DATA_MODEL §16.4). ``idempotency_records_scope_key`` is handled by ``ON
+    CONFLICT``; if it were ever raised it propagates as a ``500`` (§16.14)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def claim(self, record: IdempotencyRecordRow) -> bool:
+        statement = (
+            pg_insert(idempotency_records)
+            .values(
+                id=record.id,
+                tenant_id=record.tenant_id,
+                agent_id=record.agent_id,
+                operation=record.operation,
+                idempotency_key=record.idempotency_key,
+                request_hash=record.request_hash,
+                resource_id=record.resource_id,
+                created_at=record.created_at,
+                expires_at=record.expires_at,
+            )
+            .on_conflict_do_nothing(constraint="idempotency_records_scope_key")
+            .returning(_ir.id)
+        )
+        return self._waiting(statement).one_or_none() is not None
+
+    def get(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, operation: str, idempotency_key: str
+    ) -> IdempotencyRecordRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(idempotency_records).where(
+                    _ir.tenant_id == tenant_id,
+                    _ir.agent_id == agent_id,
+                    _ir.operation == operation,
+                    _ir.idempotency_key == idempotency_key,
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        body = row["response_body"]
+        return IdempotencyRecordRow(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            agent_id=row["agent_id"],
+            operation=row["operation"],
+            idempotency_key=row["idempotency_key"],
+            request_hash=bytes(row["request_hash"]),
+            resource_id=row["resource_id"],
+            response_status=row["response_status"],
+            response_body=None if body is None else bytes(body),
+            created_at=row["created_at"],
+            expires_at=row["expires_at"],
+        )
+
+    def delete_expired(self, tenant_id: uuid.UUID, record_id: uuid.UUID, now: datetime) -> bool:
+        statement = sa.delete(idempotency_records).where(
+            _ir.id == record_id, _ir.tenant_id == tenant_id, _ir.expires_at <= now
+        )
+        return self._waiting(statement).rowcount == 1
+
+    def complete(
+        self,
+        tenant_id: uuid.UUID,
+        record_id: uuid.UUID,
+        *,
+        response_status: int,
+        response_body: bytes,
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(idempotency_records)
+            .where(
+                _ir.id == record_id,
+                _ir.tenant_id == tenant_id,
+                _ir.response_body.is_(None),
+            )
+            .values(response_status=response_status, response_body=response_body)
+        )
+        return result.rowcount == 1
+
+    def _waiting(self, statement: sa.Executable) -> sa.CursorResult[Any]:
+        """A statement that may wait on another transaction's claim or takeover of the same
+        scope; a wait past the lock timeout is ``409 idempotency_in_progress`` (§16.14)."""
+        try:
+            return self._connection.execute(statement)
+        except DBAPIError as error:
+            if _sqlstate(error) == _LOCK_NOT_AVAILABLE:
+                raise IdempotencyInProgressError() from error
+            raise
 
 
 class SqlAuditEventRepository:

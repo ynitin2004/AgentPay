@@ -1,4 +1,5 @@
-"""The agent-list keyset cursor (DATA_MODEL §9.9, API_SPEC §1.5, ADR-065).
+"""The agent-list, policy-history and purchase-list keyset cursors (DATA_MODEL §9.9,
+API_SPEC §1.5, §6.13, §6.15, ADR-065).
 
 base64url without padding of the compact JSON
 ``{"v":1,"c":"<created_at, RFC 3339 UTC, microseconds, Z>","i":"<agent_id>","s":<status|null>}``.
@@ -14,10 +15,12 @@ import binascii
 import json
 import re
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
 from agentpay.audit.records import audit_timestamp
+from agentpay.domain.purchase import Decision, PurchaseStatus
 from agentpay.identity.agents import AgentStatus
 
 CURSOR_VERSION = 1
@@ -66,6 +69,96 @@ def decode_agent_cursor(cursor: str, status: AgentStatus | None) -> tuple[dateti
     if issued_for != expected:
         _refuse("issued for a different filter")
     return created_at, agent_id
+
+
+_VERSION_KEYS = frozenset({"v", "n"})
+_MAX_POLICY_VERSION = 2**31 - 1
+"""``policy_versions.version`` is a PostgreSQL ``integer``."""
+
+
+def encode_policy_version_cursor(version: int) -> str:
+    """The policy-history cursor (API_SPEC §6.13) that resumes strictly below ``version``:
+    base64url of ``{"v":1,"n":<version>}``. History has no filters, so none is bound."""
+    text = json.dumps({"v": CURSOR_VERSION, "n": version}, separators=(",", ":"))
+    return base64.urlsafe_b64encode(text.encode("ascii")).decode("ascii").rstrip("=")
+
+
+def decode_policy_version_cursor(cursor: str) -> int:
+    """The version position, or ``InvalidCursorError``. An agent-list cursor has other keys
+    and is refused."""
+    payload = _payload(cursor)
+    if set(payload) != _VERSION_KEYS:
+        _refuse("unexpected keys")
+    version = payload["v"]
+    if type(version) is not int or version != CURSOR_VERSION:
+        _refuse("unsupported version")
+    position = payload["n"]
+    if type(position) is not int or not 1 <= position <= _MAX_POLICY_VERSION:
+        _refuse("bad position")
+    return position
+
+
+@dataclass(frozen=True, slots=True)
+class PurchaseListFilters:
+    """The §6.15 filters a purchase-list cursor is bound to. ``agent_id`` is the human's
+    chosen filter; an agent's own scope comes from its credential and is not in the cursor."""
+
+    status: PurchaseStatus | None
+    decision: Decision | None
+    agent_id: uuid.UUID | None
+
+
+_PURCHASE_KEYS = frozenset({"v", "c", "i", "s", "d", "a"})
+_PURCHASE_STATUSES = frozenset(status.value for status in PurchaseStatus)
+_DECISIONS = frozenset(decision.value for decision in Decision)
+
+
+def encode_purchase_cursor(
+    created_at: datetime, request_id: uuid.UUID, filters: PurchaseListFilters
+) -> str:
+    """The purchase-list cursor (API_SPEC §6.15) that resumes strictly after
+    ``(created_at, request_id)``: base64url of
+    ``{"v":1,"c":"<created_at>","i":"<request_id>","s":<status|null>,"d":<decision|null>,
+    "a":<agent_id|null>}``."""
+    payload = {
+        "v": CURSOR_VERSION,
+        "c": audit_timestamp(created_at),
+        "i": str(request_id),
+        "s": None if filters.status is None else filters.status.value,
+        "d": None if filters.decision is None else filters.decision.value,
+        "a": None if filters.agent_id is None else str(filters.agent_id),
+    }
+    text = json.dumps(payload, separators=(",", ":"))
+    return base64.urlsafe_b64encode(text.encode("ascii")).decode("ascii").rstrip("=")
+
+
+def decode_purchase_cursor(cursor: str, filters: PurchaseListFilters) -> tuple[datetime, uuid.UUID]:
+    """The ``(created_at, request_id)`` position, or ``InvalidCursorError`` when the cursor is
+    malformed or was issued for different filters. Agent-list and policy-history cursors have
+    other keys and are refused."""
+    payload = _payload(cursor)
+    if set(payload) != _PURCHASE_KEYS:
+        _refuse("unexpected keys")
+    version = payload["v"]
+    if type(version) is not int or version != CURSOR_VERSION:
+        _refuse("unsupported version")
+    created_at = _timestamp(payload["c"])
+    request_id = _agent_id(payload["i"])
+    status, decision, agent = payload["s"], payload["d"], payload["a"]
+    if status is not None and (not isinstance(status, str) or status not in _PURCHASE_STATUSES):
+        _refuse("unknown status filter")
+    if decision is not None and (not isinstance(decision, str) or decision not in _DECISIONS):
+        _refuse("unknown decision filter")
+    if agent is not None:
+        agent = str(_agent_id(agent))
+    expected = (
+        None if filters.status is None else filters.status.value,
+        None if filters.decision is None else filters.decision.value,
+        None if filters.agent_id is None else str(filters.agent_id),
+    )
+    if (status, decision, agent) != expected:
+        _refuse("issued for a different filter")
+    return created_at, request_id
 
 
 def _refuse(why: str) -> NoReturn:

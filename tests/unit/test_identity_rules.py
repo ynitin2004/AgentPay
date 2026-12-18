@@ -255,6 +255,73 @@ def test_name_error_does_not_echo_the_value() -> None:
     assert "secret-ish" not in str(info.value)
 
 
+CREDENTIAL_SHAPED_NAMES = [
+    "xagp_y",
+    "AGP_",
+    "aGp_",
+    "agp_",
+    "my agp_1234 bot",
+    "agp_00000000-0000-0000-0000-000000000000_" + "A" * 43,
+    # Compatibility look-alikes that NFKC folds to agp_ (full-width letters and low line,
+    # the dashed and wavy low lines). Built from code points so the source shows no homoglyph.
+    "".join(map(chr, (0xFF41, 0xFF47, 0xFF50, 0xFF3F))),
+    "x" + "".join(map(chr, (0xFF21, 0xFF27, 0xFF30))) + "_y",
+    "agp" + chr(0xFE4D),
+    "agp" + chr(0xFE4F),
+]
+
+
+@pytest.mark.parametrize("value", CREDENTIAL_SHAPED_NAMES)
+def test_a_name_containing_agp_underscore_in_any_case_is_rejected(value: str) -> None:
+    # ADR-089 (QA-M1-O1): a credential stored in a name would be shown to every admin.
+    with pytest.raises(InvalidNameError) as info:
+        normalize_name(value)
+    assert "agp" not in str(info.value).casefold()
+    assert value not in str(info.value)
+
+
+def test_the_credential_rule_runs_after_nfc_normalisation() -> None:
+    # "a" + combining ring is not "agp_"; NFC keeps it a different letter, so it is accepted,
+    # while a name whose NFC form contains agp_ is refused.
+    assert (
+        normalize_name("a\N{COMBINING RING ABOVE}gp_")
+        == "\N{LATIN SMALL LETTER A WITH RING ABOVE}gp_"
+    )
+    with pytest.raises(InvalidNameError):
+        normalize_name("x" + ACUTE + "agp_")
+
+
+@pytest.mark.parametrize(
+    "inserted",
+    [0x00AD, 0x200D, 0x200B, 0x2060],
+    ids=["soft-hyphen", "zwj", "zwsp", "word-joiner"],
+)
+def test_an_invisible_character_inside_the_credential_prefix_does_not_hide_it(
+    inserted: int,
+) -> None:
+    # ADR-090 (QA-M2-13-O1): default-ignorable code points render as nothing, so a reader
+    # still sees agp_ and the check removes them first.
+    for value in ("ag" + chr(inserted) + "p_", "my agp" + chr(inserted) + "_key bot"):
+        with pytest.raises(InvalidNameError) as info:
+            normalize_name(value)
+        assert "agp" not in str(info.value).casefold()
+
+
+def test_removing_ignorables_for_the_prefix_check_does_not_change_the_stored_name() -> None:
+    value = "ag" + chr(0x200D) + "p bot"
+    assert normalize_name(value) == value
+
+
+@pytest.mark.parametrize("value", ["agp", "agp-bot", "ag_p", "a gp_", "agp bot_", "agpx_"])
+def test_names_near_agp_underscore_are_allowed(value: str) -> None:
+    assert normalize_name(value) == value
+
+
+def test_patch_rename_to_a_credential_shaped_name_is_rejected() -> None:
+    with pytest.raises(InvalidNameError):
+        compute_agent_changes("bot", AgentStatus.ACTIVE, name="AGP_", status=None)
+
+
 def test_non_string_name_is_rejected() -> None:
     with pytest.raises(InvalidNameError):
         normalize_name(42)  # type: ignore[arg-type]

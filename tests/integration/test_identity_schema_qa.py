@@ -25,6 +25,7 @@ import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from psycopg import errors, sql
+from psycopg.types.json import Jsonb
 
 from agentpay.identity.names import normalize_name
 from agentpay.infrastructure.db.schema_revision import KNOWN_SCHEMA_REVISIONS
@@ -43,6 +44,12 @@ ALL_TABLES = (
     "tenant_memberships",
     "audit_events",
     "security_events",
+    # DATA_MODEL §16.3 (M2-04a)
+    "spending_policies",
+    "policy_versions",
+    "policy_limits",
+    "purchase_requests",
+    "idempotency_records",
 )
 EVENT_TABLES = ("audit_events", "security_events")
 
@@ -201,6 +208,12 @@ NULLABLE: dict[str, set[str]] = {
         "request_path",
         "client_address",
     },
+    # DATA_MODEL §16.3
+    "spending_policies": set(),
+    "policy_versions": {"valid_until"},
+    "policy_limits": set(),
+    "purchase_requests": {"description", "policy_version_id", "policy_snapshot"},
+    "idempotency_records": {"response_status", "response_body"},
 }
 
 
@@ -254,6 +267,7 @@ def test_every_required_column_rejects_an_explicit_null(
         },
         "audit_events": _audit_row(tenant.tenant_id),
         "security_events": _security_row(),
+        **_valid_m2_rows(tenant),
     }
 
     checked = 0
@@ -264,8 +278,95 @@ def test_every_required_column_rejects_an_explicit_null(
             _insert(conn, table, row)
         assert caught.value.diag.column_name == column, (table, column)
         checked += 1
-    # 57 columns in DATA_MODEL §3, 15 of them nullable.
-    assert checked == 57 - 15
+    # 57 columns in DATA_MODEL §3, 15 of them nullable; 51 in §16.3, 6 of them nullable.
+    assert checked == (57 - 15) + (51 - 6)
+
+
+def _valid_m2_rows(tenant: Tenant) -> dict[str, dict[str, Any]]:
+    """One row per §16.3 table that the application role could insert as it stands.
+
+    A policy with version 1 is stored first so every immediate FK has a target; the deferred
+    ones are never checked because the fixture rolls back.
+    """
+    conn = tenant.conn
+    creator = _id()
+    _insert(
+        conn,
+        "human_principals",
+        {
+            "id": creator,
+            "issuer": "https://issuer.example.test",
+            "subject": f"m2-null-probe-{creator.hex}",
+            "platform_admin": False,
+            "created_at": NOW,
+            "updated_at": NOW,
+        },
+    )
+    agent_id = tenant.agent()
+    policy_id, version_id = _id(), _id()
+    version_row: dict[str, Any] = {
+        "id": version_id,
+        "tenant_id": tenant.tenant_id,
+        "agent_id": agent_id,
+        "policy_id": policy_id,
+        "version": 1,
+        "allowed_merchants": ["acme"],
+        "blocked_merchants": [],
+        "content_hash": bytes(32),
+        "created_by": creator,
+        "effective_at": NOW,
+        "created_at": NOW,
+    }
+    policy_row: dict[str, Any] = {
+        "id": policy_id,
+        "tenant_id": tenant.tenant_id,
+        "agent_id": agent_id,
+        "current_version": 1,
+        "created_at": NOW,
+        "updated_at": NOW,
+    }
+    _insert(conn, "spending_policies", policy_row)
+    _insert(conn, "policy_versions", version_row)
+    return {
+        "spending_policies": {**policy_row, "id": _id(), "agent_id": tenant.agent()},
+        "policy_versions": {**version_row, "id": _id(), "version": 2},
+        "policy_limits": {
+            "tenant_id": tenant.tenant_id,
+            "policy_version_id": version_id,
+            "currency": "INR",
+            "per_transaction_max_minor": 1000,
+            "approval_threshold_minor": 500,
+            "daily_limit_minor": 5000,
+        },
+        "purchase_requests": {
+            "id": _id(),
+            "tenant_id": tenant.tenant_id,
+            "agent_id": agent_id,
+            "merchant_id": "acme",
+            "amount_minor": 100,
+            "currency": "INR",
+            "purpose": "null probe",
+            "status": "APPROVED",
+            "decision": "AUTHORIZE",
+            "reason_codes": ["WITHIN_POLICY"],
+            "policy_version_id": version_id,
+            "policy_snapshot": Jsonb({}),
+            "request_hash": bytes(32),
+            "created_at": NOW,
+            "updated_at": NOW,
+        },
+        "idempotency_records": {
+            "id": _id(),
+            "tenant_id": tenant.tenant_id,
+            "agent_id": agent_id,
+            "operation": "purchase_request.create",
+            "idempotency_key": "null-probe",
+            "request_hash": bytes(32),
+            "resource_id": _id(),
+            "created_at": NOW,
+            "expires_at": NOW + timedelta(hours=24),
+        },
+    }
 
 
 # ---- timestamps: the credential lifetime backstop -------------------------------------------

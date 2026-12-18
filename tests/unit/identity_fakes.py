@@ -24,17 +24,24 @@ from agentpay.application.errors import (
     AgentNameConflictError,
     CredentialHashCollisionError,
     CredentialRotationConflictError,
+    PolicyVersionConflictError,
     TenantNameConflictError,
 )
+from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.application.repositories import (
     AgentRow,
     CredentialRow,
     HumanAuthorityRow,
     HumanPrincipalRow,
+    IdempotencyRecordRow,
+    PolicyVersionRow,
+    PurchaseRequestRow,
+    SpendingPolicyRow,
     TenantMembershipRow,
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.domain.purchase import Decision, PurchaseStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.principals import Role
@@ -66,6 +73,10 @@ class IdentityState:
     human_principals: dict[uuid.UUID, HumanPrincipalRow] = field(default_factory=dict)
     memberships: dict[uuid.UUID, MembershipRow] = field(default_factory=dict)
     tenants: dict[uuid.UUID, TenantRow] = field(default_factory=dict)
+    spending_policies: dict[uuid.UUID, SpendingPolicyRow] = field(default_factory=dict)
+    policy_versions: dict[uuid.UUID, PolicyVersionRow] = field(default_factory=dict)
+    purchase_requests: dict[uuid.UUID, PurchaseRequestRow] = field(default_factory=dict)
+    idempotency_records: dict[uuid.UUID, IdempotencyRecordRow] = field(default_factory=dict)
 
     def seed_tenant(self, tenant_id: uuid.UUID) -> None:
         """Add an ``ACTIVE`` tenant with a name unique to its ID, for tests that need only
@@ -86,6 +97,10 @@ class IdentityState:
             dict(self.human_principals),
             dict(self.memberships),
             dict(self.tenants),
+            dict(self.spending_policies),
+            dict(self.policy_versions),
+            dict(self.purchase_requests),
+            dict(self.idempotency_records),
         )
 
 
@@ -96,6 +111,10 @@ class IdentityStore:
     units_opened: int = 0
     credential_writes: list[str] = field(default_factory=list)
     """Authentication-path calls in order (``lock_for_use``, ``record_use``, ``rehash``)."""
+    claim_failure: BaseException | None = None
+    """Raised by every idempotency claim while set (a lock-wait timeout, a lost connection)."""
+    lock_timeouts: list[int] = field(default_factory=list)
+    """Every ``set_lock_timeout`` argument, in order."""
 
     def factory(self) -> FakeUnitOfWork:
         return FakeUnitOfWork(self)
@@ -134,6 +153,12 @@ class FakeAgents:
     def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
         row = self._s.agents.get(agent_id)
         return row if row is not None and row.tenant_id == tenant_id else None
+
+    def lock_shared(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        return self.lock(tenant_id, agent_id)
+
+    def get(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> AgentRow | None:
+        return self.lock(tenant_id, agent_id)
 
     def update(
         self,
@@ -218,6 +243,14 @@ class FakeCredentials:
             for c in self._s.credentials.values()
             if c.tenant_id == tenant_id and c.agent_id == agent_id
         ]
+
+    def get(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, credential_id: uuid.UUID
+    ) -> CredentialRow | None:
+        row = self._s.credentials.get(credential_id)
+        if row is None or row.tenant_id != tenant_id or row.agent_id != agent_id:
+            return None
+        return row
 
     def lock_current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> CredentialRow | None:
         current = [c for c in self._of_agent(tenant_id, agent_id) if _is_current(c)]
@@ -434,6 +467,224 @@ class FakeTenantMemberships:
         return False
 
 
+class FakeSpendingPolicies:
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def _find(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> SpendingPolicyRow | None:
+        return next(
+            (
+                row
+                for row in self._s.spending_policies.values()
+                if row.tenant_id == tenant_id and row.agent_id == agent_id
+            ),
+            None,
+        )
+
+    def add_if_absent(self, policy: SpendingPolicyRow) -> bool:
+        if self._find(policy.tenant_id, policy.agent_id) is not None:
+            return False
+        self._s.spending_policies[policy.id] = policy
+        return True
+
+    def lock(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> SpendingPolicyRow | None:
+        return self._find(tenant_id, agent_id)
+
+    def advance(
+        self, tenant_id: uuid.UUID, policy_id: uuid.UUID, *, expected_version: int, now: datetime
+    ) -> bool:
+        row = self._s.spending_policies.get(policy_id)
+        if row is None or row.tenant_id != tenant_id or row.current_version != expected_version:
+            return False
+        self._s.spending_policies[policy_id] = dataclasses.replace(
+            row, current_version=expected_version + 1, updated_at=now
+        )
+        return True
+
+
+class FakePolicyVersions:
+    """Insert and read only, as the database grants (PR-4)."""
+
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, version: PolicyVersionRow) -> None:
+        if not version.limits:
+            raise AssertionError("a version is inserted with its limits (DM-9)")
+        for other in self._s.policy_versions.values():
+            if other.policy_id == version.policy_id and other.version == version.version:
+                raise PolicyVersionConflictError(version.version)
+        self._s.policy_versions[version.id] = version
+
+    def current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> PolicyVersionRow | None:
+        policy = FakeSpendingPolicies(self._s).lock(tenant_id, agent_id)
+        if policy is None:
+            return None
+        return next(
+            (
+                row
+                for row in self._s.policy_versions.values()
+                if row.policy_id == policy.id and row.version == policy.current_version
+            ),
+            None,
+        )
+
+    def list_versions(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        *,
+        before_version: int | None,
+        limit: int,
+    ) -> list[PolicyVersionRow]:
+        rows = sorted(
+            (
+                row
+                for row in self._s.policy_versions.values()
+                if row.tenant_id == tenant_id
+                and row.agent_id == agent_id
+                and (before_version is None or row.version < before_version)
+            ),
+            key=lambda row: row.version,
+            reverse=True,
+        )
+        return rows[:limit]
+
+
+class FakePurchaseRequests:
+    """Insert only, as the database grants in M2 (PR-8)."""
+
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, request: PurchaseRequestRow) -> None:
+        if request.id in self._s.purchase_requests:
+            raise AssertionError("purchase_requests_pkey")
+        self._s.purchase_requests[request.id] = request
+
+    def get(
+        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> PurchaseRequestView | None:
+        row = self._s.purchase_requests.get(request_id)
+        if row is None or row.tenant_id != tenant_id:
+            return None
+        if agent_id is not None and row.agent_id != agent_id:
+            return None
+        return self._view(row)
+
+    def list_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None,
+        status: PurchaseStatus | None,
+        decision: Decision | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[PurchaseRequestView]:
+        rows = sorted(
+            (
+                row
+                for row in self._s.purchase_requests.values()
+                if row.tenant_id == tenant_id
+                and (agent_id is None or row.agent_id == agent_id)
+                and (status is None or row.status is status)
+                and (decision is None or row.decision is decision)
+                and (after is None or (row.created_at, row.id) < after)
+            ),
+            key=lambda row: (row.created_at, row.id),
+            reverse=True,
+        )
+        return [self._view(row) for row in rows[:limit]]
+
+    def _view(self, row: PurchaseRequestRow) -> PurchaseRequestView:
+        version = (
+            None
+            if row.policy_version_id is None
+            else self._s.policy_versions[row.policy_version_id].version
+        )
+        return PurchaseRequestView(
+            request_id=row.id,
+            tenant_id=row.tenant_id,
+            agent_id=row.agent_id,
+            merchant_id=row.merchant_id,
+            amount_minor=row.amount_minor,
+            currency=row.currency,
+            purpose=row.purpose,
+            description=row.description,
+            status=row.status,
+            decision=row.decision,
+            reason_codes=row.reason_codes,
+            policy_version_id=row.policy_version_id,
+            policy_version=version,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+
+
+class FakeIdempotencyRecords:
+    """The claim-first protocol without lock waits (single-threaded tests). While the store's
+    ``claim_failure`` is set, every claim raises it, as a lock-wait timeout would."""
+
+    def __init__(self, state: IdentityState, store: IdentityStore) -> None:
+        self._s = state
+        self._store = store
+
+    def _scope(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, operation: str, key: str
+    ) -> IdempotencyRecordRow | None:
+        return next(
+            (
+                row
+                for row in self._s.idempotency_records.values()
+                if (row.tenant_id, row.agent_id, row.operation, row.idempotency_key)
+                == (tenant_id, agent_id, operation, key)
+            ),
+            None,
+        )
+
+    def claim(self, record: IdempotencyRecordRow) -> bool:
+        if self._store.claim_failure is not None:
+            raise self._store.claim_failure
+        existing = self._scope(
+            record.tenant_id, record.agent_id, record.operation, record.idempotency_key
+        )
+        if existing is not None:
+            return False
+        if record.expires_at - record.created_at != timedelta(hours=24):
+            raise AssertionError("idempotency_records_retention")
+        self._s.idempotency_records[record.id] = record
+        return True
+
+    def get(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, operation: str, idempotency_key: str
+    ) -> IdempotencyRecordRow | None:
+        return self._scope(tenant_id, agent_id, operation, idempotency_key)
+
+    def delete_expired(self, tenant_id: uuid.UUID, record_id: uuid.UUID, now: datetime) -> bool:
+        row = self._s.idempotency_records.get(record_id)
+        if row is None or row.tenant_id != tenant_id or row.expires_at > now:
+            return False
+        del self._s.idempotency_records[record_id]
+        return True
+
+    def complete(
+        self,
+        tenant_id: uuid.UUID,
+        record_id: uuid.UUID,
+        *,
+        response_status: int,
+        response_body: bytes,
+    ) -> bool:
+        row = self._s.idempotency_records.get(record_id)
+        if row is None or row.tenant_id != tenant_id or row.response_body is not None:
+            return False
+        self._s.idempotency_records[record_id] = dataclasses.replace(
+            row, response_status=response_status, response_body=response_body
+        )
+        return True
+
+
 class FakeUnitOfWork:
     def __init__(self, store: IdentityStore) -> None:
         self._store = store
@@ -443,6 +694,10 @@ class FakeUnitOfWork:
         self.credentials = FakeCredentials(self._work, store.credential_writes)
         self.human_principals = FakeHumanPrincipals(self._work)
         self.tenant_memberships = FakeTenantMemberships(self._work)
+        self.spending_policies = FakeSpendingPolicies(self._work)
+        self.policy_versions = FakePolicyVersions(self._work)
+        self.purchase_requests = FakePurchaseRequests(self._work)
+        self.idempotency_records = FakeIdempotencyRecords(self._work, store)
         self.audit_events = FakeAuditEvents(self._work)
         self.security_events = FakeSecurityEvents(self._work)
         self._committed = False
@@ -465,3 +720,6 @@ class FakeUnitOfWork:
         self._committed = True
         self._store.state = self._work
         self._store.commits += 1
+
+    def set_lock_timeout(self, milliseconds: int) -> None:
+        self._store.lock_timeouts.append(milliseconds)
