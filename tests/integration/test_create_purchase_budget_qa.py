@@ -615,17 +615,8 @@ def test_client_reservation_fields_are_forbidden_and_take_no_lock(
     ("query", "code"),
     [
         ("reservation_status=HELD", "validation_error"),
-        pytest.param(
-            "budget_period=2026-12-18",
-            "validation_error",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="QA-M3-04-1: API_SPEC §6.15 says budget_period as a query parameter is"
-                " 422 validation_error (unknown parameter); the API answers forbidden_field"
-                " because budget_period is in SERVER_OWNED_FIELDS (§1.4 applies that set to"
-                " query strings too). Spec conflict: fix the code or §6.15, then this case.",
-            ),
-        ),
+        # QA-M3-04-1 resolved: budget_period is server-owned, so §1.4 forbidden_field wins.
+        ("budget_period=2026-12-18", "forbidden_field"),
         ("reservation_id=" + str(uuid.uuid4()), "forbidden_field"),
         ("reservation=HELD", "forbidden_field"),
     ],
