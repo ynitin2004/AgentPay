@@ -50,6 +50,9 @@ ALL_TABLES = (
     "policy_limits",
     "purchase_requests",
     "idempotency_records",
+    # DATA_MODEL §17.3 (M3-03)
+    "budget_buckets",
+    "spending_reservations",
 )
 EVENT_TABLES = ("audit_events", "security_events")
 
@@ -214,6 +217,9 @@ NULLABLE: dict[str, set[str]] = {
     "policy_limits": set(),
     "purchase_requests": {"description", "policy_version_id", "policy_snapshot"},
     "idempotency_records": {"response_status", "response_body"},
+    # DATA_MODEL §17.3
+    "budget_buckets": set(),
+    "spending_reservations": {"closed_at"},
 }
 
 
@@ -268,6 +274,31 @@ def test_every_required_column_rejects_an_explicit_null(
         "audit_events": _audit_row(tenant.tenant_id),
         "security_events": _security_row(),
         **_valid_m2_rows(tenant),
+        # NOT NULL is checked before any CHECK or FK, so these need no referenced rows.
+        "budget_buckets": {
+            "id": _id(),
+            "tenant_id": tenant.tenant_id,
+            "agent_id": _id(),
+            "currency": "INR",
+            "budget_period": NOW.date(),
+            "limit_minor": 1,
+            "reserved_minor": 0,
+            "committed_minor": 0,
+            "created_at": NOW,
+            "updated_at": NOW,
+        },
+        "spending_reservations": {
+            "id": _id(),
+            "tenant_id": tenant.tenant_id,
+            "agent_id": _id(),
+            "purchase_request_id": _id(),
+            "currency": "INR",
+            "budget_period": NOW.date(),
+            "amount_minor": 1,
+            "status": "HELD",
+            "expires_at": NOW + timedelta(hours=1),
+            "created_at": NOW,
+        },
     }
 
     checked = 0
@@ -278,8 +309,9 @@ def test_every_required_column_rejects_an_explicit_null(
             _insert(conn, table, row)
         assert caught.value.diag.column_name == column, (table, column)
         checked += 1
-    # 57 columns in DATA_MODEL §3, 15 of them nullable; 51 in §16.3, 6 of them nullable.
-    assert checked == (57 - 15) + (51 - 6)
+    # 57 columns in DATA_MODEL §3, 15 of them nullable; 51 in §16.3, 6 of them nullable;
+    # 21 in §17.3, 1 of them nullable.
+    assert checked == (57 - 15) + (51 - 6) + (21 - 1)
 
 
 def _valid_m2_rows(tenant: Tenant) -> dict[str, dict[str, Any]]:
