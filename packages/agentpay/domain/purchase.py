@@ -1,12 +1,18 @@
-"""Purchase-request statuses, policy decisions and reason codes (DATA_MODEL §16.6, §16.15).
+"""Purchase-request statuses, policy decisions and reason codes (DATA_MODEL §16.6, §16.15, §18.4).
 
-Pure: standard library only. ``CANCELLED`` is in the status set (plan §6) but no transition
-reaches it until M4-01 decides who cancels and how (ADR-079 (2)).
+Pure: standard library only.
+
+- The status set is plan §6's, but the transition table is exactly the one the database trigger
+  ``forbid_purchase_request_reopen`` enforces from M4 (DATA_MODEL §18.4, ADR-107): the domain
+  never calls legal a move the database refuses. M5 widens both together.
+- ``CANCELLED`` stays unreachable in M4 (ADR-103); ``AUTHORIZED``, ``EXECUTING``, ``SUCCEEDED``
+  and ``FAILED`` have no incoming edge until M5.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
@@ -22,6 +28,9 @@ class ReasonCode(StrEnum):
     """API_SPEC §13.4 catalogue. Declaration order is the §13.3 check order."""
 
     AGENT_SUSPENDED = "AGENT_SUSPENDED"
+    # M4 (ADR-102 (2)): check 1 beside AGENT_SUSPENDED, produced only by re-evaluation at
+    # approve. Never stored on a purchase request: a revoked agent cannot create one.
+    AGENT_REVOKED = "AGENT_REVOKED"
     POLICY_NOT_CONFIGURED = "POLICY_NOT_CONFIGURED"
     POLICY_EXPIRED = "POLICY_EXPIRED"
     CURRENCY_NOT_SUPPORTED = "CURRENCY_NOT_SUPPORTED"
@@ -36,10 +45,11 @@ class ReasonCode(StrEnum):
     WITHIN_POLICY = "WITHIN_POLICY"
 
 
-# The hard codes the policy evaluator can produce (API_SPEC §13.3 checks 1-8).
+# The hard codes the policy evaluator can produce (API_SPEC §13.3 checks 1-8, §16.6).
 HARD_REASON_CODES: Final = frozenset(
     {
         ReasonCode.AGENT_SUSPENDED,
+        ReasonCode.AGENT_REVOKED,
         ReasonCode.POLICY_NOT_CONFIGURED,
         ReasonCode.POLICY_EXPIRED,
         ReasonCode.CURRENCY_NOT_SUPPORTED,
@@ -82,15 +92,17 @@ _INITIAL_STATUS: Final[Mapping[Decision, PurchaseStatus]] = MappingProxyType(
     }
 )
 
-# Terminal statuses have no entry, so they can never be left.
+# The statuses a request may be inserted in (trigger: purchase_requests_created_status).
+BORN_STATUSES: Final = frozenset(_INITIAL_STATUS.values())
+
+# DATA_MODEL §18.4. Terminal statuses have no entry, so they can never be left; nor can the
+# M5 statuses, which nothing reaches yet.
 TRANSITIONS: Final[Mapping[PurchaseStatus, frozenset[PurchaseStatus]]] = MappingProxyType(
     {
         PurchaseStatus.PENDING_APPROVAL: frozenset(
             {PurchaseStatus.APPROVED, PurchaseStatus.DENIED, PurchaseStatus.EXPIRED}
         ),
-        PurchaseStatus.APPROVED: frozenset({PurchaseStatus.AUTHORIZED}),
-        PurchaseStatus.AUTHORIZED: frozenset({PurchaseStatus.EXECUTING}),
-        PurchaseStatus.EXECUTING: frozenset({PurchaseStatus.SUCCEEDED, PurchaseStatus.FAILED}),
+        PurchaseStatus.APPROVED: frozenset({PurchaseStatus.EXPIRED}),
     }
 )
 
@@ -102,3 +114,15 @@ def initial_status(decision: Decision) -> PurchaseStatus:
 
 def can_transition(source: PurchaseStatus, target: PurchaseStatus) -> bool:
     return target in TRANSITIONS.get(source, frozenset())
+
+
+def is_past_deadline(expires_at: datetime, now: datetime) -> bool:
+    """``now >= expires_at`` (API_SPEC §16.5): a request is expired *at* its deadline.
+
+    Both instants must be timezone-aware; comparing a naive one would let the host's local
+    time decide.
+    """
+    for name, value in (("expires_at", expires_at), ("now", now)):
+        if not isinstance(value, datetime) or value.utcoffset() is None:
+            raise ValueError(f"{name} must be a timezone-aware datetime")
+    return now >= expires_at

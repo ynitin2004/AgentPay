@@ -286,3 +286,114 @@ def test_property_decision_follows_reason_codes(
         assert result.decision is Decision.DENY
     if policy is None or currency not in {"INR", "USD"}:
         assert result.decision is Decision.DENY
+
+
+# --- M4: agent revoked (ADR-102 (2), DATA_MODEL §18.7) ---------------------------------------
+
+
+_DEFAULT = version()
+
+
+def revoked_run(
+    *,
+    amount: int = 1_000,
+    currency: str = "INR",
+    merchant: str = "shop-a",
+    policy: PolicyVersion | None = _DEFAULT,
+) -> PolicyEvaluation:
+    return evaluate_policy(
+        proposal=PurchaseProposal(merchant_id=merchant, amount_minor=amount, currency=currency),
+        agent_suspended=False,
+        agent_revoked=True,
+        policy=policy,
+        now=NOW,
+    )
+
+
+def test_agent_revoked_is_a_hard_code_after_suspended_in_catalogue() -> None:
+    order = list(ReasonCode)
+    assert order.index(R.AGENT_REVOKED) == order.index(R.AGENT_SUSPENDED) + 1
+    assert order.index(R.AGENT_REVOKED) < order.index(R.POLICY_NOT_CONFIGURED)
+    assert R.AGENT_REVOKED in HARD_REASON_CODES
+    assert len(HARD_REASON_CODES) == 9
+
+
+def test_revoked_agent_denied_alone() -> None:
+    assert revoked_run() == PolicyEvaluation(Decision.DENY, (R.AGENT_REVOKED,), VERSION_ID)
+
+
+def test_revoked_agent_denied_even_below_threshold_and_above_it() -> None:
+    assert revoked_run(amount=1).reason_codes == (R.AGENT_REVOKED,)
+    assert revoked_run(amount=THRESHOLD + 1).reason_codes == (R.AGENT_REVOKED,)
+
+
+def test_revoked_agent_reports_every_other_hard_code_in_order() -> None:
+    result = revoked_run(merchant="shop-x", amount=MAX + 1)
+    assert result.reason_codes == (
+        R.AGENT_REVOKED,
+        R.MERCHANT_BLOCKED,
+        R.AMOUNT_EXCEEDS_TRANSACTION_MAX,
+    )
+    no_policy = revoked_run(policy=None, currency="EUR")
+    assert no_policy == PolicyEvaluation(
+        Decision.DENY, (R.AGENT_REVOKED, R.POLICY_NOT_CONFIGURED, R.CURRENCY_NOT_SUPPORTED), None
+    )
+
+
+def test_agent_revoked_defaults_to_false() -> None:
+    assert run() == PolicyEvaluation(Decision.AUTHORIZE, (R.WITHIN_POLICY,), VERSION_ID)
+
+
+def test_suspended_and_revoked_together_refused() -> None:
+    with pytest.raises(PolicyError) as exc:
+        evaluate_policy(
+            proposal=PurchaseProposal("shop-a", 1, "INR"),
+            agent_suspended=True,
+            agent_revoked=True,
+            policy=version(),
+            now=NOW,
+        )
+    assert exc.value.code is PolicyErrorCode.INVALID_PROPOSAL
+
+
+@pytest.mark.parametrize("bad", [1, 0, None, "true"])
+def test_agent_revoked_must_be_a_bool(bad: object) -> None:
+    with pytest.raises(PolicyError):
+        evaluate_policy(
+            proposal=PurchaseProposal("shop-a", 1, "INR"),
+            agent_suspended=False,
+            agent_revoked=bad,  # type: ignore[arg-type]
+            policy=version(),
+            now=NOW,
+        )
+
+
+_agent_states = st.sampled_from([(False, False), (True, False), (False, True)])
+
+
+@given(_amounts, _currencies, _merchants, _agent_states, _policies())
+def test_property_no_evaluation_exceeds_nine_codes_and_agent_codes_are_exclusive(
+    amount: int,
+    currency: str,
+    merchant: str,
+    agent: tuple[bool, bool],
+    policy: PolicyVersion | None,
+) -> None:
+    suspended, revoked = agent
+    result = evaluate_policy(
+        proposal=PurchaseProposal(merchant, amount, currency),
+        agent_suspended=suspended,
+        agent_revoked=revoked,
+        policy=policy,
+        now=NOW,
+    )
+    assert 1 <= len(result.reason_codes) <= 9
+    assert len(set(result.reason_codes)) == len(result.reason_codes)
+    assert list(result.reason_codes) == sorted(result.reason_codes, key=list(ReasonCode).index)
+    assert (R.AGENT_SUSPENDED in result.reason_codes) is suspended
+    assert (R.AGENT_REVOKED in result.reason_codes) is revoked
+    assert R.DAILY_LIMIT_EXCEEDED not in result.reason_codes
+    hard = [c for c in result.reason_codes if c in HARD_REASON_CODES]
+    assert (result.decision is Decision.DENY) is bool(hard)
+    if hard:
+        assert hard == list(result.reason_codes)

@@ -35,6 +35,7 @@ NOW = datetime(2026, 12, 18, 6, 30, tzinfo=UTC)
 VID = UUID("00000000-0000-4000-8000-0000000000aa")
 CATALOGUE_ORDER = [
     R.AGENT_SUSPENDED,
+    R.AGENT_REVOKED,  # hard from M4 (ADR-102 (2)); produced only by approve-time re-evaluation
     R.POLICY_NOT_CONFIGURED,
     R.POLICY_EXPIRED,
     R.CURRENCY_NOT_SUPPORTED,
