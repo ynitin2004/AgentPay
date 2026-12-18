@@ -1702,3 +1702,460 @@ The 2 s idempotency lock timeout, the 500-row batch and the 24 h retention are c
 | DM-7 | `domain.money.parse_amount_minor` accepts decimal-digit **strings** (M2-03), but the wire accepts JSON integers only (ADR-081) | Transport validation must use strict integer typing and never call the string path for a wire amount; M2-07 adds a `422` test for `"6499900"` |
 | DM-8 | "Committed idempotency record has a response" is not a database constraint (§16.5) | Fail closed on read; revisit only if a deferred constraint trigger earns its complexity |
 | DM-9 | Every version has at least one `policy_limits` row is cross-row (§16.3) | Use-case invariant plus an M2-04b test; fails closed if broken |
+
+## 17. M3: budget buckets and spending reservations (M3-01)
+
+Sources: plan §2 A5–A9, §6 "Atomic budget reservation", §10 (concurrency tests 1 and 6,
+acceptance invariants); ADR-018–022, 050, 052, 079 (3), 080, 081, 085–088, 091–096; API_SPEC §13.3
+(check 5). Skill applied: `supabase-postgres-best-practices` (explicit constraint names, FK
+columns indexed or the exception stated, partial index for the janitor's predicate, short
+transactions, one consistent lock order, least-privilege column grants, no index on the hot
+counter columns so bucket updates stay HOT-eligible).
+
+### 17.1 Conventions added in M3
+
+| Item | Rule | Source |
+| --- | --- | --- |
+| Budget period | `budget_period date` = the UTC calendar date of the evaluation instant `now` (§16.8, taken once from the `Clock`). Computed by `agentpay.spending.budget_period_for(now)` (`now.astimezone(UTC).date()`), never by the database's `current_date` (session time zone) and never from client input. The `CHECK` `budget_period = (created_at AT TIME ZONE 'UTC')::date` ties it to the stored instant on both tables | ADR-019, ADR-095 |
+| Spend attribution | A reservation counts in the period it was **made** in, for its whole life. A commit, release or expiry after midnight changes the counters of the original day's bucket, never the new day's | ADR-019, ADR-095 |
+| Amounts | `bigint` `*_minor` with `char(3)` currency, as §16.1. Bucket sums stay below 2^63 because each amount and each limit is ≤ 2^53 − 1 and `reserved + committed ≤ limit` | ADR-017 |
+| Deletes | None. Buckets and reservations are history; the application role has no `DELETE` on either | ADR-062 pattern |
+| Timestamps on counters | Every bucket `UPDATE` sets `updated_at = GREATEST(updated_at, :now)`, so a writer whose clock is behind (janitor vs API) never breaks `updated_at >= created_at` | ADR-095 |
+
+### 17.2 Invariants and what enforces them
+
+| ID | Invariant | Database | Application |
+| --- | --- | --- | --- |
+| BR-1 (INV-1) | `committed_minor + reserved_minor <= limit_minor` for every bucket | `budget_buckets_within_limit` `CHECK` | Pure check under the bucket row lock (§17.5 step 5c) |
+| BR-2 | Counters are never negative | `budget_buckets_reserved_nonnegative`, `budget_buckets_committed_nonnegative` | Decrements only follow a 1-row `HELD →` transition |
+| BR-3 | One bucket per `(tenant, agent, currency, UTC day)` | `budget_buckets_key UNIQUE` | `INSERT ... ON CONFLICT DO NOTHING` |
+| BR-4 (INV-2) | A reservation belongs to exactly one purchase request, and a purchase request has at most one reservation | `spending_reservations_purchase_key UNIQUE (purchase_request_id)`; composite FK to the purchase | Inserted once, in the create transaction |
+| BR-5 | A reservation's tenant, agent, currency and amount equal its purchase's; its bucket is that agent's bucket for that currency and day | FK `(tenant_id, agent_id, purchase_request_id, currency, amount_minor) → purchase_requests`; FK `(tenant_id, agent_id, currency, budget_period) → budget_buckets_key` | Values copied from the validated proposal |
+| BR-6 (INV-3) | `HELD` leaves exactly once, to `COMMITTED`, `RELEASED` or `EXPIRED`; terminal never reopens | `BEFORE INSERT OR UPDATE` trigger `forbid_reservation_reopen` (born `HELD`; terminal rows immutable, ADR-097); `status`/`closed_at` consistency `CHECK`s; column grants | Conditional `UPDATE ... WHERE status = 'HELD'`; `domain.reservation` transition table |
+| BR-7 | Bucket counters equal the sums of their reservations (`reserved` = Σ `HELD`, `committed` = Σ `COMMITTED`) | Cross-row: not a constraint | Counter change in the same transaction as the status change; reconciliation query §17.9 |
+| BR-8 | Expiry never happens before `expires_at` | `spending_reservations_expiry_not_early` | Janitor predicate `expires_at <= :now` |
+| BR-9 | A `DENY` purchase has no reservation; a non-`DENY` purchase created from M3 on has exactly one `HELD` (at creation) | Cross-table: not a constraint | Create transaction §17.5; reconciliation query §17.9 (b) |
+| BR-10 | `DAILY_LIMIT_EXCEEDED` is only ever the sole reason of a `DENY` | `purchase_requests_daily_limit_alone` | Budget check runs only when policy evaluation found no hard code (ADR-093) |
+
+### 17.3 Tables
+
+Creation order in the single M3 revision: `budget_buckets`, the new unique constraint on
+`purchase_requests`, `spending_reservations`, the trigger, the widened `purchase_requests` and
+`audit_events` `CHECK`s, privileges.
+
+#### `budget_buckets`
+
+```sql
+CREATE TABLE agentpay.budget_buckets (
+  id               uuid        NOT NULL,
+  tenant_id        uuid        NOT NULL,
+  agent_id         uuid        NOT NULL,
+  currency         char(3)     NOT NULL,
+  budget_period    date        NOT NULL,
+  limit_minor      bigint      NOT NULL,   -- limit in force at the last admitted reservation (ADR-092)
+  reserved_minor   bigint      NOT NULL,
+  committed_minor  bigint      NOT NULL,
+  created_at       timestamptz NOT NULL,
+  updated_at       timestamptz NOT NULL,
+  CONSTRAINT budget_buckets_pkey PRIMARY KEY (id),
+  -- BR-3; the lock lookup; FK target for spending_reservations; leads with (tenant_id, agent_id)
+  -- so it also serves budget_buckets_agent_fkey.
+  CONSTRAINT budget_buckets_key UNIQUE (tenant_id, agent_id, currency, budget_period),
+  CONSTRAINT budget_buckets_agent_fkey FOREIGN KEY (tenant_id, agent_id)
+      REFERENCES agentpay.agents (tenant_id, id) ON DELETE RESTRICT,
+  CONSTRAINT budget_buckets_currency_supported CHECK (currency IN ('INR', 'USD')),   -- ADR-081
+  CONSTRAINT budget_buckets_period_is_utc_day CHECK (
+      isfinite(created_at) AND budget_period = (created_at AT TIME ZONE 'UTC')::date),
+  CONSTRAINT budget_buckets_limit_range CHECK (limit_minor BETWEEN 1 AND 9007199254740991),
+  CONSTRAINT budget_buckets_reserved_nonnegative CHECK (reserved_minor >= 0),        -- BR-2
+  CONSTRAINT budget_buckets_committed_nonnegative CHECK (committed_minor >= 0),      -- BR-2
+  CONSTRAINT budget_buckets_within_limit CHECK (
+      reserved_minor + committed_minor <= limit_minor),                              -- BR-1, INV-1
+  CONSTRAINT budget_buckets_timestamps CHECK (updated_at >= created_at)
+);
+```
+
+`currency` is limited to the supported set because a bucket exists only for a currency a policy
+allows (an unsupported currency is denied before step 5a). No index on the counters: every
+counter `UPDATE` is then HOT-eligible, which matters on this, the hottest row in the system.
+
+#### `spending_reservations`
+
+Plan §6 columns with three changes (ADR-091): the bucket is referenced by its natural key
+`(tenant_id, agent_id, currency, budget_period)` instead of `bucket_id` (one FK then also proves
+the currency and day match); one `closed_at` replaces `committed_at`/`released_at` (the status
+says which); `agent_id`, `currency` and `budget_period` are carried so both FKs can be composite.
+
+```sql
+-- Target for the reservation FK (BR-5). One extra index on purchase_requests, paid once per insert.
+ALTER TABLE agentpay.purchase_requests ADD CONSTRAINT purchase_requests_reservation_target_key
+  UNIQUE (tenant_id, agent_id, id, currency, amount_minor);
+
+CREATE TABLE agentpay.spending_reservations (
+  id                   uuid        NOT NULL,
+  tenant_id            uuid        NOT NULL,
+  agent_id             uuid        NOT NULL,
+  purchase_request_id  uuid        NOT NULL,
+  currency             char(3)     NOT NULL,
+  budget_period        date        NOT NULL,
+  amount_minor         bigint      NOT NULL,
+  status               text        NOT NULL,
+  expires_at           timestamptz NOT NULL,
+  created_at           timestamptz NOT NULL,
+  closed_at            timestamptz NULL,      -- set by the one transition out of HELD
+  CONSTRAINT spending_reservations_pkey PRIMARY KEY (id),
+  CONSTRAINT spending_reservations_purchase_key UNIQUE (purchase_request_id),        -- BR-4
+  CONSTRAINT spending_reservations_purchase_fkey
+      FOREIGN KEY (tenant_id, agent_id, purchase_request_id, currency, amount_minor)
+      REFERENCES agentpay.purchase_requests (tenant_id, agent_id, id, currency, amount_minor)
+      ON DELETE RESTRICT,                                                             -- BR-5
+  CONSTRAINT spending_reservations_bucket_fkey
+      FOREIGN KEY (tenant_id, agent_id, currency, budget_period)
+      REFERENCES agentpay.budget_buckets (tenant_id, agent_id, currency, budget_period)
+      ON DELETE RESTRICT,                                                             -- BR-5
+  CONSTRAINT spending_reservations_amount_range CHECK (amount_minor BETWEEN 1 AND 9007199254740991),
+  CONSTRAINT spending_reservations_status_valid CHECK (
+      status IN ('HELD', 'COMMITTED', 'RELEASED', 'EXPIRED')),
+  CONSTRAINT spending_reservations_period_is_utc_day CHECK (
+      isfinite(created_at) AND budget_period = (created_at AT TIME ZONE 'UTC')::date),
+  CONSTRAINT spending_reservations_expiry_after_creation CHECK (
+      isfinite(expires_at) AND expires_at > created_at),
+  CONSTRAINT spending_reservations_closed_iff_not_held CHECK (
+      (status = 'HELD') = (closed_at IS NULL)),                                       -- BR-6
+  CONSTRAINT spending_reservations_closed_after_creation CHECK (
+      closed_at IS NULL OR closed_at >= created_at),
+  CONSTRAINT spending_reservations_expiry_not_early CHECK (
+      status <> 'EXPIRED' OR closed_at >= expires_at)                                 -- BR-8
+);
+-- Janitor (§17.8): only HELD rows, in due order. Small: HELD rows are short-lived.
+CREATE INDEX spending_reservations_held_expiry_idx
+  ON agentpay.spending_reservations (expires_at, id) WHERE status = 'HELD';
+-- Per-bucket reads (reconciliation of one bucket in tests and ops); also the FK index for
+-- spending_reservations_bucket_fkey.
+CREATE INDEX spending_reservations_bucket_idx
+  ON agentpay.spending_reservations (tenant_id, agent_id, currency, budget_period, status);
+```
+
+No separate index for `spending_reservations_purchase_fkey`: purchases are never deleted or
+re-keyed, and lookups by purchase use `spending_reservations_purchase_key`. Settle operations
+filter by `tenant_id` as well (PR-1 rule); the unique index finds the row, the filter scopes it.
+
+#### Terminal-state trigger (BR-6)
+
+Column grants (§17.4) leave only `status` and `closed_at` writable by the application. The
+trigger (ADR-097) binds every role, the table owner included, at both ends of BR-6:
+
+- **`INSERT`:** a reservation is born `HELD`. Any other status is refused
+  (`spending_reservations_created_held`), so no row can skip `HELD`; `closed_at IS NULL` then
+  follows from `spending_reservations_closed_iff_not_held`.
+- **`UPDATE`:** a row that has left `HELD` is immutable. Every `UPDATE` of it is refused
+  (`spending_reservations_terminal`), whatever columns it sets, even a write of the same values.
+  Settles never hit this: they filter `WHERE status = 'HELD'` (ADR-095 (2)), which matches no
+  terminal row. A `HELD` row may only leave to a terminal status, with `closed_at` set, by the
+  `CHECK`s above.
+
+```sql
+CREATE FUNCTION agentpay.forbid_reservation_reopen() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status <> 'HELD' THEN
+      RAISE EXCEPTION 'reservation % must be created HELD, not %', NEW.id, NEW.status
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'spending_reservations_created_held';
+    END IF;
+  ELSIF OLD.status <> 'HELD' THEN
+    RAISE EXCEPTION 'reservation % is %', OLD.id, OLD.status USING ERRCODE = 'check_violation',
+          CONSTRAINT = 'spending_reservations_terminal';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER spending_reservations_forbid_reopen
+  BEFORE INSERT OR UPDATE ON agentpay.spending_reservations
+  FOR EACH ROW EXECUTE FUNCTION agentpay.forbid_reservation_reopen();
+REVOKE EXECUTE ON FUNCTION agentpay.forbid_reservation_reopen() FROM PUBLIC;
+```
+
+`SECURITY INVOKER`, as §3.8. A `NULL` status on `INSERT` passes the trigger (`NULL <> 'HELD'` is
+not true) and is refused by `NOT NULL`. Because a `BEFORE` trigger runs before `CHECK`s, an
+`INSERT` with a non-`HELD` status reports `spending_reservations_created_held`, not a `CHECK`
+name; the status and `closed_at` `CHECK`s are exercised through `UPDATE`s out of `HELD`.
+
+Not covered (accepted, ADR-097): the table owner can change non-status columns of a `HELD` row
+(the application cannot, by the column grants), and the owner can drop the trigger.
+
+#### Changes to existing tables (same revision)
+
+```sql
+-- Catalogue gains DAILY_LIMIT_EXCEEDED (drop and re-add by name; list = §16.3 list + the new code).
+ALTER TABLE agentpay.purchase_requests DROP CONSTRAINT purchase_requests_reason_codes_valid;
+ALTER TABLE agentpay.purchase_requests ADD CONSTRAINT purchase_requests_reason_codes_valid CHECK (...);
+-- BR-10 (ADR-093).
+ALTER TABLE agentpay.purchase_requests ADD CONSTRAINT purchase_requests_daily_limit_alone CHECK (
+  NOT ('DAILY_LIMIT_EXCEEDED' = ANY (reason_codes)) OR reason_codes = ARRAY['DAILY_LIMIT_EXCEEDED']::text[]);
+-- ADR-096: janitor-written audit rows.
+ALTER TABLE agentpay.audit_events DROP CONSTRAINT audit_events_actor_type_valid;
+ALTER TABLE agentpay.audit_events ADD CONSTRAINT audit_events_actor_type_valid CHECK (
+  actor_type IN ('agent', 'human', 'operator', 'system'));
+ALTER TABLE agentpay.audit_events DROP CONSTRAINT audit_events_actor_id_matches_type;
+ALTER TABLE agentpay.audit_events ADD CONSTRAINT audit_events_actor_id_matches_type CHECK (
+  (actor_type IN ('operator', 'system')) = (actor_id IS NULL));
+ALTER TABLE agentpay.audit_events DROP CONSTRAINT audit_events_resource_type_valid;
+ALTER TABLE agentpay.audit_events ADD CONSTRAINT audit_events_resource_type_valid CHECK (
+  resource_type IN ('tenant', 'agent', 'agent_credential', 'tenant_membership',
+                    'policy_version', 'purchase_request', 'spending_reservation'));
+```
+
+`purchase_requests_status_valid` and `purchase_requests_decision_status_m2` are unchanged: M3
+adds no purchase status, and a budget denial is the existing `('DENY', 'DENIED')` pair. The
+downgrade drops the two tables, the function, `purchase_requests_reservation_target_key` and
+`purchase_requests_daily_limit_alone`, and restores the M2 `CHECK`s; it stops if a row uses
+`DAILY_LIMIT_EXCEEDED`, actor `system` or resource `spending_reservation` (no rewrite of history).
+Existing (M2) purchases get no reservation and no backfill (ADR-079 (3)).
+
+### 17.4 Privileges
+
+```sql
+REVOKE DELETE ON agentpay.budget_buckets, agentpay.spending_reservations FROM agentpay_app;
+REVOKE UPDATE ON agentpay.budget_buckets, agentpay.spending_reservations FROM agentpay_app;
+GRANT  UPDATE (limit_minor, reserved_minor, committed_minor, updated_at)
+       ON agentpay.budget_buckets TO agentpay_app;
+GRANT  UPDATE (status, closed_at) ON agentpay.spending_reservations TO agentpay_app;
+```
+
+| Table | SELECT | INSERT | UPDATE | DELETE |
+| --- | --- | --- | --- | --- |
+| `budget_buckets` | yes | yes | `limit_minor, reserved_minor, committed_minor, updated_at` | no |
+| `spending_reservations` | yes | yes | `status, closed_at` | no |
+
+`expires_at`, `amount_minor`, the keys and the period are immutable to the application. Both
+tables have an `UPDATE` column, so `SELECT ... FOR UPDATE` works for `agentpay_app` (§16.4 note).
+M3-03's privilege test extends M2-04a's: `DELETE` refused on both, `UPDATE` of any other column
+refused.
+
+### 17.5 Reserve step inside the create-purchase transaction (extends §16.8)
+
+Before `BEGIN`, additionally: generate the bucket ID and reservation ID; compute
+`budget_period = budget_period_for(now)` and `expires_at = now + RESERVATION_TTL_SECONDS`
+(ADR-094). Steps 0–5 and 7–9 are §16.8's; steps 5a–5c and 6a are new, and step 6 now inserts the
+**final** decision.
+
+| Step | Statement | Outcome |
+| --- | --- | --- |
+| 5 | Evaluate the policy in memory (unchanged) | Preliminary decision. `DENY` → skip to 6 (no bucket is touched; ADR-093) |
+| 5a | `INSERT INTO budget_buckets (id, tenant_id, agent_id, currency, budget_period, limit_minor, reserved_minor, committed_minor, created_at, updated_at) VALUES (:bid, :t, :a, :cur, :period, :L, 0, 0, :now, :now) ON CONFLICT ON CONSTRAINT budget_buckets_key DO NOTHING` — `:L` is the judged version's `daily_limit_minor` for the currency (read at step 4) | May wait on a concurrent first insert of the same bucket; then does nothing |
+| 5b | `SELECT id, limit_minor, reserved_minor, committed_minor FROM budget_buckets WHERE tenant_id = :t AND agent_id = :a AND currency = :cur AND budget_period = :period FOR UPDATE` | Exactly one row (else raise → `500`). Waits behind every other transaction holding this bucket. `55P03` → rollback, `503 budget_busy` (ADR-095) |
+| 5c | Pure: `agentpay.spending.check_reservation(reserved, committed, amount, limit=:L)` → fits iff `committed + reserved + amount <= :L` | Fits → keep the preliminary decision. Does not fit → final decision `DENY`, `reason_codes = ['DAILY_LIMIT_EXCEEDED']`, status `DENIED` — also when the preliminary decision was `REQUIRE_HUMAN_APPROVAL` (M3-09) |
+| 6 | `INSERT INTO purchase_requests` with the final decision | |
+| 6a | Only if 5c fits: `UPDATE budget_buckets SET reserved_minor = reserved_minor + :amt, limit_minor = :L, updated_at = GREATEST(updated_at, :now) WHERE id = :bid_locked` (must update 1 row; `budget_buckets_within_limit` is the backstop), then `INSERT INTO spending_reservations (..., status 'HELD', expires_at, created_at = :now)` | |
+| 7 | Audit `purchase_request.created`; metadata gains `reservation_id` (or null) and `budget_period` (or null) | |
+
+**Why `limit_minor = :L` on admission** (ADR-092). The limit that decides is the judged
+version's, read per request; the bucket records the limit it was last admitted under. Because
+`limit_minor` is only written by an admitted reservation whose new total fits `:L`,
+`budget_buckets_within_limit` always holds: lowering the policy limit below the day's usage
+does not touch the bucket, it just makes 5c refuse every later request that day; raising it
+applies to the next request. Held reservations are never cut back by a policy change (M4's
+re-evaluation, ADR-027, decides their fate).
+
+**What commits together:** idempotency record, purchase with its final decision, bucket counter
+and limit, the `HELD` reservation, audit, stored response. A rollback anywhere leaves the counters
+untouched (F-01). The bucket row created at 5a for a request that is then denied at 5c stays
+(zero counters, harmless; the next request of that day reuses it).
+
+**Contention.** All requests of one agent, currency and day serialise from 5b to `COMMIT`; the
+critical section is CPU-only (insert, render, update), no network. The transaction-wide
+`lock_timeout = '2s'` (§16.8 step 0) bounds the wait. M3-10 measures it; no number is claimed here.
+
+### 17.6 Reservation state machine (`domain/reservation.py`)
+
+| From | To | Trigger | Who, from which milestone | Counter change (same transaction) |
+| --- | --- | --- | --- | --- |
+| — | `HELD` | Admitted at create (§17.5) | Create purchase, M3 | `reserved += amount` |
+| `HELD` | `COMMITTED` | Successful simulated execution | `commit_reservation`, called by M5 settlement | `reserved -= amount`, `committed += amount` |
+| `HELD` | `RELEASED` | Approval denied, request expired or cancelled, policy re-evaluation denies, definitive execution failure | `release_reservation`, called by M4 / M5 | `reserved -= amount` |
+| `HELD` | `EXPIRED` | `expires_at <= now` and still `HELD` | Reservation janitor, M3 (§17.8) | `reserved -= amount` |
+
+`COMMITTED`, `RELEASED`, `EXPIRED` are terminal. Commit and release are allowed after
+`expires_at` while the row is still `HELD` (a real success must be counted; the janitor has not
+run yet); expiry is never allowed before it (BR-8).
+
+**Conditional transition** — the one shape every exit from `HELD` uses (`:to` and the counter
+expression vary):
+
+```sql
+-- (1) Transition and row lock in one statement. 0 rows = not HELD any more (or not found):
+--     stop, change no counter, return the outcome.
+UPDATE agentpay.spending_reservations
+   SET status = :to, closed_at = :now
+ WHERE tenant_id = :t AND purchase_request_id = :p AND status = 'HELD'
+       [AND expires_at <= :now   -- EXPIRED only]
+RETURNING id, agent_id, currency, budget_period, amount_minor;
+-- (2) Bucket row lock and counters; must update exactly 1 row, else raise (rollback).
+UPDATE agentpay.budget_buckets
+   SET reserved_minor = reserved_minor - :amount,
+       committed_minor = committed_minor + :amount_if_commit_else_0,
+       updated_at = GREATEST(updated_at, :now)
+ WHERE tenant_id = :t AND agent_id = :a AND currency = :cur AND budget_period = :period;
+```
+
+Under `READ COMMITTED`, a second transaction targeting the same reservation blocks on (1) until
+the first commits, then re-checks `status = 'HELD'` against the new row version and updates 0
+rows: one transition wins, the loser touches no counter (C-6). A loser that does not stop at 0
+rows would drive `reserved_minor` negative and fail `budget_buckets_reserved_nonnegative`.
+
+**Application operations (M3-05).** `commit_reservation(uow, tenant_id, purchase_request_id, now)`
+and `release_reservation(uow, ...)` in `agentpay.application.settle_reservation` run **inside the
+caller's unit of work** and do not commit: M4 and M5 call them in their own transactions after
+locking the purchase request (ADR-050). They return a `SettleResult(outcome, reservation)` whose
+`outcome` is a `SettleOutcome`: `TRANSITIONED` (with the row after the change), `NOT_HELD` (with
+the row and its current status from a plain read) or `NOT_FOUND` (no row for this tenant and
+purchase). A bucket statement (2) that updates no row raises `InvariantViolationError`
+(§17.13). They write no audit row; the caller's
+action (`approval.denied`, `execution.succeeded`, M4/M5) records the reservation outcome in its
+metadata. M3 has no HTTP endpoint and no production caller for them; M3-05/M3-07/M3-08 exercise
+them through tests.
+
+### 17.7 Lock order from M3 (ADR-050, ADR-088; unchanged, made concrete)
+
+`agents` → `agent_credentials` → `spending_policies` → idempotency record → purchase request →
+grant → execution attempt → **reservation → budget bucket** (at most one bucket per transaction).
+
+- Create purchase: agent (share) → idempotency record → bucket (5a/5b). The purchase request and
+  reservation it inserts are new rows with fresh keys (UUIDv7), so no other transaction can hold
+  or wait for them; inserting them after the bucket lock cannot form a cycle.
+- Commit / release / expire: reservation (statement 1) → bucket (statement 2). From M4 the caller
+  locks the purchase request first.
+- Create holds a bucket and waits on nothing that a settle transaction holds (settle holds an
+  *existing* reservation, which create never touches), so they cannot deadlock.
+- The janitor never takes two buckets in one transaction (one reservation per transaction, §17.8).
+
+### 17.8 Reservation expiry janitor (M3-06)
+
+Runs in `apps/worker` beside the idempotency janitor, as `agentpay_app`, on the same
+`JANITOR_INTERVAL_SECONDS` tick, `now` from the `Clock`.
+
+```sql
+-- Candidates, no lock, one statement (uses spending_reservations_held_expiry_idx):
+SELECT id, tenant_id, purchase_request_id, expires_at FROM agentpay.spending_reservations
+ WHERE status = 'HELD' AND expires_at <= :now
+   [AND (expires_at, id) > (:last_expires_at, :last_id)   -- every batch after the first]
+ ORDER BY expires_at, id LIMIT 500;
+```
+
+`:now` is read once per pass, so the set of due rows the pass can see is fixed when it starts:
+rows falling due during the pass wait for the next one, which is why the keyset cursor
+terminates. The `(expires_at, id)` cursor (M3-06) makes each batch start after the previous one,
+so a candidate whose bucket stayed busy (`55P03`) or whose transaction failed is tried once per
+pass rather than re-read at the head of every batch; a pass over rows that keep failing still ends.
+
+Then **one transaction per candidate** (`SET LOCAL lock_timeout = '2s'`): §17.6 statement (1) with
+`:to = 'EXPIRED'` and the `expires_at <= :now` guard; 0 rows → commit nothing and continue;
+otherwise statement (2) and `INSERT audit_events` `reservation.expired` (actor `system`, ADR-096);
+`COMMIT`. `55P03` → roll back that one, count it `busy`, and continue (picked up next tick).
+Any other database error in that transaction, from a statement or the `COMMIT` (ADR-098) → roll
+back that one only, log `reservation_janitor.expiry_failed` at ERROR with the reservation id and
+SQLSTATE (no row values, no driver message), count it `failed` in `ExpiryResult` and the
+`reservation_janitor.pass_completed` log, and continue; the reservation stays `HELD` and the
+error repeats every tick until an operator repairs the data (§17.9 (a) reports a corrupted
+bucket). A non-database exception still ends the pass, and a database error reading candidates
+ends it too (`reservation_janitor.pass_failed`). Repeat while a candidate batch returns 500 rows.
+One per transaction keeps "at most one bucket per transaction" (ADR-050) and keeps each bucket
+lock short.
+
+**Correctness never depends on the janitor.** A `HELD` reservation past `expires_at` keeps
+counting against the budget until the janitor expires it (conservative: it can only refuse
+spend, never allow overspend). The create path does **not** expire other reservations inline:
+it holds the bucket lock, and taking reservation locks after it would invert §17.7.
+
+In M3 the janitor only moves the reservation. The purchase request is unchanged (no `UPDATE`
+grant until M4): a `PENDING_APPROVAL` or `APPROVED` request whose reservation expired can never
+get a grant (ADR-079 (3)). M4 adds the request's own expiry in the same transaction; M5-01 must
+make expiry exclusive with grant issuance and execution (an executing purchase's reservation must
+not expire, ADR-052).
+
+### 17.9 Reconciliation queries (`infrastructure/db/reconciliation.py`, M3-12)
+
+Read-only, as `agentpay_app`, no locks. Each returns violating rows; an empty result is the pass.
+Tests call them after every concurrency and property test; M6 exposes them to operations.
+
+```sql
+-- (a) Bucket counters vs reservation sums, and INV-1 (BR-1, BR-7).
+SELECT b.tenant_id, b.agent_id, b.currency, b.budget_period,
+       b.limit_minor, b.reserved_minor, b.committed_minor,
+       COALESCE(s.held_minor, 0) AS held_sum, COALESCE(s.committed_sum, 0) AS committed_sum
+  FROM agentpay.budget_buckets b
+  LEFT JOIN (SELECT tenant_id, agent_id, currency, budget_period,
+                    sum(amount_minor) FILTER (WHERE status = 'HELD')      AS held_minor,
+                    sum(amount_minor) FILTER (WHERE status = 'COMMITTED') AS committed_sum
+               FROM agentpay.spending_reservations
+              GROUP BY tenant_id, agent_id, currency, budget_period) s
+    USING (tenant_id, agent_id, currency, budget_period)
+ WHERE b.reserved_minor  <> COALESCE(s.held_minor, 0)
+    OR b.committed_minor <> COALESCE(s.committed_sum, 0)
+    OR b.reserved_minor + b.committed_minor > b.limit_minor;
+
+-- (b) Decision vs reservation (BR-9): a DENY with a reservation, or a non-DENY created at or
+--     after :since with none. :since = the M3 deployment instant (pre-M3 rows have none by design).
+SELECT pr.tenant_id, pr.id, pr.decision, r.id AS reservation_id
+  FROM agentpay.purchase_requests pr
+  LEFT JOIN agentpay.spending_reservations r ON r.purchase_request_id = pr.id
+ WHERE (pr.decision = 'DENY' AND r.id IS NOT NULL)
+    OR (pr.decision <> 'DENY' AND r.id IS NULL AND pr.created_at >= :since);
+```
+
+Query (a) may be scoped with `WHERE b.tenant_id = :t` (and agent, currency, period) for one
+bucket; it runs on a snapshot, so it is exact only when no reserve or settle is in flight
+(tests run it after joining their threads). A non-empty result is a bug: never auto-corrected.
+
+### 17.10 UTC day boundary
+
+| Case | Rule |
+| --- | --- |
+| Request evaluated at 23:59:59.999999 UTC on D, committed after midnight | Period D (the evaluation instant, not the commit time) |
+| Two API instances whose clocks straddle midnight | Each request goes to the bucket of its own `now`; each bucket is internally consistent, so INV-1 holds per bucket. Skew only moves which day a boundary request counts in. Hosts run NTP; skew is not corrected in code |
+| Commit / release / expiry of a D reservation on D+1 | Changes D's bucket (the reservation's `budget_period`); D+1's bucket is untouched |
+| Janitor clock behind the API's | `GREATEST(updated_at, :now)` keeps the timestamp `CHECK`; expiry still needs `expires_at <= janitor now`, so a slow clock only delays expiry |
+| Database session time zone | Irrelevant: the period is computed in Python from an aware UTC instant; the `CHECK` uses `AT TIME ZONE 'UTC'` explicitly |
+
+M3-09 tests 23:59:59.999999 and 00:00:00 with a fake clock: two buckets, each with its own limit.
+
+### 17.11 Audit catalogue additions (M3)
+
+| Action | Actor | Resource | `metadata` keys |
+| --- | --- | --- | --- |
+| `purchase_request.created` (changed) | agent | `purchase_request` | §16.12 keys plus `reservation_id` (UUID or null), `budget_period` (`YYYY-MM-DD` or null) |
+| `reservation.expired` | `system` (ADR-096) | `spending_reservation` | `purchase_request_id`, `agent_id`, `amount_minor`, `currency`, `budget_period` |
+
+### 17.12 Settings added in M3 (`AGENTPAY_` prefix)
+
+| Setting | Type, default | Used by |
+| --- | --- | --- |
+| `RESERVATION_TTL_SECONDS` | `int` 300–86400, 3600 (ADR-094, accepted 2026-12-18) | §17.5: `expires_at` fixed at creation; a change applies to new reservations only |
+
+### 17.13 Constraint-to-error mapping (M3 additions to §12, §16.14)
+
+| Constraint / condition | Raised by | Mapped to |
+| --- | --- | --- |
+| `55P03` at §17.5 step 5a or 5b | Create purchase | `503 budget_busy`, `Retry-After: 1`; nothing created, key not consumed (ADR-095; code name confirmed in M3-01b) |
+| `55P03` in the janitor | Expiry | Roll back that reservation, continue, retry next tick |
+| `budget_buckets_within_limit`, `*_nonnegative`, `spending_reservations_terminal`, `spending_reservations_expiry_not_early`, `spending_reservations_purchase_key`, either reservation FK | Only if the application check or the conditional transition were bypassed | `500 internal_error`, ERROR log (a bug, never a business outcome) |
+| Bucket statement (2) updates ≠ 1 row; step 5b finds no row | Bug | Raise, rollback, `500` |
+
+### 17.14 Layer placement (M3; adds to §16.15)
+
+| Layer | M3 content |
+| --- | --- |
+| `agentpay.domain` | `reservation.py`: `ReservationStatus`, transition table §17.6, `SettleOutcome`. `purchase.py`: `ReasonCode.DAILY_LIMIT_EXCEEDED` (catalogue position per API_SPEC §13.3) |
+| `agentpay.spending` (new, pure; added to the purity contract) | `budget.py`: `budget_period_for(now)`, `check_reservation(...)` returning fits / `DAILY_LIMIT_EXCEEDED`, `expiry_for(now, ttl)` |
+| `agentpay.application` | `create_purchase_request` gains §17.5; `settle_reservation.py` (`commit_reservation`, `release_reservation`); `expire_reservations.py`; repository protocols `BudgetBucketRepository`, `SpendingReservationRepository` |
+| `agentpay.infrastructure` | `db/tables.py`; repositories with §17.13 mapping; `db/reservation_janitor.py`; `db/reconciliation.py`; `schema_revision` gains the M3 revision; `settings.py` gains `RESERVATION_TTL_SECONDS` |
+| `apps/api` | `503 budget_busy` mapping; the `reservation` field of the purchase representation (API_SPEC, M3-01b) |
+| `apps/worker` | Reservation expiry in the janitor loop |
+
+### 17.15 Open items (M3)
+
+| # | Item | Handling |
+| --- | --- | --- |
+| DM-10 | BR-7 and BR-9 are cross-row/cross-table | Same-transaction writes plus reconciliation (§17.9) after every concurrency/property test |
+| DM-11 | Expiry vs grant issuance / execution (M5) | M5-01 must make them mutually exclusive (lock the reservation at grant issuance and skip non-`APPROVED`/`PENDING_APPROVAL` purchases in the janitor, or equivalent) |
+| DM-12 | A request's reservation expires while the request stays `PENDING_APPROVAL`/`APPROVED` in M3 | Accepted for M3 (no request `UPDATE` until M4); M4-01 defines request expiry and how it relates to `expires_at` (ADR-094) |

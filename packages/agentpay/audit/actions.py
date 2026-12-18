@@ -24,10 +24,11 @@ class AuditAction(StrEnum):
     POLICY_VERSION_CREATED = "policy.version_created"
     PURCHASE_REQUEST_CREATED = "purchase_request.created"
     PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT = "purchase_request.idempotency_conflict"
+    RESERVATION_EXPIRED = "reservation.expired"
 
 
 class ResourceType(StrEnum):
-    """Mirrors ``audit_events_resource_type_valid`` (DATA_MODEL §16.4)."""
+    """Mirrors ``audit_events_resource_type_valid`` (DATA_MODEL §16.4, §17.3)."""
 
     TENANT = "tenant"
     AGENT = "agent"
@@ -35,6 +36,7 @@ class ResourceType(StrEnum):
     TENANT_MEMBERSHIP = "tenant_membership"
     POLICY_VERSION = "policy_version"
     PURCHASE_REQUEST = "purchase_request"
+    SPENDING_RESERVATION = "spending_reservation"
 
 
 METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
@@ -56,11 +58,25 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
         {"agent_id", "policy_id", "version", "content_hash"}
     ),
     # Never purpose or description: caller (LLM) text stays out of the audit (§16.12).
+    # reservation_id and budget_period from M3, null when no reservation (DATA_MODEL §17.11).
     AuditAction.PURCHASE_REQUEST_CREATED: frozenset(
-        {"decision", "reason_codes", "policy_version_id", "merchant_id", "amount_minor", "currency"}
+        {
+            "decision",
+            "reason_codes",
+            "policy_version_id",
+            "merchant_id",
+            "amount_minor",
+            "currency",
+            "reservation_id",
+            "budget_period",
+        }
     ),
     # A SHA-256 of the key, never the key (ADR-084).
     AuditAction.PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT: frozenset({"idempotency_key_sha256"}),
+    # Written by the reservation janitor, actor system (DATA_MODEL §17.11, ADR-096).
+    AuditAction.RESERVATION_EXPIRED: frozenset(
+        {"purchase_request_id", "agent_id", "amount_minor", "currency", "budget_period"}
+    ),
 }
 
 AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "agent_revoked"})
@@ -108,6 +124,10 @@ SERVER_OWNED_FIELDS = frozenset(
         "policy_snapshot",
         "created_by",
         "effective_at",
+        # M3 additions (API_SPEC §1.4).
+        "reservation",
+        "reservation_id",
+        "budget_period",
     }
 )
 """API_SPEC §1.4: names a caller can never set, except where an endpoint allows one. The API

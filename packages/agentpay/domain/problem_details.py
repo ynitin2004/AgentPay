@@ -48,6 +48,8 @@ class ProblemCode(StrEnum):
     INVALID_IDEMPOTENCY_KEY = "invalid_idempotency_key"
     IDEMPOTENCY_KEY_CONFLICT = "idempotency_key_conflict"
     IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress"
+    # M3 budget step (API_SPEC §2.2 "Added in M3", ADR-095 (5)).
+    BUDGET_BUSY = "budget_busy"
 
 
 _TITLES: dict[ProblemCode, str] = {
@@ -80,6 +82,7 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.INVALID_IDEMPOTENCY_KEY: "Invalid idempotency key",
     ProblemCode.IDEMPOTENCY_KEY_CONFLICT: "Idempotency key reused with a different request",
     ProblemCode.IDEMPOTENCY_IN_PROGRESS: "Idempotency key in use",
+    ProblemCode.BUDGET_BUSY: "Budget busy",
 }
 
 

@@ -117,6 +117,22 @@ def test_readiness_timeout_must_be_short_and_positive(timeout: float) -> None:
         Settings(readiness_timeout_seconds=timeout)
 
 
+def test_reservation_ttl_defaults_to_an_hour(monkeypatch: pytest.MonkeyPatch) -> None:
+    # ADR-094.
+    assert Settings().reservation_ttl_seconds == 3600
+    monkeypatch.setenv("AGENTPAY_RESERVATION_TTL_SECONDS", "300")
+    assert Settings().reservation_ttl_seconds == 300
+
+
+@pytest.mark.parametrize("ttl", ["299", "86401", "0", "-1", "3600.5", "abc"])
+def test_reservation_ttl_outside_300_to_86400_refuses_to_start(
+    monkeypatch: pytest.MonkeyPatch, ttl: str
+) -> None:
+    monkeypatch.setenv("AGENTPAY_RESERVATION_TTL_SECONDS", ttl)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
 def test_unknown_log_level_is_rejected() -> None:
     with pytest.raises(ValidationError):
         Settings(log_level="VERBOSE")  # type: ignore[arg-type]

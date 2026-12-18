@@ -1,5 +1,5 @@
-"""Repository protocols for the identity tables (DATA_MODEL §3, §14) and the M2 policy tables
-(DATA_MODEL §16.3, §16.15).
+"""Repository protocols for the identity tables (DATA_MODEL §3, §14), the M2 policy tables
+(DATA_MODEL §16.3, §16.15) and the M3 budget tables (DATA_MODEL §17.3, §17.14).
 
 Every tenant-owned method takes ``tenant_id``, except the two ``find_for_authentication``
 methods, which are how the tenant is learned (DATA_MODEL §9.6, §9.7), and the admin CLI's
@@ -16,12 +16,13 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Protocol
 
 from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
+from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.principals import Role
@@ -481,6 +482,114 @@ class IdempotencyRecordRepository(Protocol):
         response_body: bytes,
     ) -> bool:
         """Store the response on a claimed record whose response is still empty."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetBucketRow:
+    """One ``budget_buckets`` row (DATA_MODEL §17.3): one agent's counters for one currency
+    and UTC day. ``limit_minor`` is the limit of the last admitted reservation (ADR-092)."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    currency: str
+    budget_period: date
+    limit_minor: int
+    reserved_minor: int
+    committed_minor: int
+    created_at: datetime
+    updated_at: datetime
+
+
+class BudgetBucketRepository(Protocol):
+    """``budget_buckets`` (DATA_MODEL §17.5 steps 5a, 5b, 6a). No delete (§17.4). A lock-wait
+    timeout in ``add_if_absent`` or ``lock`` raises ``BudgetBusyError`` (§17.13)."""
+
+    def add_if_absent(self, bucket: BudgetBucketRow) -> None:
+        """``INSERT ... ON CONFLICT ON CONSTRAINT budget_buckets_key DO NOTHING``. May wait on
+        a concurrent uncommitted first insert of the same bucket."""
+        ...
+
+    def lock(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, currency: str, budget_period: date
+    ) -> BudgetBucketRow | None:
+        """``SELECT ... FOR UPDATE`` the bucket; ``None`` only if it does not exist."""
+        ...
+
+    def reserve(
+        self,
+        tenant_id: uuid.UUID,
+        bucket_id: uuid.UUID,
+        *,
+        amount_minor: int,
+        limit_minor: int,
+        now: datetime,
+    ) -> bool:
+        """``reserved_minor += amount_minor``, ``limit_minor = limit_minor``, ``updated_at =
+        GREATEST(updated_at, now)`` on the locked bucket; ``True`` if one row changed."""
+        ...
+
+    def settle(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        currency: str,
+        budget_period: date,
+        *,
+        amount_minor: int,
+        commit: bool,
+        now: datetime,
+    ) -> bool:
+        """§17.6 statement (2), after a reservation left ``HELD``: ``reserved_minor -=
+        amount_minor``, plus ``committed_minor += amount_minor`` if ``commit``, ``updated_at =
+        GREATEST(updated_at, now)``. Locks the bucket row; ``True`` if one row changed."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class SpendingReservationRow:
+    """One ``spending_reservations`` row (DATA_MODEL §17.3). ``closed_at`` is ``None`` exactly
+    while the status is ``HELD``."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    currency: str
+    budget_period: date
+    amount_minor: int
+    status: ReservationStatus
+    expires_at: datetime
+    created_at: datetime
+    closed_at: datetime | None
+
+
+class SpendingReservationRepository(Protocol):
+    """``spending_reservations``: insert at creation (§17.5 step 6a), the one transition out of
+    ``HELD`` (§17.6 statement (1)) and a plain read. Every constraint violation propagates as a
+    ``500`` (§17.13): the use case checked the row first."""
+
+    def add(self, reservation: SpendingReservationRow) -> None: ...
+
+    def close_held(
+        self,
+        tenant_id: uuid.UUID,
+        purchase_request_id: uuid.UUID,
+        *,
+        status: ReservationStatus,
+        now: datetime,
+    ) -> SpendingReservationRow | None:
+        """``UPDATE ... SET status, closed_at = now WHERE ... AND status = 'HELD' RETURNING``
+        (for ``EXPIRED`` also ``AND expires_at <= now``). Locks the row; waits behind another
+        transaction holding it, then re-checks. The row after the change, or ``None`` if it was
+        not ``HELD`` (or does not exist): the caller then changes no counter."""
+        ...
+
+    def get(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> SpendingReservationRow | None:
+        """Plain read of the purchase's reservation, no lock."""
         ...
 
 

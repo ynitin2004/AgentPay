@@ -1,19 +1,22 @@
-"""SQLAlchemy Core tables for the M1 identity schema and the M2 policy and purchase schema.
+"""SQLAlchemy Core tables for the M1 identity, M2 policy and purchase, and M3 budget schemas.
 
 The Alembic revisions are the source of truth: ``18bb3aa4fb5a`` (DATA_MODEL §3),
 ``4f0ffc4a5b5a`` (which tightens six of its CHECKs under the same names), ``446d3cbf2d46``
 (which replaces ``security_events_reason_valid`` and ``agent_credentials_scopes_valid`` and adds
-``security_events_path_no_credential``) and ``f4472ce48603`` (DATA_MODEL §16: the five M2
-tables, the widened ``audit_events_resource_type_valid`` and the ADR-089 name CHECKs). These
+``security_events_path_no_credential``), ``f4472ce48603`` (DATA_MODEL §16: the five M2
+tables, the widened ``audit_events_resource_type_valid`` and the ADR-089 name CHECKs) and
+``f86fd9327d90`` (DATA_MODEL §17: ``budget_buckets``, ``spending_reservations``, the
+reservation FK target on ``purchase_requests``, ``DAILY_LIMIT_EXCEEDED`` and the ADR-096
+audit actor and resource). These
 definitions mirror them so repositories can build queries, and so repositories can map a
 violated constraint to a domain error by its name (DATA_MODEL §12, §16.14). Every constraint and
 index carries the migration's name. tests/integration/test_identity_schema.py builds a database
 from this metadata and compares its catalog with the migrated one, so a drift fails the test
 suite.
 
-Not represented here, because only the migration manages them: the terminal-state trigger
-``agentpay.forbid_identity_reopen`` and the application role's privileges (DATA_MODEL §3.8, §4,
-§16.4).
+Not represented here, because only the migration manages them: the terminal-state triggers
+``agentpay.forbid_identity_reopen`` and ``agentpay.forbid_reservation_reopen``, and the
+application role's privileges (DATA_MODEL §3.8, §4, §16.4, §17.4).
 """
 
 from __future__ import annotations
@@ -250,13 +253,20 @@ audit_events = sa.Table(
     sa.ForeignKeyConstraint(
         ["tenant_id"], [tenants.c.id], name="audit_events_tenant_fkey", ondelete="RESTRICT"
     ),
-    _check("actor_type IN ('agent', 'human', 'operator')", "audit_events_actor_type_valid"),
-    _check("(actor_type = 'operator') = (actor_id IS NULL)", "audit_events_actor_id_matches_type"),
+    # 'system' (the reservation janitor, no actor ID) added by f86fd9327d90 (ADR-096).
+    _check(
+        "actor_type IN ('agent', 'human', 'operator', 'system')", "audit_events_actor_type_valid"
+    ),
+    _check(
+        "(actor_type IN ('operator', 'system')) = (actor_id IS NULL)",
+        "audit_events_actor_id_matches_type",
+    ),
     _check(r"action ~ '^[a-z][a-z_]*(\.[a-z][a-z_]*)+$'", "audit_events_action_format"),
-    # policy_version and purchase_request added by f4472ce48603 (DATA_MODEL §16.4).
+    # policy_version and purchase_request added by f4472ce48603 (DATA_MODEL §16.4);
+    # spending_reservation by f86fd9327d90 (ADR-096).
     _check(
         "resource_type IN ('tenant', 'agent', 'agent_credential', 'tenant_membership',"
-        " 'policy_version', 'purchase_request')",
+        " 'policy_version', 'purchase_request', 'spending_reservation')",
         "audit_events_resource_type_valid",
     ),
     _check(_CORRELATION_ID_FORMAT, "audit_events_correlation_id_format"),
@@ -477,7 +487,7 @@ policy_limits = sa.Table(
     _check(f"daily_limit_minor BETWEEN 1 AND {_MAX_MINOR}", "policy_limits_daily_range"),
 )
 
-# The M2 reason-code catalogue (API_SPEC §13; M3 adds DAILY_LIMIT_EXCEEDED by migration).
+# The reason-code catalogue (API_SPEC §13; DAILY_LIMIT_EXCEEDED added by f86fd9327d90).
 PURCHASE_REASON_CODES = (
     "AGENT_SUSPENDED",
     "POLICY_NOT_CONFIGURED",
@@ -487,6 +497,7 @@ PURCHASE_REASON_CODES = (
     "MERCHANT_BLOCKED",
     "MERCHANT_NOT_ALLOWED",
     "AMOUNT_EXCEEDS_TRANSACTION_MAX",
+    "DAILY_LIMIT_EXCEEDED",
     "AMOUNT_ABOVE_APPROVAL_THRESHOLD",
     "WITHIN_POLICY",
 )
@@ -513,6 +524,15 @@ purchase_requests = sa.Table(
     sa.PrimaryKeyConstraint("id", name="purchase_requests_pkey"),
     sa.UniqueConstraint(
         "tenant_id", "agent_id", "id", name="purchase_requests_tenant_agent_id_key"
+    ),
+    # Target of spending_reservations_purchase_fkey (BR-5, ADR-091; f86fd9327d90).
+    sa.UniqueConstraint(
+        "tenant_id",
+        "agent_id",
+        "id",
+        "currency",
+        "amount_minor",
+        name="purchase_requests_reservation_target_key",
     ),
     sa.ForeignKeyConstraint(
         ["tenant_id", "agent_id"],
@@ -575,6 +595,12 @@ purchase_requests = sa.Table(
         " && ARRAY['WITHIN_POLICY', 'AMOUNT_ABOVE_APPROVAL_THRESHOLD']::text[])"
         " END",
         "purchase_requests_decision_reasons",
+    ),
+    # BR-10 (ADR-093; f86fd9327d90): a budget denial carries no other code.
+    _check(
+        "NOT ('DAILY_LIMIT_EXCEEDED' = ANY (reason_codes))"
+        " OR reason_codes = ARRAY['DAILY_LIMIT_EXCEEDED']::text[]",
+        "purchase_requests_daily_limit_alone",
     ),
     _check(
         "(policy_version_id IS NULL) = ('POLICY_NOT_CONFIGURED' = ANY (reason_codes))",
@@ -665,3 +691,130 @@ idempotency_records = sa.Table(
     ),
 )
 sa.Index("idempotency_records_expires_idx", idempotency_records.c.expires_at)
+
+# Both M3 tables carry the UTC day of their creation instant (ADR-019, ADR-095).
+_PERIOD_IS_UTC_DAY = (
+    "isfinite(created_at) AND budget_period = (created_at AT TIME ZONE 'UTC')::date"
+)
+
+# DATA_MODEL §17.3. No index on the counters, so every counter UPDATE stays HOT-eligible.
+budget_buckets = sa.Table(
+    "budget_buckets",
+    metadata,
+    _uuid("id"),
+    _uuid("tenant_id"),
+    _uuid("agent_id"),
+    sa.Column("currency", sa.CHAR(3), nullable=False),
+    sa.Column("budget_period", sa.Date(), nullable=False),
+    # The limit in force at the last admitted reservation (ADR-092).
+    sa.Column("limit_minor", sa.BigInteger(), nullable=False),
+    sa.Column("reserved_minor", sa.BigInteger(), nullable=False),
+    sa.Column("committed_minor", sa.BigInteger(), nullable=False),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+    sa.PrimaryKeyConstraint("id", name="budget_buckets_pkey"),
+    # BR-3, the lock lookup and the reservation FK target; also serves budget_buckets_agent_fkey.
+    sa.UniqueConstraint(
+        "tenant_id", "agent_id", "currency", "budget_period", name="budget_buckets_key"
+    ),
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "agent_id"],
+        [agents.c.tenant_id, agents.c.id],
+        name="budget_buckets_agent_fkey",
+        ondelete="RESTRICT",
+    ),
+    _check("currency IN ('INR', 'USD')", "budget_buckets_currency_supported"),
+    _check(_PERIOD_IS_UTC_DAY, "budget_buckets_period_is_utc_day"),
+    _check(f"limit_minor BETWEEN 1 AND {_MAX_MINOR}", "budget_buckets_limit_range"),
+    _check("reserved_minor >= 0", "budget_buckets_reserved_nonnegative"),
+    _check("committed_minor >= 0", "budget_buckets_committed_nonnegative"),
+    # BR-1, INV-1.
+    _check("reserved_minor + committed_minor <= limit_minor", "budget_buckets_within_limit"),
+    _check("updated_at >= created_at", "budget_buckets_timestamps"),
+)
+
+RESERVATION_STATUSES = ("HELD", "COMMITTED", "RELEASED", "EXPIRED")
+
+# DATA_MODEL §17.3, ADR-091. Changes after insert are limited to status and closed_at by column
+# grants; the forbid_reservation_reopen trigger refuses an insert in any status but HELD and
+# every update of a row that has left HELD (ADR-097).
+spending_reservations = sa.Table(
+    "spending_reservations",
+    metadata,
+    _uuid("id"),
+    _uuid("tenant_id"),
+    _uuid("agent_id"),
+    _uuid("purchase_request_id"),
+    sa.Column("currency", sa.CHAR(3), nullable=False),
+    sa.Column("budget_period", sa.Date(), nullable=False),
+    sa.Column("amount_minor", sa.BigInteger(), nullable=False),
+    _text("status"),
+    _timestamp("expires_at"),
+    _timestamp("created_at"),
+    # Set by the one transition out of HELD; the status says which.
+    _timestamp("closed_at", nullable=True),
+    sa.PrimaryKeyConstraint("id", name="spending_reservations_pkey"),
+    # BR-4.
+    sa.UniqueConstraint("purchase_request_id", name="spending_reservations_purchase_key"),
+    # BR-5: the reservation's tenant, agent, currency and amount are its purchase's.
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "agent_id", "purchase_request_id", "currency", "amount_minor"],
+        [
+            purchase_requests.c.tenant_id,
+            purchase_requests.c.agent_id,
+            purchase_requests.c.id,
+            purchase_requests.c.currency,
+            purchase_requests.c.amount_minor,
+        ],
+        name="spending_reservations_purchase_fkey",
+        ondelete="RESTRICT",
+    ),
+    # BR-5: the bucket is that agent's bucket for that currency and day.
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "agent_id", "currency", "budget_period"],
+        [
+            budget_buckets.c.tenant_id,
+            budget_buckets.c.agent_id,
+            budget_buckets.c.currency,
+            budget_buckets.c.budget_period,
+        ],
+        name="spending_reservations_bucket_fkey",
+        ondelete="RESTRICT",
+    ),
+    _check(f"amount_minor BETWEEN 1 AND {_MAX_MINOR}", "spending_reservations_amount_range"),
+    _check(
+        "status IN (" + ", ".join(f"'{status}'" for status in RESERVATION_STATUSES) + ")",
+        "spending_reservations_status_valid",
+    ),
+    _check(_PERIOD_IS_UTC_DAY, "spending_reservations_period_is_utc_day"),
+    _check(
+        "isfinite(expires_at) AND expires_at > created_at",
+        "spending_reservations_expiry_after_creation",
+    ),
+    # BR-6.
+    _check("(status = 'HELD') = (closed_at IS NULL)", "spending_reservations_closed_iff_not_held"),
+    _check(
+        "closed_at IS NULL OR closed_at >= created_at",
+        "spending_reservations_closed_after_creation",
+    ),
+    # BR-8.
+    _check(
+        "status <> 'EXPIRED' OR closed_at >= expires_at", "spending_reservations_expiry_not_early"
+    ),
+)
+# The expiry janitor (DATA_MODEL §17.8): HELD rows only, in due order.
+sa.Index(
+    "spending_reservations_held_expiry_idx",
+    spending_reservations.c.expires_at,
+    spending_reservations.c.id,
+    postgresql_where=sa.text("status = 'HELD'"),
+)
+# Per-bucket reads, and the index for spending_reservations_bucket_fkey.
+sa.Index(
+    "spending_reservations_bucket_idx",
+    spending_reservations.c.tenant_id,
+    spending_reservations.c.agent_id,
+    spending_reservations.c.currency,
+    spending_reservations.c.budget_period,
+    spending_reservations.c.status,
+)

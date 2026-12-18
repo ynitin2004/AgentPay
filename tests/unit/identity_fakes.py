@@ -16,7 +16,7 @@ from __future__ import annotations
 import dataclasses
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import TracebackType
 from typing import Self
 
@@ -27,9 +27,10 @@ from agentpay.application.errors import (
     PolicyVersionConflictError,
     TenantNameConflictError,
 )
-from agentpay.application.purchase_views import PurchaseRequestView
+from agentpay.application.purchase_views import PurchaseRequestView, ReservationView
 from agentpay.application.repositories import (
     AgentRow,
+    BudgetBucketRow,
     CredentialRow,
     HumanAuthorityRow,
     HumanPrincipalRow,
@@ -37,11 +38,13 @@ from agentpay.application.repositories import (
     PolicyVersionRow,
     PurchaseRequestRow,
     SpendingPolicyRow,
+    SpendingReservationRow,
     TenantMembershipRow,
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.purchase import Decision, PurchaseStatus
+from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.principals import Role
@@ -77,6 +80,8 @@ class IdentityState:
     policy_versions: dict[uuid.UUID, PolicyVersionRow] = field(default_factory=dict)
     purchase_requests: dict[uuid.UUID, PurchaseRequestRow] = field(default_factory=dict)
     idempotency_records: dict[uuid.UUID, IdempotencyRecordRow] = field(default_factory=dict)
+    budget_buckets: dict[uuid.UUID, BudgetBucketRow] = field(default_factory=dict)
+    spending_reservations: dict[uuid.UUID, SpendingReservationRow] = field(default_factory=dict)
 
     def seed_tenant(self, tenant_id: uuid.UUID) -> None:
         """Add an ``ACTIVE`` tenant with a name unique to its ID, for tests that need only
@@ -101,6 +106,8 @@ class IdentityState:
             dict(self.policy_versions),
             dict(self.purchase_requests),
             dict(self.idempotency_records),
+            dict(self.budget_buckets),
+            dict(self.spending_reservations),
         )
 
 
@@ -113,6 +120,10 @@ class IdentityStore:
     """Authentication-path calls in order (``lock_for_use``, ``record_use``, ``rehash``)."""
     claim_failure: BaseException | None = None
     """Raised by every idempotency claim while set (a lock-wait timeout, a lost connection)."""
+    bucket_lock_failure: BaseException | None = None
+    """Raised by every budget-bucket lock while set (a lock-wait timeout)."""
+    bucket_locks: int = 0
+    """Budget-bucket ``lock`` calls, committed or not (a DENY by policy must take none)."""
     lock_timeouts: list[int] = field(default_factory=list)
     """Every ``set_lock_timeout`` argument, in order."""
 
@@ -617,8 +628,178 @@ class FakePurchaseRequests:
             reason_codes=row.reason_codes,
             policy_version_id=row.policy_version_id,
             policy_version=version,
+            reservation=next(
+                (
+                    ReservationView(r.status, r.budget_period, r.expires_at)
+                    for r in self._s.spending_reservations.values()
+                    if r.purchase_request_id == row.id and r.tenant_id == row.tenant_id
+                ),
+                None,
+            ),
             created_at=row.created_at,
             updated_at=row.updated_at,
+        )
+
+
+class FakeBudgetBuckets:
+    """``budget_buckets`` with the database's constraints that the use case relies on
+    (BR-1 to BR-3, ``limit_range``). Row locks are not modelled (single-threaded tests)."""
+
+    def __init__(self, state: IdentityState, store: IdentityStore) -> None:
+        self._s = state
+        self._store = store
+
+    def _find(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, currency: str, budget_period: date
+    ) -> BudgetBucketRow | None:
+        return next(
+            (
+                row
+                for row in self._s.budget_buckets.values()
+                if (row.tenant_id, row.agent_id, row.currency, row.budget_period)
+                == (tenant_id, agent_id, currency, budget_period)
+            ),
+            None,
+        )
+
+    def add_if_absent(self, bucket: BudgetBucketRow) -> None:
+        if self._find(bucket.tenant_id, bucket.agent_id, bucket.currency, bucket.budget_period):
+            return
+        if bucket.budget_period != bucket.created_at.astimezone(UTC).date():
+            raise AssertionError("budget_buckets_period_is_utc_day")
+        if not 1 <= bucket.limit_minor <= 2**53 - 1:
+            raise AssertionError("budget_buckets_limit_range")
+        self._s.budget_buckets[bucket.id] = bucket
+
+    def lock(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, currency: str, budget_period: date
+    ) -> BudgetBucketRow | None:
+        self._store.bucket_locks += 1
+        if self._store.bucket_lock_failure is not None:
+            raise self._store.bucket_lock_failure
+        return self._find(tenant_id, agent_id, currency, budget_period)
+
+    def reserve(
+        self,
+        tenant_id: uuid.UUID,
+        bucket_id: uuid.UUID,
+        *,
+        amount_minor: int,
+        limit_minor: int,
+        now: datetime,
+    ) -> bool:
+        row = self._s.budget_buckets.get(bucket_id)
+        if row is None or row.tenant_id != tenant_id:
+            return False
+        reserved = row.reserved_minor + amount_minor
+        if reserved + row.committed_minor > limit_minor:
+            raise AssertionError("budget_buckets_within_limit")
+        self._s.budget_buckets[bucket_id] = dataclasses.replace(
+            row,
+            reserved_minor=reserved,
+            limit_minor=limit_minor,
+            updated_at=max(row.updated_at, now),
+        )
+        return True
+
+    def settle(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        currency: str,
+        budget_period: date,
+        *,
+        amount_minor: int,
+        commit: bool,
+        now: datetime,
+    ) -> bool:
+        row = self._find(tenant_id, agent_id, currency, budget_period)
+        if row is None:
+            return False
+        reserved = row.reserved_minor - amount_minor
+        if reserved < 0:
+            raise AssertionError("budget_buckets_reserved_nonnegative")
+        self._s.budget_buckets[row.id] = dataclasses.replace(
+            row,
+            reserved_minor=reserved,
+            committed_minor=row.committed_minor + (amount_minor if commit else 0),
+            updated_at=max(row.updated_at, now),
+        )
+        return True
+
+
+class FakeSpendingReservations:
+    """Insert, with the uniqueness and FK checks the use case relies on (BR-4, BR-5), and the
+    conditional transition out of ``HELD`` (BR-6, BR-8)."""
+
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, reservation: SpendingReservationRow) -> None:
+        if any(
+            r.purchase_request_id == reservation.purchase_request_id
+            for r in self._s.spending_reservations.values()
+        ):
+            raise AssertionError("spending_reservations_purchase_key")
+        purchase = self._s.purchase_requests.get(reservation.purchase_request_id)
+        if purchase is None or (
+            purchase.tenant_id,
+            purchase.agent_id,
+            purchase.currency,
+            purchase.amount_minor,
+        ) != (
+            reservation.tenant_id,
+            reservation.agent_id,
+            reservation.currency,
+            reservation.amount_minor,
+        ):
+            raise AssertionError("spending_reservations_purchase_fkey")
+        if not any(
+            (b.tenant_id, b.agent_id, b.currency, b.budget_period)
+            == (
+                reservation.tenant_id,
+                reservation.agent_id,
+                reservation.currency,
+                reservation.budget_period,
+            )
+            for b in self._s.budget_buckets.values()
+        ):
+            raise AssertionError("spending_reservations_bucket_fkey")
+        if reservation.expires_at <= reservation.created_at:
+            raise AssertionError("spending_reservations_expiry_after_creation")
+        if reservation.status is not ReservationStatus.HELD:
+            raise AssertionError("spending_reservations_created_held")
+        self._s.spending_reservations[reservation.id] = reservation
+
+    def close_held(
+        self,
+        tenant_id: uuid.UUID,
+        purchase_request_id: uuid.UUID,
+        *,
+        status: ReservationStatus,
+        now: datetime,
+    ) -> SpendingReservationRow | None:
+        row = self.get(tenant_id, purchase_request_id)
+        if row is None or row.status is not ReservationStatus.HELD:
+            return None
+        if status is ReservationStatus.EXPIRED and row.expires_at > now:
+            return None
+        if status is ReservationStatus.HELD:
+            raise AssertionError("spending_reservations_closed_iff_not_held")
+        closed = dataclasses.replace(row, status=status, closed_at=now)
+        self._s.spending_reservations[row.id] = closed
+        return closed
+
+    def get(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> SpendingReservationRow | None:
+        return next(
+            (
+                r
+                for r in self._s.spending_reservations.values()
+                if r.tenant_id == tenant_id and r.purchase_request_id == purchase_request_id
+            ),
+            None,
         )
 
 
@@ -698,6 +879,8 @@ class FakeUnitOfWork:
         self.policy_versions = FakePolicyVersions(self._work)
         self.purchase_requests = FakePurchaseRequests(self._work)
         self.idempotency_records = FakeIdempotencyRecords(self._work, store)
+        self.budget_buckets = FakeBudgetBuckets(self._work, store)
+        self.spending_reservations = FakeSpendingReservations(self._work)
         self.audit_events = FakeAuditEvents(self._work)
         self.security_events = FakeSecurityEvents(self._work)
         self._committed = False

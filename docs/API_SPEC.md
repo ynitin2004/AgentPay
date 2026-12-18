@@ -3,8 +3,9 @@
 > **Owner:** `design`. Written one milestone at a time. This revision covers **M0** (recorded
 > from the code that exists), **M1** (identity: tenants, agents, agent credentials, human
 > identity, scopes, error codes) and **M2** (policies, purchase requests, idempotency, policy
-> reason codes; task M2-01). Endpoints of later milestones are not specified here until
-> their design task (M3-01, M4-01, M5-01, ...).
+> reason codes; task M2-01) and **M3** (the budget step, the `reservation` field and
+> `503 budget_busy`; task M3-01b; M3 adds no route). Endpoints of later milestones are not
+> specified here until their design task (M4-01, M5-01, ...).
 
 Sources: plan §7 (API surface), §9 (security), A1–A3, A22; ADR-014, 015, 016, 023, 035, 056,
 057, 058; `docs/PRD.md` §4; `docs/ARCHITECTURE.md` §5 and §11; `docs/SECURITY.md`;
@@ -13,7 +14,9 @@ idempotency), §10 and A4, A10–A13, A15; ADR-007, 017, 023, 024, 025, 026, 028
 Where this document needs a decision that no ADR records, it says so and points to §12 (M1) or
 §14 (M2) open questions instead of deciding. **Every M2 open question (OQ-M2-1 to OQ-M2-13)
 was accepted as recommended by the user on 2026-12-18 (ADR-079 to ADR-084); M2 text cites
-the ADR where it used to say "pending".**
+the ADR where it used to say "pending".** M3 sources: plan §5 step 5, §6 "Atomic budget
+reservation", §10; ADR-018–022, 091–096 (092–094 accepted by the user 2026-12-18);
+`docs/DATA_MODEL.md` §17; `docs/FAILURE_MATRIX.md` F-51–F-60. M3 open questions are in §15.
 
 ---
 
@@ -74,6 +77,8 @@ the ADR where it used to say "pending".**
   `policy_id`, `policy_version_id`, `policy_version`, `version`, `request_hash`,
   `content_hash`, `idempotency_key`, `policy_snapshot`, `created_by`, `effective_at`.
   `status` is never settable on any M2 endpoint.
+- **M3 additions to the server-owned set:** `reservation`, `reservation_id`, `budget_period`
+  (the §6.14 reservation object and the identifiers behind it). No M3 endpoint accepts them.
 - **No request header other than `Authorization` influences identity or tenant.** Headers such
   as `X-Tenant-ID` are not part of the contract and are ignored.
 - Strings: no control characters (Unicode category `Cc`, which includes C0, U+007F and C1
@@ -152,6 +157,10 @@ M2 addition to step 6 for `POST /v1/purchase-requests`: the `Idempotency-Key` ch
 itself (replay, `409 idempotency_key_conflict`) runs **after** body validation, inside the
 create transaction (§5.2), so step 8 for that endpoint is "idempotency record", then policy
 evaluation. A body that fails validation never consumes a key.
+
+M3 addition: step 8 for `POST /v1/purchase-requests` becomes "idempotency record, policy
+evaluation, then the budget step" (§13.3). The budget step's only transport failure is
+`503 budget_busy` (§2.2); a budget shortfall is a decision (`201`, `DENY`), never an error.
 
 ### 1.7 Money on the wire (M2)
 
@@ -265,6 +274,23 @@ M1 codes reused by M2 endpoints: `idempotency_not_supported` (policy `PUT`, §5.
 `principal_type_not_allowed`, `insufficient_role`, `not_found`, `invalid_cursor`, `forbidden_field`.
 A policy **decision** (including `DENY`) is never an error: it is a `201` with the decision in
 the body (§6.14).
+
+**Added in M3:**
+
+| Code | Status | When | Extensions |
+| --- | --- | --- | --- |
+| `budget_busy` | 503 | `POST /v1/purchase-requests`: the budget step (§13.3 B) could not obtain the agent's `(currency, UTC day)` budget bucket within the database lock timeout, because other requests of the same agent and currency hold it (ADR-095 (5), DATA_MODEL §17.5 steps 5a–5b, F-51). Carries `Retry-After: 1`. The whole transaction rolled back: no purchase request, no reservation, no counter change, no audit row of the creation, and the `Idempotency-Key` is **not** consumed, so a retry with the same key and body is processed afresh. `detail` is fixed and names no amount, limit or counter value | — |
+
+Name: `budget_busy` is confirmed (M3-01b). It follows the `idempotency_in_progress` pattern
+(resource + transient condition), says what the client needs to know (retry shortly, nothing
+happened), and reveals nothing about the remaining budget. Rejected alternatives:
+`budget_lock_timeout` (names an implementation detail), `budget_unavailable` (reads as
+"no budget left", which is a `DENY`, not an error). `503`, not `409`: contention is a transient
+server condition and the key is not consumed (ADR-095). A bucket-row lock timeout is the only
+cause; a lock timeout anywhere else in the transaction keeps its M2 mapping (for example `409
+idempotency_in_progress` on the idempotency record, §5.2).
+
+No other M3 error code. `DAILY_LIMIT_EXCEEDED` is a **reason code** (§13.3), not an error code.
 
 ---
 
@@ -483,8 +509,9 @@ needs no scope.
 | Conflict | Same scope, different hash → `409 idempotency_key_conflict`. Nothing is created or evaluated; the stored record is unchanged. An audit row `purchase_request.idempotency_conflict` (key hash, not the key; existing request ID) is written in its own transaction (plan §9 "idempotency key reuse with altered payload"), ADR-084. |
 | Concurrent first use | Resolved by the database unique constraint on the scope (plan §6), with no application lock. A second request with the same key blocks on the first one's uncommitted insert; when the first commits it gets the replay or the conflict above; when the first rolls back it proceeds as the first use. If the wait exceeds the database lock timeout → `409 idempotency_in_progress` with `Retry-After: 1`, nothing created. Concurrency tests 2 and 3 (plan §10, M2-10) rely on this. |
 | What is stored | Only `201` outcomes of the endpoint, which includes every policy decision (`AUTHORIZE`, `REQUIRE_HUMAN_APPROVAL`, `DENY`). `4xx` and `5xx` outcomes are never stored and do not consume the key: an authentication, authorization, validation or server failure can be retried with the same key. The stored body contains no secret (the endpoint returns none). |
-| Retention | 24 hours from the first use (ADR-024). A record older than that is treated as absent **whether or not the janitor (M2-11) has deleted it yet**: the key is then a new operation and creates a new purchase request. No business uniqueness constraint replaces the key for purchase requests (two identical purchases are legitimate), so a retry after 24 hours is a new purchase. In M3 that new purchase is also checked against the daily budget. |
-| Failure | Any failure after authentication rolls the whole transaction back: no purchase request, no idempotency record, no audit row of the creation. Response `500 internal_error` (or `503 authentication_unavailable` if it happened during authentication). Retrying with the same key is safe. |
+| Retention | 24 hours from the first use (ADR-024). A record older than that is treated as absent **whether or not the janitor (M2-11) has deleted it yet**: the key is then a new operation and creates a new purchase request. No business uniqueness constraint replaces the key for purchase requests (two identical purchases are legitimate), so a retry after 24 hours is a new purchase. In M3 that new purchase is also checked against the daily budget and, if admitted, gets its own reservation. |
+| Failure | Any failure after authentication rolls the whole transaction back: no purchase request, no idempotency record, no audit row of the creation, and (M3) no reservation and no budget counter change (F-52). Response `500 internal_error`, `503 budget_busy` (M3, §2.2), or `503 authentication_unavailable` if it happened during authentication. Retrying with the same key is safe. |
+| Replay and the reservation (M3) | The replayed body is the creation response, so its `reservation` object shows `status: "HELD"` and the original `expires_at` even if the reservation has since expired or settled (ADR-094: the 24 h retry window and the reservation lifetime are independent). A replay never creates a second reservation or changes a counter (F-53). Current reservation state is read with §6.16. |
 
 ---
 
@@ -799,7 +826,8 @@ Errors: `400 invalid_cursor`, `401`, `403`, `404`, `422`, `503`.
 | What it is | A **proposal**. The body may come from an LLM through the trusted tool adapter (plan §8) and is untrusted input. The decision is made only by the deterministic evaluator (§13) against the agent's current policy version; nothing in the body can influence which policy applies, the decision, or the status. |
 | Idempotency | `Idempotency-Key` **required** (§5.2). |
 | State effect | One transaction (M2-07): idempotency record; agent and credential re-check (ADR-083); load the agent's current policy version; evaluate (§13.2–§13.4); insert the purchase request with its decision, reason codes, policy version ID and policy snapshot (ADR-026); audit `purchase_request.created` (actor = agent; decision, reason codes, policy version ID; never the description); store the response; commit. Purchase-request state: `— → DENIED` (terminal), `— → PENDING_APPROVAL`, or `— → APPROVED` (ADR-079) per §7.4. **No budget is checked or reserved in M2** (M3), no approval record is created (M4), no grant is issued (M5), no outbox event is written (M6). |
-| Never settable | `tenant_id`, `agent_id`, `request_id`, `id`, `status`, `decision`, `reason_codes`, `policy_id`, `policy_version_id`, `policy_version`, `policy_snapshot`, `request_hash`, `idempotency_key`, `expires_at`, `created_at`, `updated_at` → `422 forbidden_field` (audited, R18). |
+| State effect from M3 | Same single transaction, with the budget step (§13.3 B; DATA_MODEL §17.5) between evaluation and the purchase insert, only when evaluation found no hard code: lock the agent's `(currency, UTC day of the evaluation instant)` bucket; if `committed + reserved + amount_minor` fits the judged version's `daily_limit_minor` (inclusive, `≤`), keep the preliminary decision and, in the same transaction, add `amount_minor` to the bucket's reserved total and create a reservation `— → HELD` (§7.6) expiring `RESERVATION_TTL_SECONDS` (default 3600) after creation (ADR-094); otherwise the final decision is `DENY` with `["DAILY_LIMIT_EXCEEDED"]` alone, status `DENIED`, no reservation (ADR-093). A preliminary `DENY` touches no bucket. Audit `purchase_request.created` gains `reservation_id` and `budget_period` (each `null` when no reservation). Purchase-request transitions are unchanged (§7.4). Still no approval record (M4), grant (M5) or outbox event (M6). Lock wait over the timeout → `503 budget_busy`, nothing created (§2.2). |
+| Never settable | `tenant_id`, `agent_id`, `request_id`, `id`, `status`, `decision`, `reason_codes`, `policy_id`, `policy_version_id`, `policy_version`, `policy_snapshot`, `request_hash`, `idempotency_key`, `expires_at`, `created_at`, `updated_at`; from M3 also `reservation`, `reservation_id`, `budget_period` → `422 forbidden_field` (audited, R18). Nothing in the body selects the bucket, the budget period, the limit or the reservation lifetime. |
 
 Request:
 
@@ -825,12 +853,24 @@ the request exists, has an ID, and is auditable whatever the outcome.
 | `reason_codes` | array of string | At least one; catalogue order (§13.4). Clients must tolerate codes added later |
 | `policy_version_id` | UUID or `null` | The version judged against; `null` only with `POLICY_NOT_CONFIGURED` (ADR-080) |
 | `policy_version` | integer or `null` | Its version number, for display |
-| `created_at`, `updated_at` | timestamp | |
+| `reservation` | object or `null` | M3. The budget hold for this request (§7.6). `null` when the decision is `DENY` (including `DAILY_LIMIT_EXCEEDED`) and for every request created before M3 (no backfill, ADR-079 (3)); an object for every non-`DENY` request created from M3 on (DATA_MODEL BR-9). Always present as a member, never omitted |
+| `reservation.status` | string | `HELD` \| `COMMITTED` \| `RELEASED` \| `EXPIRED` (§7.6). Clients must tolerate values added later |
+| `reservation.budget_period` | string | `YYYY-MM-DD`: the UTC calendar day whose budget the hold counts against, for its whole life (the day of the evaluation instant, ADR-095 (6)) |
+| `reservation.expires_at` | timestamp | When an unsettled hold becomes eligible for expiry: creation + `RESERVATION_TTL_SECONDS` (ADR-094). Fixed at creation. Expiry is applied by a background job, so `status` can still read `HELD` shortly after this instant; the hold keeps counting against the budget until it reads `EXPIRED` |
+| `created_at`, `updated_at` | timestamp | `updated_at` is the purchase request's; a reservation change (expiry in M3) does not change it |
+
+The `reservation` object deliberately carries **no amount, limit, remaining budget, bucket
+counter, bucket ID or reservation ID**. The held amount is always the request's own
+`amount_minor` and `currency` (DATA_MODEL BR-5), so repeating it would add a second amount
+member with nothing new; the limit and counters would let an agent see how close it is to its
+daily limit and size purchases to fit (the same structuring risk as the snapshot); no endpoint
+addresses a reservation by ID in M3 (the ID is in the audit row, §9). Neither the agent nor a
+human can read bucket counters over HTTP in M3.
 
 The policy snapshot is stored (ADR-026) but **not returned**: an agent would otherwise learn its
 thresholds and allow-list and could split purchases to stay under them. Humans read the judged
 version through §6.12/§6.13 by `policy_version` (versions are immutable). Later milestones add
-fields (reservation M3, approval and `expires_at` M4, grant and execution M5); additions only.
+fields (approval and `expires_at` M4, grant and execution M5); additions only.
 
 ```json
 {
@@ -847,6 +887,11 @@ fields (reservation M3, approval and `expires_at` M4, grant and execution M5); a
   "reason_codes": ["AMOUNT_ABOVE_APPROVAL_THRESHOLD"],
   "policy_version_id": "5e2b9d14-0c7a-4f38-b6e1-9a3d2c4f8e05",
   "policy_version": 3,
+  "reservation": {
+    "status": "HELD",
+    "budget_period": "2026-12-18",
+    "expires_at": "2026-12-18T11:05:00.000000Z"
+  },
   "created_at": "2026-12-18T10:05:00.000000Z",
   "updated_at": "2026-12-18T10:05:00.000000Z"
 }
@@ -856,19 +901,25 @@ Examples against the §6.11 policy (boundaries per ADR-080): `2000000` INR at an
 merchant → `201`, `AUTHORIZE`, `["WITHIN_POLICY"]`, status `APPROVED`; `9000000` → `DENY`,
 `["AMOUNT_EXCEEDS_TRANSACTION_MAX"]`, status `DENIED`; `merchant-unknown-demo` with `"usd"` →
 `DENY`, `["CURRENCY_NOT_ALLOWED", "MERCHANT_NOT_ALLOWED"]` (USD supported by the platform,
-ADR-081, but not in the policy).
+ADR-081, but not in the policy). M3, with that policy's INR daily limit `15000000` and `14000000`
+already reserved or committed today: `2000000` → `DENY`, `["DAILY_LIMIT_EXCEEDED"]`, status `DENIED`,
+`reservation: null`; `6499900` (above the approval threshold) → the same `DENY`, never
+`PENDING_APPROVAL` (ADR-093, F-60); `1000000` → `AUTHORIZE` with a `HELD` reservation
+(total exactly `15000000`: the limit is inclusive). Every hard-denied request has `reservation: null`, whatever the budget.
 
 Errors: `400 idempotency_key_required`, `400 invalid_idempotency_key`, `401` (R1–R11),
 `403` (R13, R16), `409 idempotency_key_conflict`, `409 idempotency_in_progress`, `413`, `415`,
 `422` (`validation_error`, `forbidden_field`), `500 internal_error` (rolled back, key not
-consumed), `503 authentication_unavailable`.
+consumed), `503 authentication_unavailable`, `503 budget_busy` (M3; `Retry-After: 1`, rolled
+back, key not consumed).
 
 ### 6.15 `GET /v1/purchase-requests` — list (plan §7, M2)
 
 | Item | Contract |
 | --- | --- |
 | Identity | Agent with `purchase:read`: **only its own requests** (the agent filter is applied from the credential, not chosen). Human `tenant_admin` or `approver` (ADR-083): every request in its tenant. Missing scope → `403 insufficient_scope`; human with neither role → `403 insufficient_role`. |
-| Query | `status` (optional, a §7.4 state), `decision` (optional, a plan §5 decision), `agent_id` (optional UUID, **humans only**, ADR-083; an agent sending it → `422 forbidden_field`; an ID that is not an agent of the caller's tenant returns an empty page, never a `404`, so the filter is not an existence oracle), `limit`, `cursor` (§1.5, ADR-065). Unknown values of `status` or `decision` → `422 validation_error`. |
+| Query | `status` (optional, a §7.4 state), `decision` (optional, a plan §5 decision), `agent_id` (optional UUID, **humans only**, ADR-083; an agent sending it → `422 forbidden_field`; an ID that is not an agent of the caller's tenant returns an empty page, never a `404`, so the filter is not an existence oracle), `limit`, `cursor` (§1.5, ADR-065). Unknown values of `status` or `decision` → `422 validation_error`. **M3 adds no filter** (DATA_MODEL §17 defines none): `reservation_status` as a query parameter → `422 validation_error` (unknown parameter); `reservation`, `reservation_id` and `budget_period` → `422 forbidden_field`, because they are server-owned fields and §1.4 applies that set to query strings too (QA-M3-04-1, resolved 2026-12-18 in favour of §1.4). A `DAILY_LIMIT_EXCEEDED` denial is found with `decision=DENY`. |
+| Items (M3) | Each item carries the `reservation` member with its **current** state, as §6.16. |
 | Ordering | `created_at` descending, then `request_id` descending. |
 | Response `200` | `{"data": [PurchaseRequest, ...], "next_cursor": ...}` (§6.14 representation). Tenant scope is always from the principal (§1.5). |
 | State effect | None. |
@@ -881,14 +932,14 @@ Errors: `400 invalid_cursor`, `401`, `403`, `422`, `503`.
 | --- | --- |
 | Identity | As §6.15. |
 | Visibility | An agent sees only requests it created. Another agent's request in the same tenant, another tenant's request, an unknown ID, and a non-UUID path value all return the same `404 not_found` (§3.6) with an R17 audit row. Humans see any request in their tenant. |
-| Response `200` | PurchaseRequest representation (§6.14), current state. In M2 the state never changes after creation, so it equals the creation response; from M3 onward this endpoint, not an idempotent replay, reports progress. |
+| Response `200` | PurchaseRequest representation (§6.14), current state. In M2 the state never changes after creation, so it equals the creation response; from M3 onward this endpoint, not an idempotent replay, reports progress. In M3 the only thing that can change after creation is `reservation.status`, `HELD → EXPIRED` by the janitor (§7.6); the purchase `status` and `updated_at` do not change (DATA_MODEL §17.8, DM-12). An `APPROVED` or `PENDING_APPROVAL` request whose reservation reads `EXPIRED` stays in that status in M3 but can never receive a grant (ADR-079 (3), M5-01). |
 | State effect | None. |
 
 Errors: `401`, `403`, `404`, `422` (unknown query parameters), `503`.
 
 ---
 
-## 7. State machines touched in M1 and M2
+## 7. State machines touched in M1–M3
 
 Authoritative definitions live in `domain` and `docs/DATA_MODEL.md` (M1-02); this is the API view.
 
@@ -939,12 +990,35 @@ request after creation in M2.
   make the request executable. See ADR-079 (3) for keeping M2-era requests from ever executing.
 - `CANCELLED` has no trigger: no cancel endpoint exists (Q9; deferred to M4-01 by ADR-079).
 - Terminal states are never reopened (ADR-025); `DENIED` is terminal from M2.
+- **M3:** the same three transitions, all at creation; M3 adds no purchase status and no
+  transition after creation. What changes is which decision is final: a preliminary
+  `AUTHORIZE` or `REQUIRE_HUMAN_APPROVAL` that does not fit the day's budget becomes
+  `DENY` / `DENIED` (§13.3 B), so from M3 an `APPROVED` or `PENDING_APPROVAL` request always
+  had budget held for it at creation (§7.6). Reservation expiry does not move the purchase
+  status in M3 (DATA_MODEL DM-12; M4-01 defines request expiry).
 
 ### 7.5 Policy version (M2; ADR-026)
 
 Versions are immutable: no endpoint updates or deletes one. "Current" is the highest version
 of the agent's policy. Expiry is derived from `valid_until` at read and evaluation time (no
 write), like credential expiry (§7.2). There is no "disabled" or "deleted" policy state in M2.
+
+### 7.6 Spending reservation (M3; ADR-021, ADR-095; DATA_MODEL §17.6)
+
+A separate state machine from the purchase request (ADR-025), visible only as
+`reservation.status` (§6.14). No endpoint moves it in M3.
+
+| From | To | Trigger in M3 | Later triggers |
+| --- | --- | --- | --- |
+| — | `HELD` | `POST /v1/purchase-requests` admitted by the budget step (§13.3 B) | — |
+| `HELD` | `EXPIRED` (terminal) | Background janitor, once `expires_at` has passed (never before) | — |
+| `HELD` | `COMMITTED` (terminal) | None over HTTP | Successful simulated execution (M5) |
+| `HELD` | `RELEASED` (terminal) | None over HTTP | Approval denied, request expired or cancelled, re-evaluation denies (M4); definitive execution failure (M5) |
+
+`HELD` leaves exactly once; terminal states are never reopened (ADR-025). While `HELD`, the
+amount counts against `budget_period`'s daily limit; `COMMITTED` keeps counting; `RELEASED` and
+`EXPIRED` stop counting. A daily-limit change in a new policy version never alters an existing
+reservation (ADR-092).
 
 ---
 
@@ -956,6 +1030,8 @@ write), like credential expiry (§7.2). There is no "disabled" or "deleted" poli
 | Agent | Everything: the only agent endpoint in M1 is read-only |
 | Human token claims | No claim sets tenant, role, scope, or `platform_admin` (§3.3) |
 | Agent (M2) | On `POST /v1/purchase-requests`, only `merchant_id`, `amount_minor`, `currency`, `purpose`, `description`. Never `tenant_id`, `agent_id`, `status`, `decision`, `reason_codes`, `policy_id`, `policy_version_id`, `policy_version`, `policy_snapshot`, `request_hash`, `idempotency_key`, `expires_at`, timestamps; never which policy applies. No policy endpoint at all |
+| Agent (M3) | Additionally never `reservation`, `reservation_id`, `budget_period`; never the bucket, the limit applied, or the reservation lifetime. No endpoint moves a reservation |
+| Human (M3) | No endpoint lets a human read or change a bucket or a reservation in M3 (reservation state is read only through the purchase representation) |
 | Human `tenant_admin` (M2) | On the policy `PUT`, only the §13.1 document and `base_version`. Never `version`, `policy_id`, `policy_version_id`, `effective_at`, `created_by`, `content_hash`, timestamps. No endpoint lets a human set a purchase request's status or decision in M2 |
 
 ---
@@ -981,8 +1057,10 @@ cannot carry one either: §1.2, ADR-069).
 | `policy.version_created` | `audit_events` | §6.11 `201` only (not the identical-document `200`) |
 | `purchase_request.created` | `audit_events` | §6.14 first use only (not on replay); actor = agent; records decision, reason codes, policy version ID, amount and currency; never `description` |
 | `purchase_request.idempotency_conflict` | `audit_events` | §5.2 `409 idempotency_key_conflict`, own transaction; a hash of the key, never the key (ADR-084) |
+| `purchase_request.created` (M3 change) | `audit_events` | As above, plus `reservation_id` (UUID or `null`) and `budget_period` (`YYYY-MM-DD` or `null`), in the same transaction as the reservation (DATA_MODEL §17.11) |
+| `reservation.expired` (M3) | `audit_events` | Reservation janitor, actor `system` (ADR-096), resource `spending_reservation`; same transaction as the expiry. Not caused by any HTTP request |
 
-M2 rejections (R12–R18) on the new endpoints are recorded exactly as in §3.5. A replay
+`503 budget_busy` writes no audit row (nothing happened; the request is retried). M2 rejections (R12–R18) on the new endpoints are recorded exactly as in §3.5. A replay
 (§5.2) writes no audit row.
 
 The audit row and the state change it describes are written in the same transaction. A
@@ -990,7 +1068,9 @@ rejected request's audit or security-event row is written in its own short trans
 
 ---
 
-## 10. Route inventory after M2
+## 10. Route inventory after M3
+
+M3 adds no route; the representation of the three purchase-request routes gains `reservation`.
 
 | Method | Path | Principal | Requirement | Milestone |
 | --- | --- | --- | --- | --- |
@@ -1059,6 +1139,22 @@ FastAPI also serves `/openapi.json`, `/docs`, and `/redoc` by default; see OQ-7.
 | Mass assignment (API3) | §1.4 M2 additions, §6.11/§6.14 Never settable, §8 |
 | Agents cannot administer policy (API5) | §4.2, §6.11 Identity |
 
+**M3** (the API-visible part; storage, janitor and reconciliation criteria trace to DATA_MODEL §17):
+
+| M3 criterion | Spec |
+| --- | --- |
+| Gate: the 100-concurrent test cannot overspend (M3-02) | §6.14 State effect from M3 (one bucket lock, inclusive `≤` limit), §13.3 B; each refused request is a `201 DENY DAILY_LIMIT_EXCEEDED` with `reservation: null`, each admitted one has a `HELD` reservation; `503 budget_busy` (§2.2) is the only non-`201` contention outcome and creates nothing |
+| Gate: invariant checks and reconciliation pass | §6.14 `reservation` (`null` iff `DENY` from M3, BR-9), §7.6 |
+| M3-01b: `DAILY_LIMIT_EXCEEDED` live and always alone | §13.3 B, §13.4 (ADR-093 narrows ADR-080) |
+| M3-01b: `reservation` object; no field reveals a limit | §6.14 `reservation.*` and the paragraph after the field table |
+| M3-01b: `503 budget_busy` + `Retry-After: 1` | §2.2 Added in M3, §5.2 Failure, §1.6 M3 addition |
+| M3-04 reserve in the create transaction; `RESERVATION_TTL_SECONDS` | §6.14 State effect from M3, `reservation.expires_at` |
+| M3-06 reservation expiry | §7.6 (`HELD → EXPIRED`), §6.16 (current state), §9 `reservation.expired` |
+| M3-09 insufficient budget → `DENY`, never an approval request; UTC day boundary | §13.3 B, §6.14 examples, §7.4 M3 note; `reservation.budget_period` |
+| F-51 lock timeout; F-53 lost response replays | §2.2 `budget_busy`; §5.2 Replay and the reservation |
+| F-59 lowered limit | §13.1 `daily_limit_minor`, §7.6 last paragraph (ADR-092) |
+| Mass assignment (API3) | §1.4 M3 additions, §6.14 Never settable, §8 |
+
 ---
 
 ## 12. Open questions (need a decision; not decided here)
@@ -1082,7 +1178,7 @@ authentication and commit (M2-01; decided for purchase creation by ADR-083); hum
 
 ---
 
-## 13. Policy document and evaluation (M2)
+## 13. Policy document and evaluation (M2; budget step M3)
 
 ### 13.1 Policy document (body of §6.11)
 
@@ -1096,7 +1192,7 @@ omitting a defaulted field and sending its default are the same document.
 | `limits[].currency` | string | yes | §1.7; must be platform-supported, else `422 validation_error` (admin input, not a decision; ADR-081) |
 | `limits[].per_transaction_max_minor` | integer | yes | §1.7, ≥ 1 |
 | `limits[].approval_threshold_minor` | integer | yes | §1.7 integer, `0 ≤ threshold ≤ per_transaction_max_minor`, else `422`. `0` = every request needs approval; equal to the maximum = none does |
-| `limits[].daily_limit_minor` | integer | yes | §1.7, ≥ 1. Stored and versioned in M2, **enforced from M3** (plan §5 step 5; mid-day changes are Q12) |
+| `limits[].daily_limit_minor` | integer | yes | §1.7, ≥ 1. Stored and versioned in M2, **enforced from M3** (§13.3 B): per UTC calendar day, for that currency only, inclusive (`committed + reserved + amount ≤ limit` fits). A new version's limit applies from the next request evaluated against it, raised or lowered; holds already `HELD` are not cut back (ADR-092, F-59). Never returned to the agent |
 | `allowed_merchants` | array of string | yes | 1–100 unique merchant IDs (§6.14 pattern). Deny by default: a merchant not listed is never allowed |
 | `blocked_merchants` | array of string | no, default `[]` | 0–100 unique merchant IDs; an ID in both lists → `422`. ADR-082 |
 | `valid_until` | timestamp or `null` | no, default `null` | Policy expiry (plan §5 "activation and expiry", A15 "expired policy"). If set, must be later than the request time, else `422`. `null` = no expiry. Wire form: RFC 3339 with an explicit offset (`Z` or `±hh:mm`), upper-case `T` and `Z`, at most 6 fractional digits; naive or date-only values are `422`. Stored and returned in UTC |
@@ -1120,6 +1216,14 @@ The evaluator is a pure function in `domain` (M2-05): no I/O, same inputs → sa
 If any input cannot be loaded, no decision is made: the transaction rolls back and the caller
 gets `500` (§5.2 Failure). There is no default decision (fail closed, AGENTS.md).
 
+**M3 budget step inputs** (§13.3 B; a separate pure check in `agentpay.spending`, DATA_MODEL
+§17.14): the preliminary decision from checks 1–10; the judged version's `daily_limit_minor`
+for the request currency (the same version as above, so a concurrent policy change cannot split
+the decision across two versions); the bucket's `reserved` and `committed` totals for
+`(tenant, agent, currency, UTC date of the evaluation instant)`, read under the bucket row lock
+(a missing bucket counts as zero). If the lock cannot be obtained in time → `503 budget_busy`,
+no decision; any other failure → `500`. Neither case is a default decision.
+
 ### 13.3 Ordered checks (plan §5 "Policy ordering")
 
 Plan step 1 (authenticate, scope) and step 2 (request shape, currency shape, merchant ID shape,
@@ -1137,19 +1241,55 @@ it is not a pass.
 | 6 | 3 | Merchant in `blocked_merchants` | `MERCHANT_BLOCKED` | hard | 7 |
 | 7 | 3 | Merchant not in `allowed_merchants` | `MERCHANT_NOT_ALLOWED` | hard | — |
 | 8 | 4 | `amount_minor > per_transaction_max_minor` for that currency | `AMOUNT_EXCEEDS_TRANSACTION_MAX` | hard | — |
-| — | 5 | Daily budget (M3): `committed + reserved + amount > daily_limit` | `DAILY_LIMIT_EXCEEDED` | hard | **not produced in M2** |
+| B | 5 | Daily budget (M3, ADR-093): `committed + reserved + amount_minor > daily_limit_minor` for that currency and UTC day. **Runs only when checks 1–8 produced no hard code**, after 9/10 have given the preliminary decision (`AUTHORIZE` or `REQUIRE_HUMAN_APPROVAL`); see below | `DAILY_LIMIT_EXCEEDED` | hard, **always alone** | — |
 | 9 | 6 | `amount_minor > approval_threshold_minor` for that currency, only when no hard code was produced | `AMOUNT_ABOVE_APPROVAL_THRESHOLD` | approval | — |
 | 10 | — | None of the above | `WITHIN_POLICY` | none | — |
 
-All applicable hard checks run, and every hard code found is returned (ADR-080).
+All applicable hard checks 1–8 run, and every hard code found among them is returned (ADR-080).
+
+**The budget step B (M3).** Row B sits at plan §5 step 5 in the catalogue order, but it is
+evaluated last, on the preliminary decision, inside the create transaction under the bucket lock
+(§6.14 State effect from M3):
+
+- Preliminary `DENY` (any code from 1–8): B does not run, no bucket is read or locked, no
+  reservation; the response carries the 1–8 codes only. So `DAILY_LIMIT_EXCEEDED` never appears
+  next to another code, even when the day's budget is also exhausted.
+- Preliminary `AUTHORIZE` or `REQUIRE_HUMAN_APPROVAL`, amount fits: the preliminary decision is
+  final and a `HELD` reservation is created (§7.6).
+- Preliminary `AUTHORIZE` or `REQUIRE_HUMAN_APPROVAL`, amount does not fit: final decision
+  `DENY`, `reason_codes = ["DAILY_LIMIT_EXCEEDED"]` exactly, status `DENIED`, no reservation.
+  `AMOUNT_ABOVE_APPROVAL_THRESHOLD` is dropped: a budget denial cannot be approved (ADR-028), so
+  the response must not suggest approval could help (F-60, M3-09).
+
+**ADR-093 narrows ADR-080's "every hard reason" for this one code**: `DAILY_LIMIT_EXCEEDED` is a
+hard reason that is reported only when it is the only one, because the budget is computed only
+for a request the policy would otherwise allow (a denied request has no amount to hold, and an
+unsupported or disallowed currency has no limit to compare with). A client that receives
+`DAILY_LIMIT_EXCEEDED` therefore knows every policy rule passed; a client that receives other
+hard codes learns nothing about the budget. The database enforces the "alone" rule
+(`purchase_requests_daily_limit_alone`, DATA_MODEL BR-10).
+
+Because B and check 9 both run only when 1–8 found nothing, evaluating B after 9 gives the same
+outcome as the plan's step order (step 5 before step 6): a request that does not fit is denied
+whether or not it was above the threshold.
+
+What `DAILY_LIMIT_EXCEEDED` reveals: that the request did not fit the remaining daily budget,
+not the limit or the remaining amount. An agent could narrow the remaining amount by retrying
+smaller amounts; each attempt is a persisted, audited `DENY` (§9), visible to humans in §6.15.
 
 ### 13.4 Decision rule and reason-code catalogue
 
 | Outcome | Decision | `reason_codes` | Status (§7.4) |
 | --- | --- | --- | --- |
-| At least one hard code | `DENY` | Every hard code found, in the §13.3 order. Never includes `AMOUNT_ABOVE_APPROVAL_THRESHOLD`: a hard deny cannot be approved (ADR-028), so the response must not suggest that approval could help | `DENIED` |
-| No hard code, check 9 true | `REQUIRE_HUMAN_APPROVAL` | `["AMOUNT_ABOVE_APPROVAL_THRESHOLD"]` | `PENDING_APPROVAL` |
-| Otherwise | `AUTHORIZE` | `["WITHIN_POLICY"]` | `APPROVED` (ADR-079) |
+| At least one hard code from checks 1–8 | `DENY` | Every hard code found among 1–8, in the §13.3 order. Never includes `AMOUNT_ABOVE_APPROVAL_THRESHOLD`: a hard deny cannot be approved (ADR-028), so the response must not suggest that approval could help. Never includes `DAILY_LIMIT_EXCEEDED` (B did not run). `reservation: null` | `DENIED` |
+| No hard code from 1–8; budget step B does not fit (M3) | `DENY` | `["DAILY_LIMIT_EXCEEDED"]`, exactly (ADR-093). `reservation: null` | `DENIED` |
+| No hard code, B fits, check 9 true | `REQUIRE_HUMAN_APPROVAL` | `["AMOUNT_ABOVE_APPROVAL_THRESHOLD"]`. `reservation.status = HELD` | `PENDING_APPROVAL` |
+| Otherwise (B fits) | `AUTHORIZE` | `["WITHIN_POLICY"]`. `reservation.status = HELD` | `APPROVED` (ADR-079) |
+
+**Budget boundary (M3, plan §6 `≤ limit`):** inclusive. With `committed + reserved = U`,
+`amount = limit − U` fits and `limit − U + 1` is `DAILY_LIMIT_EXCEEDED`. M3-05a tests `limit ± 1`
+in the pure check; M3-09 tests the denial over HTTP. The bucket is per UTC calendar day of the
+evaluation instant (23:59:59.999999 and 00:00:00 UTC fall in different days, M3-09).
 
 **Boundaries (ADR-080):** the per-transaction maximum is inclusive (`amount = max` is
 allowed; `max + 1` is `AMOUNT_EXCEEDS_TRANSACTION_MAX`); the approval threshold is exceeded only
@@ -1158,7 +1298,8 @@ strictly (`amount = threshold` is `AUTHORIZE`; `threshold + 1` needs approval). 
 threshold equal to the maximum.
 
 **Catalogue rules.** Codes are `UPPER_SNAKE_CASE`, stable, and never reused with a new meaning.
-New codes are additive (M3 adds `DAILY_LIMIT_EXCEEDED`); clients must treat an unknown code as
+New codes are additive (M3 makes `DAILY_LIMIT_EXCEEDED` live; it was reserved in M2 and never
+produced before M3); clients must treat an unknown code as
 "denied for a reason I do not know" when the decision is `DENY`. The decision field, not the
 codes, is what a client acts on. Codes never contain policy values (no amounts, no merchant
 lists), so they reveal which rule applied, not where its limit is.
@@ -1186,3 +1327,23 @@ questions marked "Needed by M2" (Q4, Q5, Q11 answered; Q9 deferred to M4-01).
 | OQ-M2-11. **Accepted: ADR-083** | Read access: may approvers read purchase requests in M2? May humans filter by `agent_id`, against §1.4's M1 rule? Is the policy snapshot returned? Who reads policies? | Approvers and tenant admins read all of their tenant's requests (PRD §4 gives approvers purchase detail). Allow `agent_id` as a filter for humans only (the console needs it, M7); keep it `forbidden_field` for agents. Do not return the snapshot (structuring risk); humans see versions via §6.12/§6.13. Policies stay `tenant_admin`-only in M2; approver policy read is decided in M4. |
 | OQ-M2-12. **Accepted: ADR-084** | Values this spec sets without an ADR. | Accept as spec values: `amount_minor` 1 to 2^53 − 1; `Idempotency-Key` 1–128 of `[A-Za-z0-9._:-]`, no `agp_`; merchant ID slug 1–64; `purpose` 1–200; `description` 0–1,000; ≤ 100 merchants per list; `Idempotency-Replayed: true` header; `409 idempotency_in_progress` + `Retry-After: 1` on lock-wait timeout; audit of idempotency conflicts with a key hash. |
 | OQ-M2-13. **Accepted: ADR-079** | M2 `APPROVED` requests skipped the budget check (M3) and have no reservation. What stops one executing later? | Record in M5-01 that grant issuance requires a `HELD` reservation for the request (ADR-020/021/029). A pre-M3 request has none, so it can never get a grant; no migration or backfill is needed. |
+
+---
+
+## 15. Open questions for M3 (M3-01b)
+
+The M3 contract above follows ADR-091–096 and DATA_MODEL §17. The rows below are where the
+inputs disagree or leave a gap; the spec text follows the recommendation and says so, so a
+different answer changes only the named sections.
+
+**Status (2026-12-18):** OQ-M3-1 to OQ-M3-4 are accepted as recommended (coordinator, under
+the user's delegation of M3 detail decisions; the user decided ADR-092–094 directly). OQ-M3-5
+is fixed: DATA_MODEL §17.12 and TASKS.md now mark ADR-092–094 accepted.
+
+| ID | Question | Recommendation |
+| --- | --- | --- |
+| OQ-M3-1 | Shape of `reservation`. DATA_MODEL §17 defines no wire shape (§17.14 defers it to this task); the M3-01b task row recommends `{status, budget_period, expires_at}` or `null`; the coordinator's brief mentioned status, amount and `expires_at`. | `{status, budget_period, expires_at}` (as specified in §6.14). The amount is by construction the request's own `amount_minor`/`currency` (BR-5 composite FK), so a nested copy adds a second amount member with nothing new. If an amount is wanted, add `amount_minor` **with** `currency` (§1.7 pairing), never a limit or remaining value. No reservation ID while no endpoint addresses reservations. |
+| OQ-M3-2 | DM-12: in M3 an `APPROVED` or `PENDING_APPROVAL` request whose reservation has `EXPIRED` keeps its status, so the API shows `status: APPROVED` with `reservation.status: EXPIRED`. | Accept for M3 and document it (done in §6.16, §7.4): such a request can never get a grant (M5-01 requires a `HELD` reservation). M4-01 must define request expiry so this pair stops being observable. |
+| OQ-M3-3 | Order: plan §5 puts the budget (step 5) before the approval threshold (step 6); ADR-093 / DATA_MODEL §17.5 runs the budget after the preliminary decision. | No change needed: both run only when checks 1–8 found nothing and a shortfall is `DENY` either way, so the outcomes are identical (§13.3 note). Recorded so a reviewer does not read it as a deviation. |
+| OQ-M3-4 | No human-readable view of the day's budget (limit, reserved, committed) exists in M3; a tenant admin can see denials but not usage. | Do not add one in M3 (no plan §7 route, no ADR; out of milestone scope). Decide with the M7 console design or an M6 operations read of the reconciliation data; it would be human-only, never agent-visible. |
+| OQ-M3-5 | Stale status marks: DATA_MODEL §17.12 still labels ADR-094 *Proposed* and TASKS.md's M3 header says "092–094 *Proposed*", while DECISIONS.md records all three accepted by the user on 2026-12-18. | Update both to "accepted" in the next architect/coordinator edit (not files this task owns). This spec treats them as accepted. |

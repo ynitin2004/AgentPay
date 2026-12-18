@@ -40,6 +40,7 @@ REPRESENTATION_KEYS = {
     "reason_codes",
     "policy_version_id",
     "policy_version",
+    "reservation",  # M3 (API_SPEC §6.14)
     "created_at",
     "updated_at",
 }

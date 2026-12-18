@@ -1,5 +1,5 @@
-"""SQLAlchemy Core repositories for the identity, event and policy tables (DATA_MODEL §3, §8,
-§9, §12, §16.3, §16.14).
+"""SQLAlchemy Core repositories for the identity, event, policy and budget tables (DATA_MODEL
+§3, §8, §9, §12, §16.3, §16.14, §17.3, §17.13).
 
 A violated constraint is mapped to an application error by its name, read from the driver's
 diagnostics, never from error text (DATA_MODEL §1 "Constraint names"). Anything not listed in
@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 import sqlalchemy as sa
@@ -21,6 +21,7 @@ from sqlalchemy.exc import DBAPIError, IntegrityError
 from agentpay.application.errors import (
     AgentNameConflictError,
     ApplicationError,
+    BudgetBusyError,
     CredentialHashCollisionError,
     CredentialRotationConflictError,
     IdempotencyInProgressError,
@@ -29,10 +30,11 @@ from agentpay.application.errors import (
     RevokedRowUpdateError,
     TenantNameConflictError,
 )
-from agentpay.application.purchase_views import PurchaseRequestView
+from agentpay.application.purchase_views import PurchaseRequestView, ReservationView
 from agentpay.application.repositories import (
     AgentRow,
     AgentWithCredential,
+    BudgetBucketRow,
     CredentialRow,
     HumanAuthorityRow,
     HumanPrincipalRow,
@@ -41,11 +43,13 @@ from agentpay.application.repositories import (
     PolicyVersionRow,
     PurchaseRequestRow,
     SpendingPolicyRow,
+    SpendingReservationRow,
     TenantMembershipRow,
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
+from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import (
     LAST_USED_WRITE_INTERVAL,
@@ -59,6 +63,7 @@ from agentpay.infrastructure.db.tables import (
     agent_credentials,
     agents,
     audit_events,
+    budget_buckets,
     human_principals,
     idempotency_records,
     policy_limits,
@@ -66,6 +71,7 @@ from agentpay.infrastructure.db.tables import (
     purchase_requests,
     security_events,
     spending_policies,
+    spending_reservations,
     tenant_memberships,
     tenants,
 )
@@ -876,6 +882,8 @@ class SqlPolicyVersionRepository:
 
 _pr = purchase_requests.c
 _ir = idempotency_records.c
+_bb = budget_buckets.c
+_sr = spending_reservations.c
 
 # PostgreSQL lock_not_available: SET LOCAL lock_timeout expired while waiting on a row.
 _LOCK_NOT_AVAILABLE = "55P03"
@@ -978,6 +986,9 @@ def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
             _pr.reason_codes,
             _pr.policy_version_id,
             _pv.version.label("policy_version"),
+            _sr.status.label("reservation_status"),
+            _sr.budget_period.label("reservation_budget_period"),
+            _sr.expires_at.label("reservation_expires_at"),
             _pr.created_at,
             _pr.updated_at,
         )
@@ -988,6 +999,15 @@ def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
                     _pv.tenant_id == _pr.tenant_id,
                     _pv.agent_id == _pr.agent_id,
                     _pv.id == _pr.policy_version_id,
+                ),
+            )
+            # At most one per purchase (spending_reservations_purchase_key); found by that
+            # unique index, scoped by tenant as every tenant-owned read is.
+            .outerjoin(
+                spending_reservations,
+                sa.and_(
+                    _sr.purchase_request_id == _pr.id,
+                    _sr.tenant_id == _pr.tenant_id,
                 ),
             )
         )
@@ -1010,6 +1030,15 @@ def _purchase_view(row: sa.RowMapping) -> PurchaseRequestView:
         reason_codes=tuple(ReasonCode(code) for code in row["reason_codes"]),
         policy_version_id=row["policy_version_id"],
         policy_version=row["policy_version"],
+        reservation=(
+            None
+            if row["reservation_status"] is None
+            else ReservationView(
+                status=ReservationStatus(row["reservation_status"]),
+                budget_period=row["reservation_budget_period"],
+                expires_at=row["reservation_expires_at"],
+            )
+        ),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -1109,6 +1138,209 @@ class SqlIdempotencyRecordRepository:
             if _sqlstate(error) == _LOCK_NOT_AVAILABLE:
                 raise IdempotencyInProgressError() from error
             raise
+
+
+class SqlBudgetBucketRepository:
+    """Implements ``agentpay.application.repositories.BudgetBucketRepository`` (DATA_MODEL
+    §17.5). A lock-wait timeout on 5a or 5b is ``503 budget_busy`` (§17.13); any constraint
+    violation propagates as a ``500`` (the application check was bypassed)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add_if_absent(self, bucket: BudgetBucketRow) -> None:
+        self._waiting(
+            pg_insert(budget_buckets)
+            .values(
+                id=bucket.id,
+                tenant_id=bucket.tenant_id,
+                agent_id=bucket.agent_id,
+                currency=bucket.currency,
+                budget_period=bucket.budget_period,
+                limit_minor=bucket.limit_minor,
+                reserved_minor=bucket.reserved_minor,
+                committed_minor=bucket.committed_minor,
+                created_at=bucket.created_at,
+                updated_at=bucket.updated_at,
+            )
+            .on_conflict_do_nothing(constraint="budget_buckets_key")
+        )
+
+    def lock(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID, currency: str, budget_period: date
+    ) -> BudgetBucketRow | None:
+        statement = (
+            sa.select(budget_buckets)
+            .where(
+                _bb.tenant_id == tenant_id,
+                _bb.agent_id == agent_id,
+                _bb.currency == currency,
+                _bb.budget_period == budget_period,
+            )
+            .with_for_update()
+        )
+        row = self._waiting(statement).mappings().one_or_none()
+        if row is None:
+            return None
+        return BudgetBucketRow(
+            id=row["id"],
+            tenant_id=row["tenant_id"],
+            agent_id=row["agent_id"],
+            currency=row["currency"],
+            budget_period=row["budget_period"],
+            limit_minor=row["limit_minor"],
+            reserved_minor=row["reserved_minor"],
+            committed_minor=row["committed_minor"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def reserve(
+        self,
+        tenant_id: uuid.UUID,
+        bucket_id: uuid.UUID,
+        *,
+        amount_minor: int,
+        limit_minor: int,
+        now: datetime,
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(budget_buckets)
+            .where(_bb.id == bucket_id, _bb.tenant_id == tenant_id)
+            .values(
+                reserved_minor=_bb.reserved_minor + amount_minor,
+                limit_minor=limit_minor,
+                # A writer with a slower clock never breaks updated_at >= created_at (§17.1).
+                updated_at=sa.func.greatest(_bb.updated_at, sa.literal(now, _bb.updated_at.type)),
+            )
+        )
+        return result.rowcount == 1
+
+    def settle(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        currency: str,
+        budget_period: date,
+        *,
+        amount_minor: int,
+        commit: bool,
+        now: datetime,
+    ) -> bool:
+        # §17.6 statement (2). Runs only after a 1-row transition out of HELD, so the
+        # decrement goes below zero only if the counters were already wrong; then
+        # budget_buckets_reserved_nonnegative refuses it (a 500, §17.13).
+        values: dict[str, Any] = {
+            "reserved_minor": _bb.reserved_minor - amount_minor,
+            "updated_at": sa.func.greatest(_bb.updated_at, sa.literal(now, _bb.updated_at.type)),
+        }
+        if commit:
+            values["committed_minor"] = _bb.committed_minor + amount_minor
+        result = self._connection.execute(
+            sa.update(budget_buckets)
+            .where(
+                _bb.tenant_id == tenant_id,
+                _bb.agent_id == agent_id,
+                _bb.currency == currency,
+                _bb.budget_period == budget_period,
+            )
+            .values(values)
+        )
+        return result.rowcount == 1
+
+    def _waiting(self, statement: sa.Executable) -> sa.CursorResult[Any]:
+        try:
+            return self._connection.execute(statement)
+        except DBAPIError as error:
+            if _sqlstate(error) == _LOCK_NOT_AVAILABLE:
+                raise BudgetBusyError() from error
+            raise
+
+
+class SqlSpendingReservationRepository:
+    """Implements ``agentpay.application.repositories.SpendingReservationRepository``. Column
+    ``UPDATE`` of ``status, closed_at`` only and no ``DELETE`` (DATA_MODEL §17.4)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, reservation: SpendingReservationRow) -> None:
+        self._connection.execute(
+            sa.insert(spending_reservations).values(
+                id=reservation.id,
+                tenant_id=reservation.tenant_id,
+                agent_id=reservation.agent_id,
+                purchase_request_id=reservation.purchase_request_id,
+                currency=reservation.currency,
+                budget_period=reservation.budget_period,
+                amount_minor=reservation.amount_minor,
+                status=reservation.status.value,
+                expires_at=reservation.expires_at,
+                created_at=reservation.created_at,
+                closed_at=reservation.closed_at,
+            )
+        )
+
+    def close_held(
+        self,
+        tenant_id: uuid.UUID,
+        purchase_request_id: uuid.UUID,
+        *,
+        status: ReservationStatus,
+        now: datetime,
+    ) -> SpendingReservationRow | None:
+        # §17.6 statement (1). Under READ COMMITTED a concurrent settle blocks on the row, then
+        # re-evaluates status = 'HELD' against the committed version and matches nothing. Only
+        # HELD rows are ever updated, so the ADR-097 terminal-row trigger never fires here.
+        conditions = [
+            _sr.tenant_id == tenant_id,
+            _sr.purchase_request_id == purchase_request_id,
+            _sr.status == ReservationStatus.HELD.value,
+        ]
+        if status is ReservationStatus.EXPIRED:
+            conditions.append(_sr.expires_at <= now)  # BR-8
+        row = (
+            self._connection.execute(
+                sa.update(spending_reservations)
+                .where(*conditions)
+                .values(status=status.value, closed_at=now)
+                .returning(*spending_reservations.c)
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _reservation_row(row)
+
+    def get(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> SpendingReservationRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(spending_reservations).where(
+                    _sr.tenant_id == tenant_id,
+                    _sr.purchase_request_id == purchase_request_id,
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _reservation_row(row)
+
+
+def _reservation_row(row: sa.RowMapping) -> SpendingReservationRow:
+    return SpendingReservationRow(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        agent_id=row["agent_id"],
+        purchase_request_id=row["purchase_request_id"],
+        currency=row["currency"],
+        budget_period=row["budget_period"],
+        amount_minor=row["amount_minor"],
+        status=ReservationStatus(row["status"]),
+        expires_at=row["expires_at"],
+        created_at=row["created_at"],
+        closed_at=row["closed_at"],
+    )
 
 
 class SqlAuditEventRepository:

@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from pydantic import BaseModel, ConfigDict, StrictInt, StrictStr
 
-from agentpay.application.purchase_views import PurchaseRequestView
+from agentpay.application.purchase_views import PurchaseRequestView, ReservationView
 from agentpay.audit.records import audit_timestamp
 
 
@@ -27,6 +27,25 @@ class CreatePurchaseRequestBody(BaseModel):
     purpose: StrictStr
     description: StrictStr | None = None
     """Absent means none; an explicit ``null`` is refused before this model (§1.4)."""
+
+
+class ReservationResponse(BaseModel):
+    """API_SPEC §6.14 ``reservation``: status, UTC day and expiry only; no amount, limit,
+    counter or ID (M3-01b)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    status: str
+    budget_period: str
+    expires_at: str
+
+    @classmethod
+    def of(cls, view: ReservationView) -> ReservationResponse:
+        return cls(
+            status=view.status.value,
+            budget_period=view.budget_period.isoformat(),
+            expires_at=audit_timestamp(view.expires_at),
+        )
 
 
 class PurchaseRequestResponse(BaseModel):
@@ -45,6 +64,8 @@ class PurchaseRequestResponse(BaseModel):
     reason_codes: list[str]
     policy_version_id: str | None
     policy_version: int | None
+    reservation: ReservationResponse | None
+    """Always present; ``null`` for every ``DENY`` and for requests created before M3."""
     created_at: str
     updated_at: str
 
@@ -66,6 +87,9 @@ class PurchaseRequestResponse(BaseModel):
                 None if view.policy_version_id is None else str(view.policy_version_id)
             ),
             policy_version=view.policy_version,
+            reservation=(
+                None if view.reservation is None else ReservationResponse.of(view.reservation)
+            ),
             created_at=audit_timestamp(view.created_at),
             updated_at=audit_timestamp(view.updated_at),
         )

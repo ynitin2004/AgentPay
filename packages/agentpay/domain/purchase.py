@@ -29,10 +29,14 @@ class ReasonCode(StrEnum):
     MERCHANT_BLOCKED = "MERCHANT_BLOCKED"
     MERCHANT_NOT_ALLOWED = "MERCHANT_NOT_ALLOWED"
     AMOUNT_EXCEEDS_TRANSACTION_MAX = "AMOUNT_EXCEEDS_TRANSACTION_MAX"
+    # M3 budget check (§13.3 row "5"); always the sole code of its DENY (ADR-093). Produced by
+    # agentpay.spending, never by the policy evaluator, so it is not in HARD_REASON_CODES.
+    DAILY_LIMIT_EXCEEDED = "DAILY_LIMIT_EXCEEDED"
     AMOUNT_ABOVE_APPROVAL_THRESHOLD = "AMOUNT_ABOVE_APPROVAL_THRESHOLD"
     WITHIN_POLICY = "WITHIN_POLICY"
 
 
+# The hard codes the policy evaluator can produce (API_SPEC §13.3 checks 1-8).
 HARD_REASON_CODES: Final = frozenset(
     {
         ReasonCode.AGENT_SUSPENDED,
