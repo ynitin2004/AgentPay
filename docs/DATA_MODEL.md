@@ -2033,9 +2033,15 @@ Runs in `apps/worker` beside the idempotency janitor, as `agentpay_app`, on the 
 
 ```sql
 -- Candidates, no lock, one statement (uses spending_reservations_held_expiry_idx):
-SELECT tenant_id, purchase_request_id FROM agentpay.spending_reservations
- WHERE status = 'HELD' AND expires_at <= :now ORDER BY expires_at, id LIMIT 500;
+SELECT id, tenant_id, purchase_request_id, expires_at FROM agentpay.spending_reservations
+ WHERE status = 'HELD' AND expires_at <= :now
+   [AND (expires_at, id) > (:last_expires_at, :last_id)   -- every batch after the first]
+ ORDER BY expires_at, id LIMIT 500;
 ```
+
+The `(expires_at, id)` cursor (M3-06) makes each batch start after the previous one, so a
+candidate whose bucket stayed busy (`55P03`) is tried once per pass rather than re-read at the
+head of every batch; a pass over rows that stay busy still ends.
 
 Then **one transaction per candidate** (`SET LOCAL lock_timeout = '2s'`): §17.6 statement (1) with
 `:to = 'EXPIRED'` and the `expires_at <= :now` guard; 0 rows → commit nothing and continue;

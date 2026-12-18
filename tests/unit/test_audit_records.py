@@ -57,6 +57,15 @@ def test_catalogue_matches_data_model() -> None:
         "policy.version_created",
         "purchase_request.created",
         "purchase_request.idempotency_conflict",
+        "reservation.expired",
+    }
+    # DATA_MODEL §17.11.
+    assert METADATA_KEYS[AuditAction.RESERVATION_EXPIRED] == {
+        "purchase_request_id",
+        "agent_id",
+        "amount_minor",
+        "currency",
+        "budget_period",
     }
     # DATA_MODEL §16.12.
     assert METADATA_KEYS[AuditAction.PURCHASE_REQUEST_CREATED] == {
@@ -112,6 +121,7 @@ def test_resource_types_match_the_database_check() -> None:
         "tenant_membership",
         "policy_version",
         "purchase_request",
+        "spending_reservation",
     }
 
 
@@ -120,16 +130,37 @@ def test_security_event_reasons_match_the_schema() -> None:
 
 
 def test_actor_types() -> None:
-    assert {a.value for a in ActorType} == {"agent", "human", "operator"}
+    # ADR-096 adds system (DATA_MODEL §17.3, audit_events_actor_type_valid).
+    assert {a.value for a in ActorType} == {"agent", "human", "operator", "system"}
     assert Actor.operator().actor_id is None
+    assert Actor.system() == Actor(ActorType.SYSTEM, None)
     assert Actor.agent(AGENT).actor_type is ActorType.AGENT
 
 
-def test_actor_id_is_required_except_for_the_operator() -> None:
+def test_actor_id_is_required_except_for_the_operator_and_the_system() -> None:
     with pytest.raises(ValueError, match="actor"):
         Actor(ActorType.HUMAN, None)
     with pytest.raises(ValueError, match="actor"):
+        Actor(ActorType.AGENT, None)
+    with pytest.raises(ValueError, match="actor"):
         Actor(ActorType.OPERATOR, AGENT)
+    with pytest.raises(ValueError, match="actor"):
+        Actor(ActorType.SYSTEM, AGENT)
+
+
+@pytest.mark.parametrize("principal_type", [ActorType.OPERATOR, ActorType.SYSTEM])
+def test_neither_operator_nor_system_is_a_security_event_principal(
+    principal_type: ActorType,
+) -> None:
+    # Mirrors security_events_principal_type_valid: only an authenticated principal.
+    with pytest.raises(ValueError, match="agent or a human"):
+        SecurityEventRecord(
+            id=uuid.uuid4(),
+            created_at=NOW,
+            reason=SecurityEventReason.MISSING_AUTHORIZATION,
+            correlation_id="req-1",
+            principal_type=principal_type,
+        )
 
 
 def test_a_valid_record_is_accepted() -> None:
