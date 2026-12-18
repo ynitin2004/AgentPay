@@ -98,6 +98,10 @@ the ADR where it used to say "pending".**
   the other variation selectors (U+FE00–U+FE0D, U+180B–U+180F) and tag-block code points
   stay refused at either end. Inside a name all of these stay allowed, as do the
   edge-restricted categories above.
+- Names also reject `agp_` anywhere, in any letter case, with `422 validation_error` (ADR-089,
+  M2-13). The check runs on the NFKC case fold of the NFC name, so compatibility look-alikes
+  (full-width `ａｇｐ＿`, U+FE4D–U+FE4F for `_`) are refused too; the stored name stays NFC. The
+  refused value is not echoed in the problem body or logged.
 
 ### 1.5 Pagination (list endpoints)
 
