@@ -19,8 +19,10 @@ from agentpay.application.create_purchase_request import CreatePurchaseRequest
 from agentpay.application.create_tenant import CreateTenant
 from agentpay.application.get_agent import GetAgent
 from agentpay.application.get_current_policy import GetCurrentPolicy
+from agentpay.application.get_purchase_request import GetPurchaseRequest
 from agentpay.application.list_agents import ListAgents
 from agentpay.application.list_policy_versions import ListPolicyVersions
+from agentpay.application.list_purchase_requests import ListPurchaseRequests
 from agentpay.application.ports import (
     AUTHENTICATION_UNAVAILABLE_PRINCIPAL_TYPES,
     AuthenticationUnavailableCause,
@@ -38,6 +40,7 @@ from agentpay.application.rotate_credential import RotateCredential
 from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.application.update_agent import UpdateAgent
 from agentpay.audit.records import SecurityEventReason
+from agentpay.identity.human_access import HumanAuthority
 from agentpay.identity.scopes import Scope
 from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.ids import UuidV7Generator
@@ -50,7 +53,7 @@ from agentpay.infrastructure.readiness import (
 )
 from agentpay.infrastructure.settings import Settings
 from agentpay.observability.metrics import AuthenticationMetrics
-from apps.api.auth import AgentAuthentication, AgentAuthServices, HumanAccess
+from apps.api.auth import AgentAuthentication, AgentAuthServices, HumanAccess, ReaderAccess
 from apps.api.errors import install_error_handlers
 from apps.api.health import ReadinessProbe, health_router
 from apps.api.middleware import RequestContextMiddleware
@@ -156,6 +159,8 @@ def purchase_services(
         create_purchase_request=CreatePurchaseRequest(
             uow_factory, clock, ids, render_purchase_request
         ),
+        list_purchase_requests=ListPurchaseRequests(uow_factory),
+        get_purchase_request=GetPurchaseRequest(uow_factory),
         record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
     )
 
@@ -200,8 +205,17 @@ def create_app(
     )
     policy_access = HumanAccess(agent_auth if policies is not None else None)
     app.include_router(policies_router(policy_access.tenant_admin, policies))
-    purchase_access = AgentAuthentication(agent_auth if purchases is not None else None)
+    purchase_auth = agent_auth if purchases is not None else None
+    purchase_access = AgentAuthentication(purchase_auth)
+    # ADR-083 (2): an agent reads its own requests; tenant admins and approvers read all.
+    purchase_reader = ReaderAccess(purchase_auth).agent_or_human(
+        Scope.PURCHASE_READ,
+        (HumanAuthority.TENANT_ADMIN, HumanAuthority.APPROVER),
+        reported=HumanAuthority.APPROVER,
+    )
     app.include_router(
-        purchase_requests_router(purchase_access.context(Scope.PURCHASE_CREATE), purchases)
+        purchase_requests_router(
+            purchase_access.context(Scope.PURCHASE_CREATE), purchase_reader, purchases
+        )
     )
     return app

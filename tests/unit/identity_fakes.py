@@ -27,6 +27,7 @@ from agentpay.application.errors import (
     PolicyVersionConflictError,
     TenantNameConflictError,
 )
+from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.application.repositories import (
     AgentRow,
     CredentialRow,
@@ -40,6 +41,7 @@ from agentpay.application.repositories import (
     TenantRow,
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
+from agentpay.domain.purchase import Decision, PurchaseStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.principals import Role
@@ -559,6 +561,65 @@ class FakePurchaseRequests:
         if request.id in self._s.purchase_requests:
             raise AssertionError("purchase_requests_pkey")
         self._s.purchase_requests[request.id] = request
+
+    def get(
+        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> PurchaseRequestView | None:
+        row = self._s.purchase_requests.get(request_id)
+        if row is None or row.tenant_id != tenant_id:
+            return None
+        if agent_id is not None and row.agent_id != agent_id:
+            return None
+        return self._view(row)
+
+    def list_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None,
+        status: PurchaseStatus | None,
+        decision: Decision | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[PurchaseRequestView]:
+        rows = sorted(
+            (
+                row
+                for row in self._s.purchase_requests.values()
+                if row.tenant_id == tenant_id
+                and (agent_id is None or row.agent_id == agent_id)
+                and (status is None or row.status is status)
+                and (decision is None or row.decision is decision)
+                and (after is None or (row.created_at, row.id) < after)
+            ),
+            key=lambda row: (row.created_at, row.id),
+            reverse=True,
+        )
+        return [self._view(row) for row in rows[:limit]]
+
+    def _view(self, row: PurchaseRequestRow) -> PurchaseRequestView:
+        version = (
+            None
+            if row.policy_version_id is None
+            else self._s.policy_versions[row.policy_version_id].version
+        )
+        return PurchaseRequestView(
+            request_id=row.id,
+            tenant_id=row.tenant_id,
+            agent_id=row.agent_id,
+            merchant_id=row.merchant_id,
+            amount_minor=row.amount_minor,
+            currency=row.currency,
+            purpose=row.purpose,
+            description=row.description,
+            status=row.status,
+            decision=row.decision,
+            reason_codes=row.reason_codes,
+            policy_version_id=row.policy_version_id,
+            policy_version=version,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
 
 
 class FakeIdempotencyRecords:

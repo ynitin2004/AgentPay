@@ -1024,12 +1024,14 @@ def test_the_route_inventory_matches_api_spec_section_10() -> None:
         ("PATCH", "/v1/agents/{agent_id}"),
         ("POST", "/v1/agents/{agent_id}/credentials/rotate"),
         ("POST", "/v1/agents/{agent_id}/revoke"),
-        # M2-04b; the purchase-request list and detail routes join with M2-08.
+        # M2-04b.
         ("PUT", "/v1/agents/{agent_id}/policies"),
         ("GET", "/v1/agents/{agent_id}/policies/current"),
         ("GET", "/v1/agents/{agent_id}/policies/versions"),
-        # M2-07.
+        # M2-07, M2-08.
         ("POST", "/v1/purchase-requests"),
+        ("GET", "/v1/purchase-requests"),
+        ("GET", "/v1/purchase-requests/{request_id}"),
     }
 
 

@@ -39,7 +39,7 @@ from typing import Annotated, Any, NoReturn, Protocol
 from fastapi import Depends, Request
 from pydantic import BaseModel, ValidationError
 
-from agentpay.application.context import PlatformAdminContext, RequestOrigin
+from agentpay.application.context import AgentContext, PlatformAdminContext, RequestOrigin
 from agentpay.application.create_purchase_request import check_idempotency_key
 from agentpay.application.errors import InvalidIdempotencyKeyError
 from agentpay.application.record_rejection import RecordRejection
@@ -89,6 +89,10 @@ class InputRules:
     idempotency_key_required: bool = False
     """``POST /v1/purchase-requests`` only (API_SPEC §5.2): the key is required and checked
     instead of refused with ``idempotency_not_supported``."""
+    agent_query_fields: frozenset[str] | None = None
+    """The query parameters an agent caller may send, when fewer than ``query_fields``
+    (``GET /v1/purchase-requests``: no ``agent_id``, ADR-083 (2)). A server-owned name
+    outside it is ``422 forbidden_field`` for an agent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +214,9 @@ def _check(
             origin,
         )
     query = request.query_params.multi_items()
+    query_fields = rules.query_fields
+    if rules.agent_query_fields is not None and isinstance(caller, AgentContext):
+        query_fields = rules.agent_query_fields
     decoded: Any = None
     body_error: dict[str, Any] | None = None
     if mutating and (raw or rules.body is BodyRule.JSON_OBJECT):
@@ -221,7 +228,7 @@ def _check(
         for name in names
         if name in SERVER_OWNED_FIELDS
         and not (location == "body" and name in rules.allowed_owned_fields)
-        and not (location == "query" and name in rules.query_fields)
+        and not (location == "query" and name in query_fields)
     ]
     if forbidden:
         _record_forbidden(caller, sorted({name for _, name in forbidden}), origin, record)
@@ -235,7 +242,7 @@ def _check(
                 for location, name in forbidden
             ],
         )
-    errors = _query_errors(query, rules)
+    errors = _query_errors(query, query_fields)
     if body_error is not None:
         errors.insert(0, body_error)
     elif rules.body is BodyRule.EMPTY and raw:
@@ -342,11 +349,13 @@ def _decode(raw: bytes) -> tuple[Any, dict[str, Any] | None]:
     return decoded, None
 
 
-def _query_errors(query: list[tuple[str, str]], rules: InputRules) -> list[dict[str, Any]]:
+def _query_errors(
+    query: list[tuple[str, str]], query_fields: frozenset[str]
+) -> list[dict[str, Any]]:
     errors: list[dict[str, Any]] = []
     seen: set[str] = set()
     for name, _ in query:
-        if name not in rules.query_fields:
+        if name not in query_fields:
             # The name is caller input and is not echoed.
             errors.append(error_item(["query"], "Unknown query parameter.", "extra_forbidden"))
         elif name in seen:

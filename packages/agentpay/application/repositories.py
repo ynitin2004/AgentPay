@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
 
+from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.identity.agents import AgentStatus
@@ -422,11 +423,32 @@ class IdempotencyRecordRow:
 
 
 class PurchaseRequestRepository(Protocol):
-    """``purchase_requests``: insert only in M2 (no ``UPDATE`` grant, PR-8)."""
+    """``purchase_requests``: insert and read only in M2 (no ``UPDATE`` grant, PR-8)."""
 
     def add(self, request: PurchaseRequestRow) -> None:
         """Insert. Every constraint violation propagates (``500``, DATA_MODEL §16.14): the use
         case validated the row first."""
+        ...
+
+    def get(
+        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> PurchaseRequestView | None:
+        """The request in ``tenant_id``, and of ``agent_id`` when given, with its judged
+        version's number; never the policy snapshot (ADR-083 (2)). ``None`` when absent."""
+        ...
+
+    def list_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        agent_id: uuid.UUID | None,
+        status: PurchaseStatus | None,
+        decision: Decision | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[PurchaseRequestView]:
+        """``created_at`` then ``id`` descending, strictly after the ``(created_at, id)``
+        position when given (API_SPEC §6.15). No policy snapshot."""
         ...
 
 

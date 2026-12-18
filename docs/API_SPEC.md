@@ -103,7 +103,9 @@ the ADR where it used to say "pending".**
   (full-width `ａｇｐ＿`, U+FE4D–U+FE4F for `_`) are refused too, and default-ignorable code
   points (U+00AD, U+200B–U+200F, U+2060, ...) are removed before the check, so `ag` + U+200D +
   `p_` is refused (ADR-090); the stored name stays NFC and unchanged. The
-  refused value is not echoed in the problem body or logged.
+  refused value is not echoed in the problem body or logged. Purchase `purpose` and
+  `description` (§6.14) use the same `agp_` check (ADR-090, M2-08); their stored text is
+  unchanged too.
 
 ### 1.5 Pagination (list endpoints)
 
