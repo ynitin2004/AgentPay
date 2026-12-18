@@ -247,14 +247,19 @@ def test_reservation_member_on_detail_and_list_reports_the_current_state(
     denied_detail = env.client.get(f"{PATH}/{denied['request_id']}", headers=env.human(env.admin))
     assert denied_detail.json()["reservation"] is None
 
-    # Expire the hold as the janitor would (M3-06); the purchase row is untouched (DM-12).
-    with postgres.connect_app() as janitor:
+    # Expire the hold as the janitor would (M3-06), releasing its amount in the same transaction
+    # so the bucket still reconciles (§17.9 (a)); the purchase row is untouched (DM-12).
+    with postgres.connect_app() as janitor, janitor.transaction():
         janitor.execute(
             "UPDATE agentpay.spending_reservations SET status = 'EXPIRED', closed_at = expires_at"
             " WHERE tenant_id = %s",
             (env.tenant_id,),
         )
-        janitor.commit()
+        janitor.execute(
+            "UPDATE agentpay.budget_buckets SET reserved_minor = reserved_minor - %s"
+            " WHERE tenant_id = %s",
+            (2_000_000, env.tenant_id),
+        )
 
     now = env.client.get(f"{PATH}/{held['request_id']}", headers=agent).json()
     assert now["reservation"] == {**held["reservation"], "status": "EXPIRED"}
