@@ -44,6 +44,15 @@ IDENTITY_TABLES = (
 )
 EVENT_TABLES = ("audit_events", "security_events")
 ALL_TABLES = IDENTITY_TABLES + EVENT_TABLES
+# Revision f4472ce48603 (DATA_MODEL §16); their rules are tests/integration/test_m2_schema.py's.
+M2_TABLES = (
+    "spending_policies",
+    "policy_versions",
+    "policy_limits",
+    "purchase_requests",
+    "idempotency_records",
+)
+SCHEMA_TABLES = ALL_TABLES + M2_TABLES
 IDENTITY_REVISION = "18bb3aa4fb5a"
 FUNCTION_DEFAULT_REVISION = "da22c6d2308c"
 HARDENING_REVISION = "4f0ffc4a5b5a"
@@ -334,7 +343,7 @@ def test_sqlalchemy_tables_build_the_same_catalog_as_the_migration(
         expected = _catalog(built_from_metadata)
     migrated = _catalog(migrator)
 
-    assert {r[0] for r in migrated["columns"]} == set(ALL_TABLES)
+    assert {r[0] for r in migrated["columns"]} == set(SCHEMA_TABLES)
     for part in ("columns", "constraints", "indexes"):
         assert migrated[part] == expected[part], part
 
@@ -355,7 +364,7 @@ def test_metadata_names_every_table_the_migration_creates(migrator: psycopg.Conn
             "SELECT tablename FROM pg_catalog.pg_tables WHERE schemaname = %s", (SCHEMA,)
         )
     }
-    assert migrated == {t.name for t in tables.metadata.sorted_tables} == set(ALL_TABLES)
+    assert migrated == {t.name for t in tables.metadata.sorted_tables} == set(SCHEMA_TABLES)
 
 
 # ---- valid rows are accepted -----------------------------------------------------------------
@@ -424,6 +433,9 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     ("tenants", "tenants_name_chars", {"name": "new\nline"}),
     ("tenants", "tenants_name_chars", {"name": "bell\x07"}),
     ("tenants", "tenants_name_chars", {"name": NFD_NAME}),  # M1-22
+    # ADR-089 (f4472ce48603): agp_ anywhere in a name, in any letter case.
+    ("tenants", "tenants_name_no_credential", {"name": "xagp_y"}),
+    ("tenants", "tenants_name_no_credential", {"name": "AGP_"}),
     ("tenants", "tenants_status_valid", {"status": "SUSPENDED"}),
     ("tenants", "tenants_status_valid", {"status": "active"}),
     ("agents", "agents_name_length", {"name": ""}),
@@ -432,6 +444,8 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     ("agents", "agents_name_chars", {"name": "agent\x1b"}),
     ("agents", "agents_name_chars", {"name": KELVIN_SIGN_NAME}),
     ("agents", "agents_name_chars", {"name": NFD_NAME}),
+    ("agents", "agents_name_no_credential", {"name": "agp_" + "A" * 40}),
+    ("agents", "agents_name_no_credential", {"name": "my aGp_ bot"}),
     ("agents", "agents_status_valid", {"status": "DELETED"}),
     ("agents", "agents_revoked_at_matches_status", {"status": "REVOKED", "revoked_at": None}),
     ("agents", "agents_revoked_at_matches_status", {"status": "ACTIVE", "revoked_at": NOW}),
@@ -595,8 +609,9 @@ def test_every_check_constraint_has_a_rejection_case(migrator: psycopg.Connectio
         for r in migrator.execute(
             "SELECT k.conname FROM pg_catalog.pg_constraint k"
             " JOIN pg_catalog.pg_namespace n ON n.oid = k.connamespace"
-            " WHERE n.nspname = %s AND k.contype = 'c'",
-            (SCHEMA,),
+            " JOIN pg_catalog.pg_class c ON c.oid = k.conrelid"
+            " WHERE n.nspname = %s AND k.contype = 'c' AND c.relname = ANY(%s)",
+            (SCHEMA, list(ALL_TABLES)),
         )
     }
     assert declared == {constraint for _, constraint, _ in CHECK_CASES} | {SELF_REPLACING}
@@ -1345,7 +1360,8 @@ def test_each_downgrade_removes_exactly_what_its_upgrade_added(
         ).fetchone()
         assert row == (0,)
 
-    _ok(postgres.alembic("upgrade", IDENTITY_REVISION, database=db), "upgrade again")
+    # To head, where the counts were taken: f4472ce48603 adds relations after the identity ones.
+    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade again")
     with postgres.connect_migrator(db) as conn:
         assert _objects(conn) == (tables_and_indexes, 1, 1)
 
