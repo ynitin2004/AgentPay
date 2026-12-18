@@ -24,7 +24,7 @@ Date every environment fact. Delete entries that stop being true; do not append 
   M2 (policies, purchase requests) complete on branch `m2/policies` (2026-12-18): all M2 tasks
   ticked, CI green on `213d85b` (run 50263187650). Not merged to `main`: needs the user's
   approval (open a PR from `m2/policies`). Report: `docs/reports/M2.md`. Next: M3 (budgets).
-  Migrations head: `f4472ce48603`. A worker process (`apps/worker`, idempotency janitor) runs in Compose.
+  Migrations head: `f86fd9327d90` (M3 budget tables; M2 was `f4472ce48603`). A worker process (`apps/worker`, idempotency janitor) runs in Compose.
 - **Exists:** governance files and five subagents; `docs/PRD.md`, `ARCHITECTURE.md`, `FAILURE_MATRIX.md`,
   `SECURITY.md`, `TESTING.md`; API skeleton (`/healthz`, `/readyz`, problem+json, JSON logs with
   redaction, correlation IDs); Compose stack and Makefile; Alembic baseline (revision `cc84b7d51d61`,
