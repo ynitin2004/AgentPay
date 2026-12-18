@@ -1,5 +1,5 @@
-"""SQLAlchemy Unit of Work: one connection, one transaction, the identity, event and policy
-repositories."""
+"""SQLAlchemy Unit of Work: one connection, one transaction, the identity, event, policy and
+budget repositories."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.infrastructure.db.repositories import (
     SqlAgentRepository,
     SqlAuditEventRepository,
+    SqlBudgetBucketRepository,
     SqlCredentialRepository,
     SqlHumanPrincipalRepository,
     SqlIdempotencyRecordRepository,
@@ -19,6 +20,7 @@ from agentpay.infrastructure.db.repositories import (
     SqlPurchaseRequestRepository,
     SqlSecurityEventRepository,
     SqlSpendingPolicyRepository,
+    SqlSpendingReservationRepository,
     SqlTenantMembershipRepository,
     SqlTenantRepository,
 )
@@ -43,6 +45,8 @@ class SqlUnitOfWork:
         self._policy_versions: SqlPolicyVersionRepository | None = None
         self._purchase_requests: SqlPurchaseRequestRepository | None = None
         self._idempotency_records: SqlIdempotencyRecordRepository | None = None
+        self._budget_buckets: SqlBudgetBucketRepository | None = None
+        self._spending_reservations: SqlSpendingReservationRepository | None = None
         self._audit_events: SqlAuditEventRepository | None = None
         self._security_events: SqlSecurityEventRepository | None = None
         self._committed = False
@@ -67,6 +71,8 @@ class SqlUnitOfWork:
         self._policy_versions = SqlPolicyVersionRepository(connection)
         self._purchase_requests = SqlPurchaseRequestRepository(connection)
         self._idempotency_records = SqlIdempotencyRecordRepository(connection)
+        self._budget_buckets = SqlBudgetBucketRepository(connection)
+        self._spending_reservations = SqlSpendingReservationRepository(connection)
         self._audit_events = SqlAuditEventRepository(connection)
         self._security_events = SqlSecurityEventRepository(connection)
         return self
@@ -157,6 +163,18 @@ class SqlUnitOfWork:
         if self._idempotency_records is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._idempotency_records
+
+    @property
+    def budget_buckets(self) -> SqlBudgetBucketRepository:
+        if self._budget_buckets is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._budget_buckets
+
+    @property
+    def spending_reservations(self) -> SqlSpendingReservationRepository:
+        if self._spending_reservations is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._spending_reservations
 
     @property
     def audit_events(self) -> SqlAuditEventRepository:

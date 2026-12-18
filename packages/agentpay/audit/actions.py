@@ -56,8 +56,18 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
         {"agent_id", "policy_id", "version", "content_hash"}
     ),
     # Never purpose or description: caller (LLM) text stays out of the audit (§16.12).
+    # reservation_id and budget_period from M3, null when no reservation (DATA_MODEL §17.11).
     AuditAction.PURCHASE_REQUEST_CREATED: frozenset(
-        {"decision", "reason_codes", "policy_version_id", "merchant_id", "amount_minor", "currency"}
+        {
+            "decision",
+            "reason_codes",
+            "policy_version_id",
+            "merchant_id",
+            "amount_minor",
+            "currency",
+            "reservation_id",
+            "budget_period",
+        }
     ),
     # A SHA-256 of the key, never the key (ADR-084).
     AuditAction.PURCHASE_REQUEST_IDEMPOTENCY_CONFLICT: frozenset({"idempotency_key_sha256"}),
@@ -108,6 +118,10 @@ SERVER_OWNED_FIELDS = frozenset(
         "policy_snapshot",
         "created_by",
         "effective_at",
+        # M3 additions (API_SPEC §1.4).
+        "reservation",
+        "reservation_id",
+        "budget_period",
     }
 )
 """API_SPEC §1.4: names a caller can never set, except where an endpoint allows one. The API

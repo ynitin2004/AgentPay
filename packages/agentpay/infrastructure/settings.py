@@ -13,7 +13,11 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
+from agentpay.spending import RESERVATION_TTL_MAX_SECONDS, RESERVATION_TTL_MIN_SECONDS
+
 ENV_PREFIX = "AGENTPAY_"
+DEFAULT_RESERVATION_TTL_SECONDS = 3600
+"""ADR-094 (accepted 2026-12-18)."""
 
 # Fixed PostgreSQL role names. They must match infra/postgres/bootstrap-roles.sh and the
 # Alembic baseline revision, which grants privileges to them by name.
@@ -93,6 +97,15 @@ class Settings(BaseSettings):
     # Seconds between idempotency-retention passes of the janitor worker (DATA_MODEL §16.11,
     # §16.13). Batch size and the 24 h retention are code constants, not settings.
     janitor_interval_seconds: int = Field(default=300, ge=10, le=3600)
+
+    # Lifetime of a budget reservation, fixed at creation (ADR-094, DATA_MODEL §17.12). Out of
+    # range refuses to start: a value too short would expire holds under a running purchase,
+    # too long would let an abandoned request block a day's budget.
+    reservation_ttl_seconds: int = Field(
+        default=DEFAULT_RESERVATION_TTL_SECONDS,
+        ge=RESERVATION_TTL_MIN_SECONDS,
+        le=RESERVATION_TTL_MAX_SECONDS,
+    )
 
     # Agent credential hash peppers (DATA_MODEL §5.4, §13). No defaults: a process that issues
     # or verifies credentials builds its keyring with

@@ -17,6 +17,12 @@ Decisions:
   (ADR-083), idempotency claim, policy read, evaluation, purchase, audit, stored response.
   The ``201`` body is rendered once by the API's renderer and the same bytes are stored and
   sent, so a replay is byte-identical.
+- Budget step (DATA_MODEL §17.5, ADR-092 to ADR-095), only for a preliminary ``AUTHORIZE`` or
+  ``REQUIRE_HUMAN_APPROVAL``: ensure and lock the ``(agent, currency, UTC day)`` bucket, check
+  against the judged version's daily limit; fits -> the preliminary decision stands and a
+  ``HELD`` reservation is made with the purchase; does not fit -> ``DENY`` with
+  ``DAILY_LIMIT_EXCEEDED`` alone (a pending approval is never created without held budget).
+  A replay returns before evaluation, so it never reserves.
 - A second claim miss after an expired-record takeover re-reads the record: a live record
   committed by a concurrent retry answers replay or conflict (F-49); anything else is
   ``409 idempotency_in_progress`` (§16.8 step 3a).
@@ -34,7 +40,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Final
 
 from agentpay.application.context import AgentContext
@@ -47,20 +53,23 @@ from agentpay.application.errors import (
     InvariantViolationError,
 )
 from agentpay.application.ports import Clock, IdGenerator
-from agentpay.application.purchase_views import PurchaseRequestView
+from agentpay.application.purchase_views import PurchaseRequestView, ReservationView
 from agentpay.application.repositories import (
+    BudgetBucketRow,
     CredentialRow,
     IdempotencyRecordRow,
     PolicyVersionRow,
     PurchaseRequestRow,
+    SpendingReservationRow,
 )
 from agentpay.application.unit_of_work import UnitOfWork, UnitOfWorkFactory
 from agentpay.audit.actions import AuditAction, ResourceType
 from agentpay.audit.records import AuditRecord
 from agentpay.domain.canonical import policy_content_hash, request_hash
 from agentpay.domain.credential_marker import contains_credential_prefix
-from agentpay.domain.money import MAX_WIRE_AMOUNT_MINOR, Money
-from agentpay.domain.purchase import initial_status
+from agentpay.domain.money import MAX_WIRE_AMOUNT_MINOR, Money, PurchaseAmount
+from agentpay.domain.purchase import Decision, ReasonCode, initial_status
+from agentpay.domain.reservation import INITIAL_STATUS as INITIAL_RESERVATION_STATUS
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason
 from agentpay.identity.rejections import AuthFailureReason
@@ -73,6 +82,13 @@ from agentpay.policy.document import (
     check_merchant_id,
 )
 from agentpay.policy.evaluation import PurchaseProposal, evaluate_policy
+from agentpay.spending import (
+    RESERVATION_TTL_MAX_SECONDS,
+    RESERVATION_TTL_MIN_SECONDS,
+    budget_period_for,
+    check_reservation,
+    expiry_for,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -207,18 +223,31 @@ class CreatePurchaseRequest:
         clock: Clock,
         ids: IdGenerator,
         render: PurchaseResponseRenderer,
+        *,
+        reservation_ttl_seconds: int,
     ) -> None:
+        """``reservation_ttl_seconds`` is ``RESERVATION_TTL_SECONDS`` (ADR-094); outside
+        300-86400 raises ``ValueError`` here, at wiring time, not on a request."""
+        if type(reservation_ttl_seconds) is not int or not (
+            RESERVATION_TTL_MIN_SECONDS <= reservation_ttl_seconds <= RESERVATION_TTL_MAX_SECONDS
+        ):
+            raise ValueError(
+                f"reservation_ttl_seconds must be an int from {RESERVATION_TTL_MIN_SECONDS}"
+                f" to {RESERVATION_TTL_MAX_SECONDS}"
+            )
         self._uow_factory = uow_factory
         self._clock = clock
         self._ids = ids
         self._render = render
+        self._reservation_ttl_seconds = reservation_ttl_seconds
 
     def __call__(
         self, context: AgentContext, idempotency_key: str, draft: PurchaseDraft
     ) -> PurchaseCreation:
         """Raises ``InvalidIdempotencyKeyError`` and ``InvalidPurchaseRequestError`` before any
-        read; then ``CredentialNoLongerValidError``, ``IdempotencyKeyConflictError`` or
-        ``IdempotencyInProgressError``. Any other error rolls everything back (``500``)."""
+        read; then ``CredentialNoLongerValidError``, ``IdempotencyKeyConflictError``,
+        ``IdempotencyInProgressError`` or ``BudgetBusyError``. Any other error rolls everything
+        back (``500``)."""
         key = check_idempotency_key(idempotency_key)
         purchase = build_purchase_input(draft)
         digest = request_hash(
@@ -244,8 +273,15 @@ class CreatePurchaseRequest:
             expires_at=now + IDEMPOTENCY_RETENTION,
         )
         audit_id = self._ids.new_id()
+        # DATA_MODEL §17.5 "before BEGIN": IDs, period and expiry; unused for a DENY.
+        budget = _BudgetPlan(
+            bucket_id=self._ids.new_id(),
+            reservation_id=self._ids.new_id(),
+            budget_period=budget_period_for(now),
+            expires_at=expiry_for(now, self._reservation_ttl_seconds),
+        )
         try:
-            return self._create(context, record, purchase, now, audit_id)
+            return self._create(context, record, purchase, now, audit_id, budget)
         except CredentialNoLongerValidError as refusal:
             reason = refusal.reason
             self._record(lambda: self._auth_rejected(context, reason, now))
@@ -262,6 +298,7 @@ class CreatePurchaseRequest:
         purchase: PurchaseInput,
         now: datetime,
         audit_id: uuid.UUID,
+        budget: _BudgetPlan,
     ) -> PurchaseCreation:
         tenant_id, agent_id = context.tenant_id, context.agent_id
         with self._uow_factory() as uow:
@@ -292,6 +329,16 @@ class CreatePurchaseRequest:
                 policy=policy,
                 now=now,
             )
+            decision, reason_codes = evaluation.decision, evaluation.reason_codes
+            admission: _Admission | None = None
+            # ADR-093: a preliminary DENY touches no bucket and gets no reservation.
+            if decision is not Decision.DENY:
+                if policy is None:
+                    raise InvariantViolationError("a non-DENY decision without a policy")
+                admission = _admit(uow, context, purchase, policy, budget, now)
+                if admission is None:
+                    # Alone, and never PENDING_APPROVAL: a budget denial is not approvable.
+                    decision, reason_codes = Decision.DENY, (ReasonCode.DAILY_LIMIT_EXCEEDED,)
             row = PurchaseRequestRow(
                 id=record.resource_id,
                 tenant_id=tenant_id,
@@ -301,9 +348,9 @@ class CreatePurchaseRequest:
                 currency=purchase.currency,
                 purpose=purchase.purpose,
                 description=purchase.description,
-                status=initial_status(evaluation.decision),
-                decision=evaluation.decision,
-                reason_codes=evaluation.reason_codes,
+                status=initial_status(decision),
+                decision=decision,
+                reason_codes=reason_codes,
                 policy_version_id=evaluation.policy_version_id,
                 policy_snapshot=snapshot,
                 request_hash=record.request_hash,
@@ -311,6 +358,31 @@ class CreatePurchaseRequest:
                 updated_at=now,
             )
             uow.purchase_requests.add(row)
+            reservation = None
+            if admission is not None:
+                # §17.5 step 6a, after the purchase row the reservation's FK points at.
+                if not uow.budget_buckets.reserve(
+                    tenant_id,
+                    admission.bucket_id,
+                    amount_minor=purchase.amount_minor,
+                    limit_minor=admission.limit_minor,
+                    now=now,
+                ):
+                    raise InvariantViolationError("the locked budget bucket was not updated")
+                reservation = SpendingReservationRow(
+                    id=budget.reservation_id,
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    purchase_request_id=row.id,
+                    currency=row.currency,
+                    budget_period=budget.budget_period,
+                    amount_minor=row.amount_minor,
+                    status=INITIAL_RESERVATION_STATUS,
+                    expires_at=budget.expires_at,
+                    created_at=now,
+                    closed_at=None,
+                )
+                uow.spending_reservations.add(reservation)
             uow.audit_events.add(
                 AuditRecord(
                     id=audit_id,
@@ -330,10 +402,17 @@ class CreatePurchaseRequest:
                         "merchant_id": row.merchant_id,
                         "amount_minor": row.amount_minor,
                         "currency": row.currency,
+                        # DATA_MODEL §17.11: both null when no reservation was made.
+                        "reservation_id": None if reservation is None else str(reservation.id),
+                        "budget_period": (
+                            None if reservation is None else reservation.budget_period.isoformat()
+                        ),
                     },
                 )
             )
-            body = self._render(_view(row, None if current is None else current.version))
+            body = self._render(
+                _view(row, None if current is None else current.version, reservation)
+            )
             if not uow.idempotency_records.complete(
                 tenant_id, record.id, response_status=CREATED_STATUS, response_body=body
             ):
@@ -445,7 +524,77 @@ def _policy_of(row: PolicyVersionRow) -> tuple[PolicyVersion, Mapping[str, objec
     return PolicyVersion(version_id=row.id, document=document), snapshot
 
 
-def _view(row: PurchaseRequestRow, policy_version: int | None) -> PurchaseRequestView:
+@dataclass(frozen=True, slots=True)
+class _BudgetPlan:
+    """What DATA_MODEL §17.5 fixes before ``BEGIN``: IDs, the UTC day and the expiry."""
+
+    bucket_id: uuid.UUID
+    reservation_id: uuid.UUID
+    budget_period: date
+    expires_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class _Admission:
+    """A reservation that fits: the locked bucket and the judged limit to record (ADR-092)."""
+
+    bucket_id: uuid.UUID
+    limit_minor: int
+
+
+def _admit(
+    uow: UnitOfWork,
+    context: AgentContext,
+    purchase: PurchaseInput,
+    policy: PolicyVersion,
+    budget: _BudgetPlan,
+    now: datetime,
+) -> _Admission | None:
+    """DATA_MODEL §17.5 steps 5a-5c: ensure and lock the bucket, then the pure check against
+    the judged version's limit. ``None`` means it does not fit. A lock wait past the timeout
+    raises ``BudgetBusyError`` from the repository."""
+    currency_limit = policy.document.limit_for(purchase.currency)
+    if currency_limit is None:
+        # Evaluation denies a currency without a limit (CURRENCY_NOT_ALLOWED) first.
+        raise InvariantViolationError("an allowed currency has no limit")
+    limit_minor = currency_limit.daily_limit.amount_minor
+    buckets = uow.budget_buckets
+    buckets.add_if_absent(
+        BudgetBucketRow(
+            id=budget.bucket_id,
+            tenant_id=context.tenant_id,
+            agent_id=context.agent_id,
+            currency=purchase.currency,
+            budget_period=budget.budget_period,
+            limit_minor=limit_minor,
+            reserved_minor=0,
+            committed_minor=0,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    bucket = buckets.lock(
+        context.tenant_id, context.agent_id, purchase.currency, budget.budget_period
+    )
+    if bucket is None:
+        raise InvariantViolationError("the budget bucket is missing after its insert")
+    currency = purchase.currency
+    check = check_reservation(
+        reserved=Money(bucket.reserved_minor, currency),
+        committed=Money(bucket.committed_minor, currency),
+        amount=PurchaseAmount(purchase.amount_minor, currency),
+        limit=Money(limit_minor, currency),
+    )
+    if not check.fits:
+        return None
+    return _Admission(bucket_id=bucket.id, limit_minor=limit_minor)
+
+
+def _view(
+    row: PurchaseRequestRow,
+    policy_version: int | None,
+    reservation: SpendingReservationRow | None,
+) -> PurchaseRequestView:
     return PurchaseRequestView(
         request_id=row.id,
         tenant_id=row.tenant_id,
@@ -460,6 +609,15 @@ def _view(row: PurchaseRequestRow, policy_version: int | None) -> PurchaseReques
         reason_codes=row.reason_codes,
         policy_version_id=row.policy_version_id,
         policy_version=policy_version,
+        reservation=(
+            None
+            if reservation is None
+            else ReservationView(
+                status=reservation.status,
+                budget_period=reservation.budget_period,
+                expires_at=reservation.expires_at,
+            )
+        ),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )

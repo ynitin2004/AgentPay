@@ -30,6 +30,7 @@ from fastapi import APIRouter, Depends, Response
 from agentpay.application.context import AgentContext
 from agentpay.application.create_purchase_request import PurchaseDraft
 from agentpay.application.errors import (
+    BudgetBusyError,
     CredentialNoLongerValidError,
     IdempotencyInProgressError,
     IdempotencyKeyConflictError,
@@ -78,7 +79,10 @@ _ERRORS: dict[int | str, dict[str, Any]] = {
     413: {"description": "Body too large", **_PROBLEM},
     415: {"description": "Body is not application/json", **_PROBLEM},
     422: {"description": "Invalid input", **_PROBLEM},
-    503: {"description": "Authentication cannot complete", **_PROBLEM},
+    503: {
+        "description": "Authentication cannot complete, or the budget is busy (Retry-After)",
+        **_PROBLEM,
+    },
 }
 _REVOKED_DETAIL = "The credential has been revoked."
 _EXPIRED_DETAIL = "The credential has expired."
@@ -291,6 +295,17 @@ def purchase_requests_router(
                     code=ProblemCode.IDEMPOTENCY_IN_PROGRESS,
                     status=409,
                     detail="A request with this Idempotency-Key is still in progress. Retry.",
+                    correlation_id=origin.correlation_id,
+                ),
+                headers={"Retry-After": "1"},
+            ) from None
+        except BudgetBusyError:
+            # Fixed detail: never an amount, limit or counter (API_SPEC §2.2).
+            raise ProblemError(
+                ProblemDetails(
+                    code=ProblemCode.BUDGET_BUSY,
+                    status=503,
+                    detail="The budget is busy with other requests. Nothing was created. Retry.",
                     correlation_id=origin.correlation_id,
                 ),
                 headers={"Retry-After": "1"},

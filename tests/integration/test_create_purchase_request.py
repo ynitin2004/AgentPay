@@ -73,7 +73,10 @@ def build_purchase_app(settings: Settings, engine: sa.Engine) -> FastAPI:
         ),
         policies=policy_services(uow, metrics.rejection_record_failures, metrics.security_events),
         purchases=purchase_services(
-            uow, metrics.rejection_record_failures, metrics.security_events
+            uow,
+            metrics.rejection_record_failures,
+            metrics.security_events,
+            reservation_ttl_seconds=settings.reservation_ttl_seconds,
         ),
     )
 
@@ -253,9 +256,12 @@ def test_each_decision_is_stored_with_its_version_snapshot_audit_and_response(
         "reason_codes": codes,
         "policy_version_id": version_id,
         "policy_version": 1,
+        "reservation": None if decision == "DENY" else body["reservation"],
         "created_at": body["created_at"],
         "updated_at": body["created_at"],
     }
+    # The reservation member sits between policy_version and created_at (API_SPEC §6.14).
+    assert list(body)[12:15] == ["policy_version", "reservation", "created_at"]
     [row] = env.purchases()
     assert str(row["id"]) == body["request_id"]
     assert (row["decision"], row["status"], row["reason_codes"]) == (decision, status, codes)
@@ -274,6 +280,39 @@ def test_each_decision_is_stored_with_its_version_snapshot_audit_and_response(
     assert audit["tx"] == row["tx"] == record["tx"]
     assert (audit["actor_type"], str(audit["actor_id"])) == ("agent", env.agent_id)
     assert (audit["resource_type"], audit["resource_id"]) == ("purchase_request", row["id"])
+    reservations = env.rows(
+        "SELECT *, xmin::text AS tx FROM agentpay.spending_reservations WHERE tenant_id = %s",
+        env.tenant_id,
+    )
+    buckets = env.rows(
+        "SELECT *, xmin::text AS tx FROM agentpay.budget_buckets WHERE tenant_id = %s",
+        env.tenant_id,
+    )
+    if decision == "DENY":
+        # ADR-093: a policy DENY touches no bucket and holds nothing.
+        assert reservations == [] and buckets == []
+        reservation_id = budget_period = None
+    else:
+        [reservation] = reservations
+        [bucket] = buckets
+        # The hold, the counter and the purchase commit together (DATA_MODEL §17.5).
+        assert reservation["tx"] == bucket["tx"] == row["tx"]
+        assert (reservation["purchase_request_id"], reservation["amount_minor"]) == (
+            row["id"],
+            amount,
+        )
+        assert (reservation["status"], reservation["closed_at"]) == ("HELD", None)
+        assert reservation["budget_period"] == row["created_at"].date()
+        assert (reservation["expires_at"] - reservation["created_at"]).total_seconds() == 3600
+        assert (bucket["reserved_minor"], bucket["committed_minor"]) == (amount, 0)
+        assert bucket["limit_minor"] == 15_000_000
+        reservation_id = str(reservation["id"])
+        budget_period = reservation["budget_period"].isoformat()
+        assert body["reservation"] == {
+            "status": "HELD",
+            "budget_period": budget_period,
+            "expires_at": reservation["expires_at"].strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+        }
     assert audit["metadata"] == {
         "decision": decision,
         "reason_codes": codes,
@@ -281,6 +320,8 @@ def test_each_decision_is_stored_with_its_version_snapshot_audit_and_response(
         "merchant_id": "merchant-flipkart-demo",
         "amount_minor": amount,
         "currency": "INR",
+        "reservation_id": reservation_id,
+        "budget_period": budget_period,
     }
 
 
