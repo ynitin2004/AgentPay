@@ -187,8 +187,35 @@ def test_application_role_may_delete_from_idempotency_records_and_no_other_schem
         (APP_ROLE, SCHEMA),
     ).fetchall()
 
-    assert len(rows) >= 12
+    assert len(rows) >= 15  # approvals from 69a91957fb9a (DATA_MODEL §18.5) included
     assert {str(name) for name, deletable in rows if deletable} == {"idempotency_records"}
+
+
+def test_application_role_updates_requests_only_through_status_and_never_approvals(
+    migrator: psycopg.Connection,
+) -> None:
+    # DATA_MODEL §18.5 (M4-03, extending M3-03): no table-level UPDATE anywhere in the schema;
+    # on purchase_requests only (status, updated_at), guarded by the transition trigger; on
+    # approvals nothing at all (AP-3).
+    table_update = migrator.execute(
+        "SELECT c.relname FROM pg_catalog.pg_class c"
+        " JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
+        " WHERE n.nspname = %s AND c.relkind = 'r' AND has_table_privilege(%s, c.oid, 'UPDATE')",
+        (SCHEMA, APP_ROLE),
+    ).fetchall()
+    assert table_update == []
+    columns = {
+        (str(table), str(column))
+        for table, column in migrator.execute(
+            "SELECT c.relname, a.attname FROM pg_catalog.pg_attribute a"
+            " JOIN pg_catalog.pg_class c ON c.oid = a.attrelid"
+            " WHERE c.oid IN ('agentpay.purchase_requests'::regclass,"
+            " 'agentpay.approvals'::regclass) AND a.attnum > 0 AND NOT a.attisdropped"
+            " AND has_column_privilege(%s, a.attrelid, a.attnum, 'UPDATE')",
+            (APP_ROLE,),
+        )
+    }
+    assert columns == {("purchase_requests", "status"), ("purchase_requests", "updated_at")}
 
 
 # ---- application role on a migrator-owned table ----------------------------------------------

@@ -43,6 +43,10 @@ class PurchaseRequestView:
     """``None`` for every ``DENY`` and for requests created before M3 (DATA_MODEL BR-9)."""
     created_at: datetime
     updated_at: datetime
+    expires_at: datetime | None
+    """M4 (API_SPEC §6.14, §16.5): equal to ``reservation.expires_at`` for every non-``DENY``
+    request, ``None`` for ``DENY``. Requests created before M4 carry the migration's backfill
+    (DATA_MODEL §18.3)."""
 
     def __repr__(self) -> str:
         return f"PurchaseRequestView(request_id={self.request_id!s})"

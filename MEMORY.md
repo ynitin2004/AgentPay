@@ -25,7 +25,8 @@ Date every environment fact. Delete entries that stop being true; do not append 
   M3 (budget reservation) complete on branch `m3/budgets` (2026-12-18): all M3 tasks ticked,
   CI green on `e70102c` (run 50288612232). Not merged to `main`: needs the user's approval
   (open a PR from `m3/budgets`). Report: `docs/reports/M3.md`. Next: M4 (human approvals).
-  Migrations head: `f86fd9327d90` (M3 budget tables; M2 was `f4472ce48603`). A worker process
+  Migrations head: `69a91957fb9a` on branch `m4/03` (M4-03: approvals, request `expires_at`,
+  human idempotency records; M3 was `f86fd9327d90`, M2 `f4472ce48603`). A worker process
   (`apps/worker`) runs in Compose: idempotency cleanup and reservation expiry.
 - **Exists:** governance files and five subagents; `docs/PRD.md`, `ARCHITECTURE.md`, `FAILURE_MATRIX.md`,
   `SECURITY.md`, `TESTING.md`; API skeleton (`/healthz`, `/readyz`, problem+json, JSON logs with

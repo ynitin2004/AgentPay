@@ -395,6 +395,9 @@ class PurchaseRequestRow:
     request_hash: bytes
     created_at: datetime
     updated_at: datetime
+    expires_at: datetime | None
+    """The reservation's ``expires_at`` for every non-``DENY`` request, ``None`` exactly for
+    ``DENY`` (DATA_MODEL §18.6, AP-7). Set at creation; never updated."""
 
     def __repr__(self) -> str:
         # purpose and description are caller text and stay out of logs.

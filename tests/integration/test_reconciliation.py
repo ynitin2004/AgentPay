@@ -105,7 +105,11 @@ class Ledger:
                     "reason_codes": reasons, "policy_version_id": self.version_id,
                     "policy_snapshot": Jsonb({"limits": []}), "request_hash": b"\x03" * 32,
                     "created_at": NOW, "updated_at": NOW}  # fmt: skip
-        return row | overrides
+        row |= overrides
+        if "expires_at" not in overrides:
+            # From 69a91957fb9a: the reservation's deadline (creation + TTL), none for DENY.
+            row["expires_at"] = None if decision == "DENY" else row["created_at"] + TTL
+        return row
 
     def reservation(self, purchase: Row) -> Row:
         """A HELD reservation row: every reservation is born HELD (ADR-097)."""

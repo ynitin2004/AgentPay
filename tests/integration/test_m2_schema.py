@@ -166,7 +166,12 @@ class World:
                     "reason_codes": ["WITHIN_POLICY"], "policy_version_id": self.version_id,
                     "policy_snapshot": Jsonb({"limits": []}), "request_hash": b"\x03" * 32,
                     "created_at": NOW, "updated_at": NOW}  # fmt: skip
-        return row | overrides
+        row |= overrides
+        if "expires_at" not in overrides:
+            # From 69a91957fb9a every non-DENY request has a deadline and a DENY none
+            # (purchase_requests_expiry_presence, test_m4_schema.py).
+            row["expires_at"] = None if row["decision"] == "DENY" else NOW + timedelta(hours=1)
+        return row
 
     def denied(self, *reasons: str, **overrides: Any) -> Row:
         return self.purchase(status="DENIED", decision="DENY", reason_codes=list(reasons),
@@ -421,13 +426,15 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     ("purchase_requests", "purchase_requests_description_valid", {"description": "bell\x07"}),
     ("purchase_requests", "purchase_requests_description_valid", {"description": NFD_TEXT}),
     ("purchase_requests", "purchase_requests_description_valid", {"description": "key aGp_1"}),
-    # A status or decision outside the lists also breaks purchase_requests_decision_status_m2,
-    # which sorts first; see test_status_and_decision_lists_reject_on_their_own.
-    ("purchase_requests", "purchase_requests_decision_status_m2", {"status": "AUTHORIZED"}),
-    ("purchase_requests", "purchase_requests_decision_status_m2", {"status": "PENDING_APPROVAL"}),
+    # A decision and status that do not belong together. 69a91957fb9a replaced
+    # purchase_requests_decision_status_m2 with the permanent purchase_requests_decision_status
+    # (its own cases are in test_m4_schema.py); these M2 pairs break both. A status outside the
+    # born states is refused earlier, by the trigger: see
+    # test_status_and_decision_lists_reject_on_their_own.
+    ("purchase_requests", "purchase_requests_decision_status", {"status": "PENDING_APPROVAL"}),
     (
         "purchase_requests",
-        "purchase_requests_decision_status_m2",
+        "purchase_requests_decision_status",
         {"decision": "DENY", "status": "APPROVED", "reason_codes": ["MERCHANT_BLOCKED"]},
     ),
     (
@@ -574,10 +581,17 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
         {"created_at": "infinity", "expires_at": "infinity"},
     ),
 ]
-# Reported only once purchase_requests_decision_status_m2 is out of the way (see below).
+# Reported only once purchase_requests_decision_status is out of the way (see below).
 SHADOWED = {"purchase_requests_status_valid", "purchase_requests_decision_valid"}
 # Added to an M2 table by a later revision; its rejection cases live with that revision's tests.
-ADDED_LATER = {"purchase_requests_daily_limit_alone"}  # f86fd9327d90, test_m3_schema.py
+ADDED_LATER = {
+    "purchase_requests_daily_limit_alone",  # f86fd9327d90, test_m3_schema.py
+    # 69a91957fb9a, test_m4_schema.py
+    "purchase_requests_expiry_presence",
+    "purchase_requests_expiry_valid",
+    "purchase_requests_expiry_not_early",
+    "idempotency_records_principal_shape",
+}
 
 
 @pytest.mark.parametrize(
@@ -617,13 +631,18 @@ def test_every_m2_check_constraint_has_a_rejection_case(migrator: psycopg.Connec
 def test_status_and_decision_lists_reject_on_their_own(
     migrator: psycopg.Connection, overrides: dict[str, Any], constraint: str
 ) -> None:
-    # In M2 every value outside these lists also breaks purchase_requests_decision_status_m2,
-    # which PostgreSQL tests first (alphabetical order). M4 replaces that CHECK, and then these
-    # two are the only guard, so prove they work without it. The DDL is rolled back.
+    # Every value outside these lists also breaks purchase_requests_decision_status (M4's
+    # replacement of purchase_requests_decision_status_m2), which PostgreSQL tests first
+    # (alphabetical order), and a status outside the born states is refused even earlier by the
+    # purchase_requests_forbid_reopen trigger (69a91957fb9a). Prove the two lists work without
+    # either. The DDL is rolled back.
     with migrator.transaction(force_rollback=True):
         migrator.execute(
             "ALTER TABLE agentpay.purchase_requests"
-            " DROP CONSTRAINT purchase_requests_decision_status_m2"
+            " DROP CONSTRAINT purchase_requests_decision_status"
+        )
+        migrator.execute(
+            "ALTER TABLE agentpay.purchase_requests DISABLE TRIGGER purchase_requests_forbid_reopen"
         )
         w = _build_world(migrator)
         _insert_rejected(migrator, "purchase_requests", w.purchase(**overrides), constraint)
@@ -635,8 +654,16 @@ NULLABLE: dict[str, set[str]] = {
     "spending_policies": set(),
     "policy_versions": {"valid_until"},
     "policy_limits": set(),
-    "purchase_requests": {"description", "policy_version_id", "policy_snapshot"},
-    "idempotency_records": {"response_status", "response_body"},
+    # expires_at from 69a91957fb9a (NULL exactly for DENY).
+    "purchase_requests": {"description", "policy_version_id", "policy_snapshot", "expires_at"},
+    # From 69a91957fb9a exactly one of agent_id and human_principal_id is set
+    # (idempotency_records_principal_shape, test_m4_schema.py).
+    "idempotency_records": {
+        "response_status",
+        "response_body",
+        "agent_id",
+        "human_principal_id",
+    },
 }
 
 
@@ -671,8 +698,9 @@ def test_every_required_m2_column_rejects_an_explicit_null(
         with pytest.raises(errors.NotNullViolation) as caught, world.conn.transaction():
             _insert(world.conn, str(table), row)
         assert caught.value.diag.column_name == column, (table, column)
-    # 6 + 12 + 6 + 16 + 11 columns in DATA_MODEL §16.3, 6 of them nullable.
-    assert len(required) == 51 - 6
+    # 6 + 12 + 6 + 16 + 11 columns in DATA_MODEL §16.3, 6 of them nullable; 69a91957fb9a adds
+    # two nullable columns and makes idempotency_records.agent_id nullable (§18.3).
+    assert len(required) == 51 + 2 - (6 + 3)
 
 
 # ---- unique constraints ----------------------------------------------------------------------
@@ -822,7 +850,7 @@ def test_an_idempotency_record_must_point_at_a_purchase_by_commit(world: World) 
                        "idempotency_records_resource_fkey")  # fmt: skip
 
 
-def test_the_two_deferred_foreign_keys_are_the_only_deferrable_constraints(
+def test_the_deferred_foreign_keys_are_the_only_deferrable_constraints(
     migrator: psycopg.Connection,
 ) -> None:
     deferrable = migrator.execute(
@@ -832,6 +860,8 @@ def test_the_two_deferred_foreign_keys_are_the_only_deferrable_constraints(
         (SCHEMA,),
     ).fetchall()
     assert deferrable == [
+        # 69a91957fb9a: the claim precedes the approval insert (test_m4_schema.py).
+        ("idempotency_records_approval_fkey", True),
         ("idempotency_records_resource_fkey", True),
         ("spending_policies_current_version_fkey", True),
     ]
@@ -851,7 +881,8 @@ UPDATABLE_COLUMNS: dict[str, set[str]] = {
     "spending_policies": {"current_version", "updated_at"},
     "policy_versions": set(),
     "policy_limits": set(),
-    "purchase_requests": set(),
+    # 69a91957fb9a (DATA_MODEL §18.5), with the transition trigger (test_m4_schema.py).
+    "purchase_requests": {"status", "updated_at"},
     "idempotency_records": {"response_status", "response_body"},
 }
 
@@ -890,8 +921,10 @@ def test_application_role_privileges_are_exactly_data_model_section_16_4(
         ("policy_versions", "valid_until = NULL", "version_id"),
         ("policy_versions", "allowed_merchants = ARRAY['evil']", "version_id"),
         ("policy_limits", "per_transaction_max_minor = 1", None),
-        ("purchase_requests", "status = 'DENIED'", "purchase_id"),
-        ("purchase_requests", "updated_at = updated_at", "purchase_id"),
+        # status and updated_at are granted from 69a91957fb9a; every other column stays
+        # immutable (test_m4_schema.py covers each one).
+        ("purchase_requests", "decision = 'DENY'", "purchase_id"),
+        ("purchase_requests", "expires_at = expires_at", "purchase_id"),
         ("spending_policies", "agent_id = agent_id", "policy_id"),
         ("spending_policies", "created_at = created_at", "policy_id"),
         ("idempotency_records", "request_hash = request_hash", "record_id"),
@@ -956,7 +989,9 @@ def test_application_role_cannot_truncate(world: World, table: str) -> None:
         ("spending_policies", "policy_id", True),
         ("idempotency_records", "record_id", True),
         ("policy_versions", "version_id", False),
-        ("purchase_requests", "purchase_id", False),
+        # The UPDATE (status, updated_at) grant of 69a91957fb9a is what lets approve, deny and
+        # the expiry janitor lock a request (DATA_MODEL §18.5).
+        ("purchase_requests", "purchase_id", True),
     ],
 )
 def test_row_locks_need_an_update_grant(world: World, table: str, key: str, lockable: bool) -> None:
