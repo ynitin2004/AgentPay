@@ -685,9 +685,21 @@ Fixed and now asserted normally:
   directly after a visible character, and are still refused at the start, as the whole name,
   or after whitespace or an invisible character;
   `UQ::test_a_trailing_modifier_is_allowed_only_directly_after_a_visible_character`).
-- Observation QA-M1-O1 (Low, for design): an agent or tenant name may contain a whole
-  `agp_<id>_<secret>`; it is stored and returned as given (the log formatter redacts it). No
-  rule refuses it, unlike correlation IDs (ADR-069) and paths (ADR-072).
+- Observation QA-M1-O1 (Low, for design): an agent or tenant name could contain a whole
+  `agp_<id>_<secret>`. **Closed 2026-12-18 (QA on `8039320`)** by ADR-089: M2-13 (API `422`,
+  NFKC look-alikes included; `tests/integration/test_admin_endpoints_qa.py`,
+  `tests/security/test_credential_shaped_names.py`) and M2-04a's `CHECK`s
+  (`tests/integration/test_m2_schema_qa.py`). Residual QA-M2-13-O1 (Low, for design): an
+  invisible character inside the prefix (U+00AD, U+200D) is still accepted.
+- M2-04a QA (2026-12-18, `8039320` with uncommitted QA tests):
+  `tests/integration/test_m2_schema_qa.py` (121 passed, 2 xfailed) checks §16.3–§16.4 from
+  the DDL: privileges, the M2-only status list, money and currency ranges, tenant-consistent
+  composite FKs, both deferred FKs, the idempotency scope key, the ADR-089 `CHECK`s and an
+  exact catalogue round trip. Defect QA-M2-04a-1 (Low): the merchant-list `CHECK`s accept
+  an element containing `,` (`{"x,y"}` joins to a valid list), contrary to the §16.3 comment;
+  `agentpay.policy` refuses it, so only a writer that bypasses it is exposed (strict xfail
+  `test_the_database_refuses_a_comma_inside_a_merchant_element`).
+  `test_identity_schema_qa.py`'s NOT NULL tests now cover the five §16.3 tables.
 
 ## 5. Rules
 
