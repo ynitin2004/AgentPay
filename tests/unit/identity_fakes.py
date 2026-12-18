@@ -44,6 +44,7 @@ from agentpay.application.repositories import (
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.purchase import Decision, PurchaseStatus
+from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.principals import Role
@@ -701,9 +702,35 @@ class FakeBudgetBuckets:
         )
         return True
 
+    def settle(
+        self,
+        tenant_id: uuid.UUID,
+        agent_id: uuid.UUID,
+        currency: str,
+        budget_period: date,
+        *,
+        amount_minor: int,
+        commit: bool,
+        now: datetime,
+    ) -> bool:
+        row = self._find(tenant_id, agent_id, currency, budget_period)
+        if row is None:
+            return False
+        reserved = row.reserved_minor - amount_minor
+        if reserved < 0:
+            raise AssertionError("budget_buckets_reserved_nonnegative")
+        self._s.budget_buckets[row.id] = dataclasses.replace(
+            row,
+            reserved_minor=reserved,
+            committed_minor=row.committed_minor + (amount_minor if commit else 0),
+            updated_at=max(row.updated_at, now),
+        )
+        return True
+
 
 class FakeSpendingReservations:
-    """Insert, with the uniqueness and FK checks the use case relies on (BR-4, BR-5)."""
+    """Insert, with the uniqueness and FK checks the use case relies on (BR-4, BR-5), and the
+    conditional transition out of ``HELD`` (BR-6, BR-8)."""
 
     def __init__(self, state: IdentityState) -> None:
         self._s = state
@@ -740,7 +767,40 @@ class FakeSpendingReservations:
             raise AssertionError("spending_reservations_bucket_fkey")
         if reservation.expires_at <= reservation.created_at:
             raise AssertionError("spending_reservations_expiry_after_creation")
+        if reservation.status is not ReservationStatus.HELD:
+            raise AssertionError("spending_reservations_created_held")
         self._s.spending_reservations[reservation.id] = reservation
+
+    def close_held(
+        self,
+        tenant_id: uuid.UUID,
+        purchase_request_id: uuid.UUID,
+        *,
+        status: ReservationStatus,
+        now: datetime,
+    ) -> SpendingReservationRow | None:
+        row = self.get(tenant_id, purchase_request_id)
+        if row is None or row.status is not ReservationStatus.HELD:
+            return None
+        if status is ReservationStatus.EXPIRED and row.expires_at > now:
+            return None
+        if status is ReservationStatus.HELD:
+            raise AssertionError("spending_reservations_closed_iff_not_held")
+        closed = dataclasses.replace(row, status=status, closed_at=now)
+        self._s.spending_reservations[row.id] = closed
+        return closed
+
+    def get(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> SpendingReservationRow | None:
+        return next(
+            (
+                r
+                for r in self._s.spending_reservations.values()
+                if r.tenant_id == tenant_id and r.purchase_request_id == purchase_request_id
+            ),
+            None,
+        )
 
 
 class FakeIdempotencyRecords:
