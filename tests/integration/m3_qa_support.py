@@ -82,12 +82,19 @@ class QaAgent:
         currency: str = "INR",
         created_at: datetime,
         decision: str = "AUTHORIZE",
+        expires_at: datetime | None = None,
     ) -> uuid.UUID:
+        """From M4 (DATA_MODEL §18.3) every non-``DENY`` request carries its reservation's
+        deadline. ``expires_at`` defaults to ``NULL`` for a ``DENY`` and to ``created_at`` (the
+        value the M4 backfill gives a request with no reservation) otherwise; ``reservation``
+        passes the reservation's own deadline."""
         status, reasons = {
             "AUTHORIZE": ("APPROVED", ["WITHIN_POLICY"]),
             "REQUIRE_HUMAN_APPROVAL": ("PENDING_APPROVAL", ["AMOUNT_ABOVE_APPROVAL_THRESHOLD"]),
             "DENY": ("DENIED", ["DAILY_LIMIT_EXCEEDED"]),
         }[decision]
+        if decision != "DENY" and expires_at is None:
+            expires_at = created_at
         purchase_id = uuid.uuid4()
         insert(self.conn, "purchase_requests", {
             "id": purchase_id, "tenant_id": self.tenant_id, "agent_id": self.agent_id,
@@ -96,7 +103,7 @@ class QaAgent:
             "decision": decision, "reason_codes": reasons,
             "policy_version_id": self.version_id, "policy_snapshot": Jsonb({"limits": []}),
             "request_hash": b"\x03" * 32, "created_at": created_at,
-            "updated_at": created_at})  # fmt: skip
+            "updated_at": created_at, "expires_at": expires_at})  # fmt: skip
         return purchase_id
 
     def reservation(
@@ -115,7 +122,11 @@ class QaAgent:
         reservation_id = uuid.uuid4()
         with self.conn.transaction():
             purchase_id = self.purchase(
-                amount, currency=currency, created_at=created_at, decision=decision
+                amount,
+                currency=currency,
+                created_at=created_at,
+                decision=decision,
+                expires_at=None if decision == "DENY" else expires_at,
             )
             insert(self.conn, "spending_reservations", {
                 "id": reservation_id, "tenant_id": self.tenant_id, "agent_id": self.agent_id,

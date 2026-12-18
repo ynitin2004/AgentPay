@@ -53,6 +53,8 @@ ALL_TABLES = (
     # DATA_MODEL §17.3 (M3-03)
     "budget_buckets",
     "spending_reservations",
+    # DATA_MODEL §18.3 (M4-03)
+    "approvals",
 )
 EVENT_TABLES = ("audit_events", "security_events")
 
@@ -215,11 +217,20 @@ NULLABLE: dict[str, set[str]] = {
     "spending_policies": set(),
     "policy_versions": {"valid_until"},
     "policy_limits": set(),
-    "purchase_requests": {"description", "policy_version_id", "policy_snapshot"},
-    "idempotency_records": {"response_status", "response_body"},
+    # expires_at from M4 (§18.3): NULL exactly on a DENY.
+    "purchase_requests": {"description", "policy_version_id", "policy_snapshot", "expires_at"},
+    # agent_id NULL and human_principal_id from M4 (§18.3, ADR-106): exactly one principal.
+    "idempotency_records": {"response_status", "response_body", "agent_id", "human_principal_id"},
     # DATA_MODEL §17.3
     "budget_buckets": set(),
     "spending_reservations": {"closed_at"},
+    # DATA_MODEL §18.3: set on an APPROVE only (note on either action).
+    "approvals": {
+        "note",
+        "revalidation_decision",
+        "revalidation_reason_codes",
+        "revalidation_policy_version_id",
+    },
 }
 
 
@@ -299,6 +310,16 @@ def test_every_required_column_rejects_an_explicit_null(
             "expires_at": NOW + timedelta(hours=1),
             "created_at": NOW,
         },
+        "approvals": {
+            "id": _id(),
+            "tenant_id": tenant.tenant_id,
+            "agent_id": _id(),
+            "purchase_request_id": _id(),
+            "approver_id": _id(),
+            "action": "DENY",
+            "outcome": "DENIED",
+            "decided_at": NOW,
+        },
     }
 
     checked = 0
@@ -310,8 +331,9 @@ def test_every_required_column_rejects_an_explicit_null(
         assert caught.value.diag.column_name == column, (table, column)
         checked += 1
     # 57 columns in DATA_MODEL §3, 15 of them nullable; 51 in §16.3, 6 of them nullable;
-    # 21 in §17.3, 1 of them nullable.
-    assert checked == (57 - 15) + (51 - 6) + (21 - 1)
+    # 21 in §17.3, 1 of them nullable. M4 (§18.3): §16.3 tables gain 2 columns, both nullable,
+    # and idempotency_records.agent_id becomes nullable; approvals has 12, 4 of them nullable.
+    assert checked == (57 - 15) + ((51 + 2) - (6 + 3)) + (21 - 1) + (12 - 4)
 
 
 def _valid_m2_rows(tenant: Tenant) -> dict[str, dict[str, Any]]:
