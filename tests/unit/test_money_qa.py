@@ -315,11 +315,6 @@ def test_immutability() -> None:
     assert m == PurchaseAmount(5, "INR")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="DEFECT M2-03-QA-1: Money.__init__ can be re-invoked on an existing instance and "
-    "rewrites the 'immutable' value, changing its hash while it may be a dict/set key.",
-)
 def test_reinvoking_init_cannot_mutate_existing_value() -> None:
     m = Money(5, "INR")
     key_hash = hash(m)
@@ -328,11 +323,6 @@ def test_reinvoking_init_cannot_mutate_existing_value() -> None:
     assert (m.amount_minor, m.currency, hash(m)) == (5, "INR", key_hash)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="DEFECT M2-03-QA-1: Money.__init__ can be re-invoked on an existing instance and "
-    "rewrites the 'immutable' value (hash changes; PurchaseAmount can become zero).",
-)
 def test_reinit_cannot_make_purchase_amount_zero() -> None:
     p = PurchaseAmount(5, "INR")
     with contextlib.suppress(AttributeError, TypeError, MoneyError):
