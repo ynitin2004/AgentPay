@@ -426,17 +426,9 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
     ("purchase_requests", "purchase_requests_description_valid", {"description": "bell\x07"}),
     ("purchase_requests", "purchase_requests_description_valid", {"description": NFD_TEXT}),
     ("purchase_requests", "purchase_requests_description_valid", {"description": "key aGp_1"}),
-    # A decision and status that do not belong together. 69a91957fb9a replaced
-    # purchase_requests_decision_status_m2 with the permanent purchase_requests_decision_status
-    # (its own cases are in test_m4_schema.py); these M2 pairs break both. A status outside the
-    # born states is refused earlier, by the trigger: see
-    # test_status_and_decision_lists_reject_on_their_own.
-    ("purchase_requests", "purchase_requests_decision_status", {"status": "PENDING_APPROVAL"}),
-    (
-        "purchase_requests",
-        "purchase_requests_decision_status",
-        {"decision": "DENY", "status": "APPROVED", "reason_codes": ["MERCHANT_BLOCKED"]},
-    ),
+    # A decision and status that do not belong together are refused on insert by the
+    # purchase_requests_forbid_reopen trigger's creation-pair rule (69a91957fb9a, ADR-111) before
+    # any CHECK: see test_a_mismatched_decision_and_status_are_refused.
     (
         "purchase_requests",
         "purchase_requests_reason_codes_valid",
@@ -581,8 +573,13 @@ CHECK_CASES: list[tuple[str, str, dict[str, Any]]] = [
         {"created_at": "infinity", "expires_at": "infinity"},
     ),
 ]
-# Reported only once purchase_requests_decision_status is out of the way (see below).
-SHADOWED = {"purchase_requests_status_valid", "purchase_requests_decision_valid"}
+# Reported only once the trigger (and, for the lists, purchase_requests_decision_status) is out
+# of the way (see below).
+SHADOWED = {
+    "purchase_requests_status_valid",
+    "purchase_requests_decision_valid",
+    "purchase_requests_decision_status",
+}
 # Added to an M2 table by a later revision; its rejection cases live with that revision's tests.
 ADDED_LATER = {
     "purchase_requests_daily_limit_alone",  # f86fd9327d90, test_m3_schema.py
@@ -646,6 +643,37 @@ def test_status_and_decision_lists_reject_on_their_own(
         )
         w = _build_world(migrator)
         _insert_rejected(migrator, "purchase_requests", w.purchase(**overrides), constraint)
+
+
+MISMATCHED = [
+    {"status": "PENDING_APPROVAL"},
+    {"decision": "DENY", "status": "APPROVED", "reason_codes": ["MERCHANT_BLOCKED"]},
+]
+
+
+@pytest.mark.parametrize("overrides", MISMATCHED)
+def test_a_mismatched_decision_and_status_are_refused(
+    world: World, overrides: dict[str, Any]
+) -> None:
+    # The M2 pairs that do not belong together. On insert the trigger refuses them first, as not
+    # a creation pair (ADR-111).
+    _insert_rejected(world.conn, "purchase_requests", world.purchase(**overrides),
+                     "purchase_requests_created_status")  # fmt: skip
+
+
+@pytest.mark.parametrize("overrides", MISMATCHED)
+def test_a_mismatched_decision_and_status_break_the_check_on_their_own(
+    migrator: psycopg.Connection, overrides: dict[str, Any]
+) -> None:
+    # With the trigger out of the way, the permanent purchase_requests_decision_status (M4's
+    # replacement of purchase_requests_decision_status_m2) still refuses them. Rolled back.
+    with migrator.transaction(force_rollback=True):
+        migrator.execute(
+            "ALTER TABLE agentpay.purchase_requests DISABLE TRIGGER purchase_requests_forbid_reopen"
+        )
+        w = _build_world(migrator)
+        _insert_rejected(migrator, "purchase_requests", w.purchase(**overrides),
+                         "purchase_requests_decision_status")  # fmt: skip
 
 
 # ---- NOT NULL --------------------------------------------------------------------------------

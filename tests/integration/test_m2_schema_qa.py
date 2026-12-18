@@ -425,13 +425,14 @@ def test_the_status_check_lists_exactly_the_m4_states(migrator: psycopg.Connecti
     ],
 )
 def test_status_must_follow_the_decision(world: World, decision: str, status: str) -> None:
-    # M4 purchase_requests_decision_status: DENY is DENIED; AUTHORIZE never pending or denied.
-    # (REQUIRE_HUMAN_APPROVAL may now end APPROVED or DENIED; test_m4_schema_qa.py covers it.)
+    # DENY is DENIED; AUTHORIZE never pending or denied. From ADR-111 the insert trigger refuses
+    # any non-creation pair first (purchase_requests_created_status); the CHECK
+    # purchase_requests_decision_status still backs it (test_m4_schema.py tests it alone).
     row = world.purchase_row(
         world.agents["a1"], decision=decision, status=status, **_DECISION_ROWS[decision]
     )
     caught = _refused(world.conn, errors.CheckViolation, "purchase_requests", row)
-    assert _constraint(caught) == "purchase_requests_decision_status"
+    assert _constraint(caught) == "purchase_requests_created_status"
 
 
 @pytest.mark.parametrize(
