@@ -11,8 +11,9 @@ Sources: plan §7 (API surface), §9 (security), A1–A3, A22; ADR-014, 015, 016
 `STANDARDS.md` §2. M2 adds plan §4 (synchronous request path), §5, §6 (tables, state machines,
 idempotency), §10 and A4, A10–A13, A15; ADR-007, 017, 023, 024, 025, 026, 028, 050, 059, 063, 065.
 Where this document needs a decision that no ADR records, it says so and points to §12 (M1) or
-§14 (M2) open questions instead of deciding. **M2 text marked "pending OQ-M2-n" is the
-recommended contract, not yet an accepted decision.**
+§14 (M2) open questions instead of deciding. **Every M2 open question (OQ-M2-1 to OQ-M2-13)
+was accepted as recommended by the user on 2026-12-18 (ADR-079 to ADR-084); M2 text cites
+the ADR where it used to say "pending".**
 
 ---
 
@@ -155,7 +156,7 @@ evaluation. A body that fails validation never consumes a key.
 | `6499900.0`, `6.4999e6`, `6499900e0` (any fraction or exponent, even when the value is integral) | `422 validation_error` |
 | `true`, `null`, array, object | `422 validation_error` |
 | `0`, negative | `422 validation_error` (ADR-017: positive amounts) |
-| greater than `9007199254740991` (2^53 − 1) | `422 validation_error` (pending OQ-M2-12) |
+| greater than `9007199254740991` (2^53 − 1) | `422 validation_error` (ADR-081) |
 
 Why integers and not strings:
 
@@ -174,7 +175,7 @@ Why integers and not strings:
 `currency` is a JSON string of three ASCII letters. It is accepted in any letter case and
 normalised to upper case before validation, hashing (plan §6) and storage; responses always
 return upper case. Any other shape → `422 validation_error`. Whether a well-formed code is
-supported is a policy outcome, not a validation error (§13.3, pending OQ-M2-3).
+supported is a policy outcome, not a validation error (§13.3, ADR-081).
 
 Every response that carries `amount_minor` also carries its `currency` in the same object.
 
@@ -429,7 +430,7 @@ are rejected. Scopes are case-sensitive.
 | Role / flag | Held | Grants in M1 | Later |
 | --- | --- | --- | --- |
 | `tenant_admin` | Per tenant, server-side | All `/v1/agents...` administration endpoints in §6 | M2: policy endpoints (§6.11–§6.13); read purchase requests (§6.15, §6.16) |
-| `approver` | Per tenant, server-side | Nothing in M1 | M2: read purchase requests (§6.15, §6.16), pending OQ-M2-11. M4: approval queue, approve, deny |
+| `approver` | Per tenant, server-side | Nothing in M1 | M2: read purchase requests (§6.15, §6.16), ADR-083. M4: approval queue, approve, deny |
 
 In M2 no agent scope reaches a policy endpoint: policies are human-only (ADR-035), checked by
 principal type before anything else. `GET /v1/agents/me` stays the only agent endpoint that
@@ -457,7 +458,7 @@ needs no scope.
 - Credential-issuing responses are never stored for replay, because that would store a raw secret.
 - **M2:** the policy `PUT` (§6.11) is a human endpoint, and human idempotency scope is still Q13
   (M4). It does not accept `Idempotency-Key` either (`400 idempotency_not_supported`); its retry
-  safety comes from `base_version` plus the identical-document rule (§6.11, pending OQ-M2-7).
+  safety comes from `base_version` plus the identical-document rule (§6.11, ADR-082).
 
 ### 5.2 Purchase-request creation (M2)
 
@@ -466,12 +467,12 @@ needs no scope.
 
 | Item | Contract |
 | --- | --- |
-| Header | `Idempotency-Key`, exactly once. 1–128 characters from `[A-Za-z0-9._:-]`; must not contain `agp_` in any letter case (same reason as ADR-069: the key is stored, and a credential pasted into the wrong header must not be). Clients should send a fresh UUID per purchase intent. Missing → `400 idempotency_key_required`; anything else wrong → `400 invalid_idempotency_key`. Defaults pending OQ-M2-12. |
+| Header | `Idempotency-Key`, exactly once. 1–128 characters from `[A-Za-z0-9._:-]`; must not contain `agp_` in any letter case (same reason as ADR-069: the key is stored, and a credential pasted into the wrong header must not be). Clients should send a fresh UUID per purchase intent. Missing → `400 idempotency_key_required`; anything else wrong → `400 invalid_idempotency_key`. Values: ADR-084. |
 | Scope | `(tenant_id, agent_id, operation, key)` (ADR-023), with `operation = purchase_request.create`. `tenant_id` and `agent_id` come from the authenticated credential, never the request. The same key from two agents, or two tenants, is two independent keys. Rotating the agent's credential does not change the scope, so a retry with the new credential still replays. |
 | Canonical request hash | SHA-256 over the request body **after** JSON decoding, §1.4 normalisation and §1.7 currency upper-casing, serialised canonically (sorted keys, fixed number and string encoding) (plan §6). Key order, insignificant whitespace and currency case do not change it (M2-06). Headers, the credential and the correlation ID are not part of it. The byte-level definition is owned by `docs/DATA_MODEL.md` (M2-02). |
 | First use | Inside the create transaction, before policy evaluation, the record is inserted. The purchase request, its decision and policy snapshot, the audit row, and the stored response commit together with it (M2-07, ADR-050 lock order: idempotency record → purchase request). |
 | Replay | Same scope, same hash → the **stored original response**: the same status (`201`), the same body byte-for-byte as first returned, the same `Location`, plus header `Idempotency-Replayed: true`. No new purchase request, no policy re-evaluation, no audit row. The body reflects the request as created; current state is read with §6.16. |
-| Conflict | Same scope, different hash → `409 idempotency_key_conflict`. Nothing is created or evaluated; the stored record is unchanged. An audit row `purchase_request.idempotency_conflict` (key hash, not the key; existing request ID) is written in its own transaction (plan §9 "idempotency key reuse with altered payload"), pending OQ-M2-12. |
+| Conflict | Same scope, different hash → `409 idempotency_key_conflict`. Nothing is created or evaluated; the stored record is unchanged. An audit row `purchase_request.idempotency_conflict` (key hash, not the key; existing request ID) is written in its own transaction (plan §9 "idempotency key reuse with altered payload"), ADR-084. |
 | Concurrent first use | Resolved by the database unique constraint on the scope (plan §6), with no application lock. A second request with the same key blocks on the first one's uncommitted insert; when the first commits it gets the replay or the conflict above; when the first rolls back it proceeds as the first use. If the wait exceeds the database lock timeout → `409 idempotency_in_progress` with `Retry-After: 1`, nothing created. Concurrency tests 2 and 3 (plan §10, M2-10) rely on this. |
 | What is stored | Only `201` outcomes of the endpoint, which includes every policy decision (`AUTHORIZE`, `REQUIRE_HUMAN_APPROVAL`, `DENY`). `4xx` and `5xx` outcomes are never stored and do not consume the key: an authentication, authorization, validation or server failure can be retried with the same key. The stored body contains no secret (the endpoint returns none). |
 | Retention | 24 hours from the first use (ADR-024). A record older than that is treated as absent **whether or not the janitor (M2-11) has deleted it yet**: the key is then a new operation and creates a new purchase request. No business uniqueness constraint replaces the key for purchase requests (two identical purchases are legitimate), so a retry after 24 hours is a new purchase. In M3 that new purchase is also checked against the daily budget. |
@@ -705,7 +706,7 @@ Errors: `401` (R1–R11), `403` (R13), `503`.
 | --- | --- |
 | Identity | Human `tenant_admin` of the agent's tenant. Agent → `403 principal_type_not_allowed` (ADR-035: agents never administer policy). Approver-only human → `403 insufficient_role`. |
 | Semantics | Every successful `PUT` with a changed document creates a **new immutable version** (ADR-026); nothing is ever updated in place. The body is the whole policy document (§13.1) plus `base_version`; there is no partial update. `PUT` is the plan's verb; the "replace the agent's policy" meaning holds, and the identical-document rule below makes a repeated `PUT` idempotent in effect. |
-| Idempotency | `Idempotency-Key` not accepted (§5.1). Retry safety, pending OQ-M2-7: (1) if the submitted document's canonical content equals the current version's, return `200` with the current version, create nothing, write no audit row, whatever `base_version` says (so a retry after a lost `201` is recognised); (2) otherwise `base_version` must equal the current version number, or be `null` when the agent has none, else `409 policy_version_conflict` with `current_version`. |
+| Idempotency | `Idempotency-Key` not accepted (§5.1). Retry safety (ADR-082): (1) if the submitted document's canonical content equals the current version's, return `200` with the current version, create nothing, write no audit row, whatever `base_version` says (so a retry after a lost `201` is recognised); (2) otherwise `base_version` must equal the current version number, or be `null` when the agent has none, else `409 policy_version_conflict` with `current_version`. |
 | Preconditions | Agent exists in the caller's tenant (else `404 not_found`, §3.6); agent not `REVOKED` (else `409 agent_revoked`). `ACTIVE` and `SUSPENDED` agents may get new versions. |
 | State effect | One transaction, serialised per agent on the agent's policy row: if the agent has no policy, its policy is created; a version `current + 1` (first = 1) is inserted with the document, its content hash, `created_by` = the human principal, `effective_at` = commit time; the policy's current version moves to it. Purchase requests already created keep the version they were judged against (ADR-026); re-evaluation of pending ones is M4 (ADR-027). Audit `policy.version_created` (agent ID, version, version ID, content hash; actor = human). |
 | Never settable | `tenant_id`, `agent_id` (from the path only), `policy_id`, `policy_version_id`, `version`, `effective_at`, `created_by`, `created_at`, `content_hash`, `status` → `422 forbidden_field`. |
@@ -726,7 +727,7 @@ the **PolicyVersion representation**, `Location: /v1/agents/{agent_id}/policies/
 | `agent_id` | UUID | |
 | `version` | integer | 1, 2, 3, ... per agent, no gaps |
 | `limits`, `allowed_merchants`, `blocked_merchants`, `valid_until` | §13.1 | As stored, currencies upper case |
-| `effective_at` | timestamp | Server-set to creation (pending OQ-M2-6) |
+| `effective_at` | timestamp | Server-set to creation (ADR-082) |
 | `is_expired` | boolean | `now >= valid_until`, computed at read time |
 | `created_by` | object | `{"actor_type": "human", "actor_id": "<human principal UUID>"}` |
 | `created_at` | timestamp | |
@@ -763,7 +764,7 @@ Errors: `401`, `403` (R12, R14), `404`, `409 agent_revoked`, `409 policy_version
 
 | Item | Contract |
 | --- | --- |
-| Identity | Human `tenant_admin` (pending OQ-M2-11 for approvers). Agent → `403 principal_type_not_allowed`. |
+| Identity | Human `tenant_admin` only; approvers get `403 insufficient_role` in M2 (ADR-083). Agent → `403 principal_type_not_allowed`. |
 | Response `200` | PolicyVersion representation (§6.11) of the highest version. An expired current version is still returned, with `is_expired: true`; it is still "current" (purchase requests against it are denied `POLICY_EXPIRED`). |
 | `404` | `not_found` for an unknown, other-tenant, or non-UUID `agent_id` (§3.6); `policy_not_found` for an agent of the caller's tenant with no version yet. A revoked agent's policy is still readable. |
 | State effect | None. |
@@ -789,7 +790,7 @@ Errors: `400 invalid_cursor`, `401`, `403`, `404`, `422`, `503`.
 | Identity | Agent credential with scope `purchase:create`. Human → `403 principal_type_not_allowed`. Missing scope → `403 insufficient_scope` (`required_scopes: ["purchase:create"]`), the M2 HTTP wrong-scope test of ADR-059 (6). Tenant and agent come from the credential (ADR-014). |
 | What it is | A **proposal**. The body may come from an LLM through the trusted tool adapter (plan §8) and is untrusted input. The decision is made only by the deterministic evaluator (§13) against the agent's current policy version; nothing in the body can influence which policy applies, the decision, or the status. |
 | Idempotency | `Idempotency-Key` **required** (§5.2). |
-| State effect | One transaction (M2-07): idempotency record; agent and credential re-check (pending OQ-M2-10); load the agent's current policy version; evaluate (§13.2–§13.4); insert the purchase request with its decision, reason codes, policy version ID and policy snapshot (ADR-026); audit `purchase_request.created` (actor = agent; decision, reason codes, policy version ID; never the description); store the response; commit. Purchase-request state: `— → DENIED` (terminal), `— → PENDING_APPROVAL`, or `— → APPROVED` (pending OQ-M2-1) per §7.4. **No budget is checked or reserved in M2** (M3), no approval record is created (M4), no grant is issued (M5), no outbox event is written (M6). |
+| State effect | One transaction (M2-07): idempotency record; agent and credential re-check (ADR-083); load the agent's current policy version; evaluate (§13.2–§13.4); insert the purchase request with its decision, reason codes, policy version ID and policy snapshot (ADR-026); audit `purchase_request.created` (actor = agent; decision, reason codes, policy version ID; never the description); store the response; commit. Purchase-request state: `— → DENIED` (terminal), `— → PENDING_APPROVAL`, or `— → APPROVED` (ADR-079) per §7.4. **No budget is checked or reserved in M2** (M3), no approval record is created (M4), no grant is issued (M5), no outbox event is written (M6). |
 | Never settable | `tenant_id`, `agent_id`, `request_id`, `id`, `status`, `decision`, `reason_codes`, `policy_id`, `policy_version_id`, `policy_version`, `policy_snapshot`, `request_hash`, `idempotency_key`, `expires_at`, `created_at`, `updated_at` → `422 forbidden_field` (audited, R18). |
 
 Request:
@@ -799,7 +800,7 @@ Request:
 | `merchant_id` | string | yes | 1–64 characters, `^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$` (lower-case synthetic slug, for example `merchant-flipkart-demo`). Not checked against a registry (none exists, Q10); the policy allow-list is the check (§13.3) |
 | `amount_minor` | integer | yes | §1.7: JSON integer, 1 to 2^53 − 1 |
 | `currency` | string | yes | §1.7: three ASCII letters, any case, normalised to upper case |
-| `purpose` | string | yes | 1–200 code points, §1.4 string rules. Free text shown to humans; not evaluated by policy in M2 (pending OQ-M2-5) |
+| `purpose` | string | yes | 1–200 code points, §1.4 string rules. Free text shown to humans; not evaluated by policy in M2 (ADR-082) |
 | `description` | string | no | 0–1,000 code points, §1.4 string rules (no control characters, so no newlines). Stored and returned as data, never interpreted (prompt-injection content is inert here) |
 
 Response `201`, `Location: /v1/purchase-requests/{request_id}`: the **PurchaseRequest
@@ -814,7 +815,7 @@ the request exists, has an ID, and is auditable whatever the outcome.
 | `status` | string | §7.4. In M2 one of `DENIED`, `PENDING_APPROVAL`, `APPROVED` |
 | `decision` | string | `AUTHORIZE` \| `REQUIRE_HUMAN_APPROVAL` \| `DENY` (plan §5) |
 | `reason_codes` | array of string | At least one; catalogue order (§13.4). Clients must tolerate codes added later |
-| `policy_version_id` | UUID or `null` | The version judged against; `null` only with `POLICY_NOT_CONFIGURED` (pending OQ-M2-8) |
+| `policy_version_id` | UUID or `null` | The version judged against; `null` only with `POLICY_NOT_CONFIGURED` (ADR-080) |
 | `policy_version` | integer or `null` | Its version number, for display |
 | `created_at`, `updated_at` | timestamp | |
 
@@ -843,11 +844,11 @@ fields (reservation M3, approval and `expires_at` M4, grant and execution M5); a
 }
 ```
 
-Examples against the §6.11 policy (thresholds pending OQ-M2-2): `2000000` INR at an allowed
+Examples against the §6.11 policy (boundaries per ADR-080): `2000000` INR at an allowed
 merchant → `201`, `AUTHORIZE`, `["WITHIN_POLICY"]`, status `APPROVED`; `9000000` → `DENY`,
 `["AMOUNT_EXCEEDS_TRANSACTION_MAX"]`, status `DENIED`; `merchant-unknown-demo` with `"usd"` →
 `DENY`, `["CURRENCY_NOT_ALLOWED", "MERCHANT_NOT_ALLOWED"]` (USD supported by the platform,
-pending OQ-M2-3, but not in the policy).
+ADR-081, but not in the policy).
 
 Errors: `400 idempotency_key_required`, `400 invalid_idempotency_key`, `401` (R1–R11),
 `403` (R13, R16), `409 idempotency_key_conflict`, `409 idempotency_in_progress`, `413`, `415`,
@@ -858,8 +859,8 @@ consumed), `503 authentication_unavailable`.
 
 | Item | Contract |
 | --- | --- |
-| Identity | Agent with `purchase:read`: **only its own requests** (the agent filter is applied from the credential, not chosen). Human `tenant_admin` or `approver` (pending OQ-M2-11): every request in its tenant. Missing scope → `403 insufficient_scope`; human with neither role → `403 insufficient_role`. |
-| Query | `status` (optional, a §7.4 state), `decision` (optional, a plan §5 decision), `agent_id` (optional UUID, **humans only**, pending OQ-M2-11; an agent sending it → `422 forbidden_field`; an ID that is not an agent of the caller's tenant returns an empty page, never a `404`, so the filter is not an existence oracle), `limit`, `cursor` (§1.5, ADR-065). Unknown values of `status` or `decision` → `422 validation_error`. |
+| Identity | Agent with `purchase:read`: **only its own requests** (the agent filter is applied from the credential, not chosen). Human `tenant_admin` or `approver` (ADR-083): every request in its tenant. Missing scope → `403 insufficient_scope`; human with neither role → `403 insufficient_role`. |
+| Query | `status` (optional, a §7.4 state), `decision` (optional, a plan §5 decision), `agent_id` (optional UUID, **humans only**, ADR-083; an agent sending it → `422 forbidden_field`; an ID that is not an agent of the caller's tenant returns an empty page, never a `404`, so the filter is not an existence oracle), `limit`, `cursor` (§1.5, ADR-065). Unknown values of `status` or `decision` → `422 validation_error`. |
 | Ordering | `created_at` descending, then `request_id` descending. |
 | Response `200` | `{"data": [PurchaseRequest, ...], "next_cursor": ...}` (§6.14 representation). Tenant scope is always from the principal (§1.5). |
 | State effect | None. |
@@ -920,15 +921,15 @@ request after creation in M2.
 | --- | --- | --- | --- |
 | `DENY` | `DENIED` | yes | — |
 | `REQUIRE_HUMAN_APPROVAL` | `PENDING_APPROVAL` | no; leaves via approve, deny or expiry in M4 | — |
-| `AUTHORIZE` | `APPROVED` | no; leaves via grant issuance in M5 | OQ-M2-1 (Q4) |
+| `AUTHORIZE` | `APPROVED` | no; leaves via grant issuance in M5 | ADR-079 (Q4) |
 
-- **No request reaches `AUTHORIZED` in M2.** Under OQ-M2-1, `AUTHORIZED` means "a one-time
+- **No request reaches `AUTHORIZED` in M2.** Under ADR-079, `AUTHORIZED` means "a one-time
   grant has been issued" and only grant issuance (M5) sets it. `EXECUTING`, `SUCCEEDED`,
   `FAILED`, `EXPIRED`, `CANCELLED` are also unreachable in M2.
 - An M2 `AUTHORIZE` has **not** been checked against the daily budget, because that step
   (plan §5 step 5) arrives in M3. M2 records the decision so the M2 gate can be met; it does not
-  make the request executable. See OQ-M2-13 for keeping M2-era requests from ever executing.
-- `CANCELLED` has no trigger: no cancel endpoint exists (Q9, OQ-M2-4).
+  make the request executable. See ADR-079 (3) for keeping M2-era requests from ever executing.
+- `CANCELLED` has no trigger: no cancel endpoint exists (Q9; deferred to M4-01 by ADR-079).
 - Terminal states are never reopened (ADR-025); `DENIED` is terminal from M2.
 
 ### 7.5 Policy version (M2; ADR-026)
@@ -971,7 +972,7 @@ cannot carry one either: §1.2, ADR-069).
 | reason per §3.5 | `security_events` (+ counter metric) | R1–R5, R9, R10; R13–R15 and R18 when the human has no tenant |
 | `policy.version_created` | `audit_events` | §6.11 `201` only (not the identical-document `200`) |
 | `purchase_request.created` | `audit_events` | §6.14 first use only (not on replay); actor = agent; records decision, reason codes, policy version ID, amount and currency; never `description` |
-| `purchase_request.idempotency_conflict` | `audit_events` | §5.2 `409 idempotency_key_conflict`, own transaction; a hash of the key, never the key (pending OQ-M2-12) |
+| `purchase_request.idempotency_conflict` | `audit_events` | §5.2 `409 idempotency_key_conflict`, own transaction; a hash of the key, never the key (ADR-084) |
 
 M2 rejections (R12–R18) on the new endpoints are recorded exactly as in §3.5. A replay
 (§5.2) writes no audit row.
@@ -1069,7 +1070,7 @@ All eight are answered by ADR-059 (1)–(8) (accepted 2026-12-17); the table is 
 
 Notes for later design tasks (not decided here): from M2, mutating agent use cases should
 decide whether to re-check the credential inside their transaction to close the window between
-authentication and commit (M2-01, now OQ-M2-10); human idempotency scope remains Q13 (M4).
+authentication and commit (M2-01; decided for purchase creation by ADR-083); human idempotency scope remains Q13 (M4).
 
 ---
 
@@ -1083,30 +1084,29 @@ omitting a defaulted field and sending its default are the same document.
 
 | Field | Type | Required | Rule |
 | --- | --- | --- | --- |
-| `limits` | array of objects | yes | 1 entry per allowed currency, at most one per currency. The set of currencies here **is** the policy's allowed-currency list (plan §5 "allowed currencies"); a separate list is not accepted, so a currency can never be allowed without limits. Pending OQ-M2-5 |
-| `limits[].currency` | string | yes | §1.7; must be platform-supported, else `422 validation_error` (admin input, not a decision; pending OQ-M2-3) |
+| `limits` | array of objects | yes | 1 entry per allowed currency, at most one per currency. The set of currencies here **is** the policy's allowed-currency list (plan §5 "allowed currencies"); a separate list is not accepted, so a currency can never be allowed without limits. ADR-082 |
+| `limits[].currency` | string | yes | §1.7; must be platform-supported, else `422 validation_error` (admin input, not a decision; ADR-081) |
 | `limits[].per_transaction_max_minor` | integer | yes | §1.7, ≥ 1 |
 | `limits[].approval_threshold_minor` | integer | yes | §1.7 integer, `0 ≤ threshold ≤ per_transaction_max_minor`, else `422`. `0` = every request needs approval; equal to the maximum = none does |
 | `limits[].daily_limit_minor` | integer | yes | §1.7, ≥ 1. Stored and versioned in M2, **enforced from M3** (plan §5 step 5; mid-day changes are Q12) |
 | `allowed_merchants` | array of string | yes | 1–100 unique merchant IDs (§6.14 pattern). Deny by default: a merchant not listed is never allowed |
-| `blocked_merchants` | array of string | no, default `[]` | 0–100 unique merchant IDs; an ID in both lists → `422`. Pending OQ-M2-5 |
+| `blocked_merchants` | array of string | no, default `[]` | 0–100 unique merchant IDs; an ID in both lists → `422`. ADR-082 |
 | `valid_until` | timestamp or `null` | no, default `null` | Policy expiry (plan §5 "activation and expiry", A15 "expired policy"). If set, must be later than the request time, else `422`. `null` = no expiry |
 
-Not in the M2 document (pending OQ-M2-5): merchant categories, purpose restrictions, request or
+Not in the M2 document (ADR-082): merchant categories, purpose restrictions, request or
 approval expiry durations, and agent scopes (scopes stay on the credential, ADR-015, and are
-enforced at authentication, plan §5 step 1). Activation is the version's creation (pending
-OQ-M2-6).
+enforced at authentication, plan §5 step 1). Activation is the version's creation (ADR-082).
 
 ### 13.2 Evaluation inputs
 
 The evaluator is a pure function in `domain` (M2-05): no I/O, same inputs → same output. Inputs:
 
 - the request after validation and normalisation (§6.14, §1.7);
-- the agent's status, read inside the create transaction (pending OQ-M2-10);
+- the agent's status, read inside the create transaction (ADR-083);
 - the agent's current policy version, read inside the create transaction. A concurrent §6.11
   commit lands either before or after that read; whichever version was read is the one recorded
   (`policy_version_id` and snapshot), so the record always says what was actually applied;
-- the platform's supported-currency set (pending OQ-M2-3);
+- the platform's supported-currency set (ADR-081);
 - one evaluation instant, taken once per request, for every time comparison.
 
 If any input cannot be loaded, no decision is made: the transaction rolls back and the caller
@@ -1122,9 +1122,9 @@ it is not a pass.
 | # | Plan §5 step | Check | Reason code | Kind | Skips |
 | --- | --- | --- | --- | --- | --- |
 | 1 | 1, 3 | Agent status is `SUSPENDED` (ADR-059 (4)) | `AGENT_SUSPENDED` | hard | — |
-| 2 | 3 | Agent has no policy version (pending OQ-M2-8) | `POLICY_NOT_CONFIGURED` | hard | 3, 5–8 |
+| 2 | 3 | Agent has no policy version (ADR-080) | `POLICY_NOT_CONFIGURED` | hard | 3, 5–8 |
 | 3 | 3 | Evaluation instant ≥ `valid_until` | `POLICY_EXPIRED` | hard | 5–8 |
-| 4 | 2, 3 | Currency not in the platform-supported set (pending OQ-M2-3) | `CURRENCY_NOT_SUPPORTED` | hard | 5, 8 |
+| 4 | 2, 3 | Currency not in the platform-supported set (ADR-081) | `CURRENCY_NOT_SUPPORTED` | hard | 5, 8 |
 | 5 | 3 | Currency has no entry in `limits` | `CURRENCY_NOT_ALLOWED` | hard | 8 |
 | 6 | 3 | Merchant in `blocked_merchants` | `MERCHANT_BLOCKED` | hard | 7 |
 | 7 | 3 | Merchant not in `allowed_merchants` | `MERCHANT_NOT_ALLOWED` | hard | — |
@@ -1133,7 +1133,7 @@ it is not a pass.
 | 9 | 6 | `amount_minor > approval_threshold_minor` for that currency, only when no hard code was produced | `AMOUNT_ABOVE_APPROVAL_THRESHOLD` | approval | — |
 | 10 | — | None of the above | `WITHIN_POLICY` | none | — |
 
-All applicable hard checks run, and every hard code found is returned (pending OQ-M2-9).
+All applicable hard checks run, and every hard code found is returned (ADR-080).
 
 ### 13.4 Decision rule and reason-code catalogue
 
@@ -1141,9 +1141,9 @@ All applicable hard checks run, and every hard code found is returned (pending O
 | --- | --- | --- | --- |
 | At least one hard code | `DENY` | Every hard code found, in the §13.3 order. Never includes `AMOUNT_ABOVE_APPROVAL_THRESHOLD`: a hard deny cannot be approved (ADR-028), so the response must not suggest that approval could help | `DENIED` |
 | No hard code, check 9 true | `REQUIRE_HUMAN_APPROVAL` | `["AMOUNT_ABOVE_APPROVAL_THRESHOLD"]` | `PENDING_APPROVAL` |
-| Otherwise | `AUTHORIZE` | `["WITHIN_POLICY"]` | `APPROVED` (pending OQ-M2-1) |
+| Otherwise | `AUTHORIZE` | `["WITHIN_POLICY"]` | `APPROVED` (ADR-079) |
 
-**Boundaries (pending OQ-M2-2):** the per-transaction maximum is inclusive (`amount = max` is
+**Boundaries (ADR-080):** the per-transaction maximum is inclusive (`amount = max` is
 allowed; `max + 1` is `AMOUNT_EXCEEDS_TRANSACTION_MAX`); the approval threshold is exceeded only
 strictly (`amount = threshold` is `AUTHORIZE`; `threshold + 1` needs approval). M2-09 tests
 `max − 1`, `max`, `max + 1`, `threshold − 1`, `threshold`, `threshold + 1`, threshold `0`, and
@@ -1157,23 +1157,24 @@ lists), so they reveal which rule applied, not where its limit is.
 
 ---
 
-## 14. Open questions for M2 (need a decision; not decided here)
+## 14. Open questions for M2 (all accepted 2026-12-18)
 
-Each row gives the recommendation the spec text above already follows where it says "pending".
-Q-numbers are the existing `DECISIONS.md` open questions marked "Needed by M2".
+The user accepted every recommendation below as written on 2026-12-18. Each row names the ADR
+that records it; the spec text above follows it. Q-numbers are the `DECISIONS.md` open
+questions marked "Needed by M2" (Q4, Q5, Q11 answered; Q9 deferred to M4-01).
 
 | ID | Question | Recommendation |
 | --- | --- | --- |
-| OQ-M2-1 (Q4, G8) | Which status does an `AUTHORIZE` decision produce: `APPROVED` or `AUTHORIZED`? Plan §6 lists both, §5 names the decision `AUTHORIZE`, §4 returns "approved". | `AUTHORIZE` → `APPROVED`; a human approval (M4) also → `APPROVED`; `AUTHORIZED` is set only by grant issuance (M5). Then `APPROVED` means "eligible for a grant" whoever made it so, and M2-07's "no request can reach `AUTHORIZED` ... since grants arrive in M5" holds by construction. |
-| OQ-M2-2 (Q5) | Are the maximum and the threshold inclusive? | Maximum inclusive (`amount ≤ max` allowed), threshold strict (`amount > threshold` needs approval). Matches the user's "do not spend more than ₹80,000 without asking" (₹80,000 itself needs no asking) and plan §6's `≤ limit` budget check. |
-| OQ-M2-3 (Q11) | Which currencies are supported, where is the list, and is an unsupported currency a `422` or a `DENY`? | A constant set in `domain`, `{INR, USD}`: INR for the demo, USD so per-currency separation (ADR-018) is testable; a change is a reviewed code change, not a runtime setting. Ill-formed code → `422`; well-formed but unsupported → persisted `DENY CURRENCY_NOT_SUPPORTED` (A15 lists "unsupported currency" as a hard denial, and an auditable record of what the LLM proposed is useful). In a policy document an unsupported currency is `422`. |
-| OQ-M2-4 (Q9) | `CANCELLED` exists but no cancel endpoint. Who cancels? | Nothing in M2 (no reservation exists to release). Decide in M4-01 with approvals and expiry, when cancellation first has an effect; `CANCELLED` stays unreachable until then. |
-| OQ-M2-5 | Plan §5 policy content vs the M2 document: per-currency limits, merchant categories, purpose restrictions, expiry durations, scopes, blocked vs allowed lists. | (a) `limits` array keyed by currency instead of the example's single `currency` + `allowed_currencies` (plan §5 says limits are currency-specific). (b) Merchant IDs only; categories need a merchant registry (Q10, M8). (c) Purpose restrictions deferred: `purpose` is free text, which cannot be matched deterministically, and an LLM would pick any code offered. (d) Request/approval expiry durations deferred to M3/M4 with G11/Q12, so M2 requests have no `expires_at`. (e) Scopes stay on the credential only. (f) Allow-list required (deny by default), block-list optional, overlap rejected. |
-| OQ-M2-6 | "Activation": may a version become effective in the future? | No scheduled versions in M2: `effective_at` is the creation time, server-set. The alternative (current = newest version already in effect) needs a second notion of "current" and a race between scheduling and evaluation for no M2 test. |
-| OQ-M2-7 | Plan §7 uses `PUT` to create versions, and human idempotency is open (Q13). How is a policy `PUT` made retry-safe? | `base_version` optimistic concurrency (same pattern as rotation's `replaces_credential_id`, ADR-059 (3)), plus "identical document to current → `200`, nothing created". No `Idempotency-Key` until Q13. |
-| OQ-M2-8 | An agent with no policy creates a purchase request: persisted `DENY` or a `409` with nothing stored? | Persisted `DENY POLICY_NOT_CONFIGURED` with `policy_version_id = null`: fail closed, auditable, and the agent gets a stable request ID to report. Needs `policy_version_id` nullable only in that case (a CHECK in M2-02). |
-| OQ-M2-9 | Return the first hard reason or all of them? | All applicable, in catalogue order, with dependent checks skipped (§13.3). More useful to the human reading a denial and still deterministic. |
-| OQ-M2-10 (DATA_MODEL DM-3) | Re-check the credential and agent inside the create transaction? Authentication commits before it, so a rotation, revocation or suspension can land in between. | Yes. Take the identity locks first (ADR-063): read the agent row `FOR SHARE` and the credential row; credential no longer active → roll back, `401 credential_revoked`/`credential_expired`; agent suspended → `AGENT_SUSPENDED` from that read. Serialises purchase creation with rotate, revoke and suspend for one agent only. |
-| OQ-M2-11 | Read access: may approvers read purchase requests in M2? May humans filter by `agent_id`, against §1.4's M1 rule? Is the policy snapshot returned? Who reads policies? | Approvers and tenant admins read all of their tenant's requests (PRD §4 gives approvers purchase detail). Allow `agent_id` as a filter for humans only (the console needs it, M7); keep it `forbidden_field` for agents. Do not return the snapshot (structuring risk); humans see versions via §6.12/§6.13. Policies stay `tenant_admin`-only in M2; approver policy read is decided in M4. |
-| OQ-M2-12 | Values this spec sets without an ADR. | Accept as spec values: `amount_minor` 1 to 2^53 − 1; `Idempotency-Key` 1–128 of `[A-Za-z0-9._:-]`, no `agp_`; merchant ID slug 1–64; `purpose` 1–200; `description` 0–1,000; ≤ 100 merchants per list; `Idempotency-Replayed: true` header; `409 idempotency_in_progress` + `Retry-After: 1` on lock-wait timeout; audit of idempotency conflicts with a key hash. |
-| OQ-M2-13 | M2 `APPROVED` requests skipped the budget check (M3) and have no reservation. What stops one executing later? | Record in M5-01 that grant issuance requires a `HELD` reservation for the request (ADR-020/021/029). A pre-M3 request has none, so it can never get a grant; no migration or backfill is needed. |
+| OQ-M2-1 (Q4, G8). **Accepted: ADR-079** | Which status does an `AUTHORIZE` decision produce: `APPROVED` or `AUTHORIZED`? Plan §6 lists both, §5 names the decision `AUTHORIZE`, §4 returns "approved". | `AUTHORIZE` → `APPROVED`; a human approval (M4) also → `APPROVED`; `AUTHORIZED` is set only by grant issuance (M5). Then `APPROVED` means "eligible for a grant" whoever made it so, and M2-07's "no request can reach `AUTHORIZED` ... since grants arrive in M5" holds by construction. |
+| OQ-M2-2 (Q5). **Accepted: ADR-080** | Are the maximum and the threshold inclusive? | Maximum inclusive (`amount ≤ max` allowed), threshold strict (`amount > threshold` needs approval). Matches the user's "do not spend more than ₹80,000 without asking" (₹80,000 itself needs no asking) and plan §6's `≤ limit` budget check. |
+| OQ-M2-3 (Q11). **Accepted: ADR-081** | Which currencies are supported, where is the list, and is an unsupported currency a `422` or a `DENY`? | A constant set in `domain`, `{INR, USD}`: INR for the demo, USD so per-currency separation (ADR-018) is testable; a change is a reviewed code change, not a runtime setting. Ill-formed code → `422`; well-formed but unsupported → persisted `DENY CURRENCY_NOT_SUPPORTED` (A15 lists "unsupported currency" as a hard denial, and an auditable record of what the LLM proposed is useful). In a policy document an unsupported currency is `422`. |
+| OQ-M2-4 (Q9). **Accepted: ADR-079** | `CANCELLED` exists but no cancel endpoint. Who cancels? | Nothing in M2 (no reservation exists to release). Decide in M4-01 with approvals and expiry, when cancellation first has an effect; `CANCELLED` stays unreachable until then. |
+| OQ-M2-5. **Accepted: ADR-082** | Plan §5 policy content vs the M2 document: per-currency limits, merchant categories, purpose restrictions, expiry durations, scopes, blocked vs allowed lists. | (a) `limits` array keyed by currency instead of the example's single `currency` + `allowed_currencies` (plan §5 says limits are currency-specific). (b) Merchant IDs only; categories need a merchant registry (Q10, M8). (c) Purpose restrictions deferred: `purpose` is free text, which cannot be matched deterministically, and an LLM would pick any code offered. (d) Request/approval expiry durations deferred to M3/M4 with G11/Q12, so M2 requests have no `expires_at`. (e) Scopes stay on the credential only. (f) Allow-list required (deny by default), block-list optional, overlap rejected. |
+| OQ-M2-6. **Accepted: ADR-082** | "Activation": may a version become effective in the future? | No scheduled versions in M2: `effective_at` is the creation time, server-set. The alternative (current = newest version already in effect) needs a second notion of "current" and a race between scheduling and evaluation for no M2 test. |
+| OQ-M2-7. **Accepted: ADR-082** | Plan §7 uses `PUT` to create versions, and human idempotency is open (Q13). How is a policy `PUT` made retry-safe? | `base_version` optimistic concurrency (same pattern as rotation's `replaces_credential_id`, ADR-059 (3)), plus "identical document to current → `200`, nothing created". No `Idempotency-Key` until Q13. |
+| OQ-M2-8. **Accepted: ADR-080** | An agent with no policy creates a purchase request: persisted `DENY` or a `409` with nothing stored? | Persisted `DENY POLICY_NOT_CONFIGURED` with `policy_version_id = null`: fail closed, auditable, and the agent gets a stable request ID to report. Needs `policy_version_id` nullable only in that case (a CHECK in M2-02). |
+| OQ-M2-9. **Accepted: ADR-080** | Return the first hard reason or all of them? | All applicable, in catalogue order, with dependent checks skipped (§13.3). More useful to the human reading a denial and still deterministic. |
+| OQ-M2-10 (DATA_MODEL DM-3). **Accepted: ADR-083** | Re-check the credential and agent inside the create transaction? Authentication commits before it, so a rotation, revocation or suspension can land in between. | Yes. Take the identity locks first (ADR-063): read the agent row `FOR SHARE` and the credential row; credential no longer active → roll back, `401 credential_revoked`/`credential_expired`; agent suspended → `AGENT_SUSPENDED` from that read. Serialises purchase creation with rotate, revoke and suspend for one agent only. |
+| OQ-M2-11. **Accepted: ADR-083** | Read access: may approvers read purchase requests in M2? May humans filter by `agent_id`, against §1.4's M1 rule? Is the policy snapshot returned? Who reads policies? | Approvers and tenant admins read all of their tenant's requests (PRD §4 gives approvers purchase detail). Allow `agent_id` as a filter for humans only (the console needs it, M7); keep it `forbidden_field` for agents. Do not return the snapshot (structuring risk); humans see versions via §6.12/§6.13. Policies stay `tenant_admin`-only in M2; approver policy read is decided in M4. |
+| OQ-M2-12. **Accepted: ADR-084** | Values this spec sets without an ADR. | Accept as spec values: `amount_minor` 1 to 2^53 − 1; `Idempotency-Key` 1–128 of `[A-Za-z0-9._:-]`, no `agp_`; merchant ID slug 1–64; `purpose` 1–200; `description` 0–1,000; ≤ 100 merchants per list; `Idempotency-Replayed: true` header; `409 idempotency_in_progress` + `Retry-After: 1` on lock-wait timeout; audit of idempotency conflicts with a key hash. |
+| OQ-M2-13. **Accepted: ADR-079** | M2 `APPROVED` requests skipped the budget check (M3) and have no reservation. What stops one executing later? | Record in M5-01 that grant issuance requires a `HELD` reservation for the request (ADR-020/021/029). A pre-M3 request has none, so it can never get a grant; no migration or backfill is needed. |

@@ -221,7 +221,9 @@ ADR numbers refer to `DECISIONS.md`.
     passes (developer re-run of that file: 33 passed).
   Open:
   - Observation QA-M1-O1 (Low, for design): agent and tenant names may hold a whole
-    `agp_<id>_<secret>`, stored and returned as given (logs redact it).
+    `agp_<id>_<secret>`, stored and returned as given (logs redact it). **Decided 2026-12-18 by
+    ADR-089 (architect, delegated by user): refuse `agp_` in any case in names, `purpose` and
+    `description` (`422`, plus DB `CHECK`s). Open until M2-13 and M2-04a land.**
 - M1-16 QA (2026-12-17, uncommitted tree on `4fd0797`), human JWT verification beneath HTTP.
   No defect found. Carry-overs for the wiring after M1-05:
   - `human_token_verifier_from_settings` refuses a hosted start with no key. Wired (dev,

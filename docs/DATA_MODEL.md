@@ -11,10 +11,16 @@ a Proposed ADR is marked with its number; if the user rejects one, this document
 M1-03 starts. ADR-060 to ADR-071 are accepted. ADR-072 (no credential in `request_path`) and
 ADR-073 (tenant-less R18) are accepted (2026-12-17) and change §3.7, §9.8 and §11.2.
 
+**M2 (task M2-02, 2026-12-18)** adds §16: policies, purchase requests, idempotency records,
+canonical hashes, the M2 transactions and lock order. It follows ADR-079 to ADR-084 (the
+accepted M2-01 contract) and ADR-085 to ADR-089 (decided under the user's delegation). §1's
+conventions apply unchanged except the "Money" and "Deletes" rows, which §16.1 extends.
+
 Contents: 1 Conventions · 2 Identity invariants · 3 Tables · 4 Privileges · 5 Agent credential
 hashing · 6 Human token verification · 7 Authentication-path writes · 8 State machines ·
 9 Transaction boundaries · 10 Lock order · 11 Audit and security-event catalogue ·
-12 Constraint-to-error mapping · 13 Settings · 14 Layer placement · 15 Open items
+12 Constraint-to-error mapping · 13 Settings · 14 Layer placement · 15 Open items ·
+16 M2: policies, purchase requests, idempotency
 
 ---
 
@@ -1127,7 +1133,567 @@ runs `scripts/dev_jwt.py generate-keys` and sets the four `HUMAN_JWT_*` values).
 | --- | --- | --- |
 | DM-1 | API_SPEC §1.5 says a "tampered" cursor is rejected. Without a MAC, a structurally valid but edited cursor is just a different position. It grants nothing (tenant scope is re-applied), so this model rejects only malformed cursors and filter mismatches | `design` to confirm the wording in API_SPEC; a signed cursor would need another server key and an ADR |
 | DM-2 | Unauthenticated floods write one `security_events` row per request until rate limits arrive (M6-06) | Accepted for M1 (local and CI only); purge and rate limits before hosting |
-| DM-3 | Authentication and the business transaction are separate, so a rotation committed between them lets one in-flight request finish with the old credential | API_SPEC already defers the re-check decision to M2-01; M1 endpoints are human-only mutations and the agent endpoint is read-only |
+| DM-3 | Authentication and the business transaction are separate, so a rotation committed between them lets one in-flight request finish with the old credential | API_SPEC already defers the re-check decision to M2-01; M1 endpoints are human-only mutations and the agent endpoint is read-only. **Resolved for purchase creation by ADR-083** (§16.8 steps 1–2); later mutating agent endpoints decide in their own design task |
 | DM-4 | `set-platform-admin` cannot remove the flag in M1 | Resolved by ADR-065: `--revoke` |
 | DM-5 | `client_address` behind the hosted proxy | Decide trusted proxy headers in M9-02 |
 | DM-6 | §9.6 and §9.8 say R11 (`503`) and failed rejection writes are "counted", but no metric name or label set is defined for either (ADR-064 defines only `agentpay_security_events_total{reason}` over the §11.2 catalogue). M1-05 logs both at ERROR and counts nothing extra | Resolved by ADR-070 (accepted 2026-12-17): `agentpay_authentication_unavailable_total{principal_type, cause}` and `agentpay_rejection_record_failures_total{table}`, §11.2 |
+
+---
+
+## 16. M2: policies, purchase requests, idempotency (M2-02)
+
+Sources: plan §5, §6, §10; API_SPEC §1.7, §5.2, §6.11–§6.16, §7.4, §7.5, §13; ADR-007, 017,
+023, 024, 025, 026, 028, 050, 062, 063, 079–089. Skill applied: `supabase-postgres-best-practices`
+(explicit constraint names, FK columns indexed or the exception stated, keyset pagination indexes
+matching the sort, short transactions, consistent lock order, least-privilege grants).
+
+### 16.1 Conventions added in M2
+
+| Item | Rule | Source |
+| --- | --- | --- |
+| Money | Every amount is `bigint` named `*_minor`, with a `char(3)` currency in the same row, and a `CHECK` on both. Wire amounts are 1 to 2^53 − 1 (9007199254740991); thresholds may be 0. No `numeric`, no `float`, no amount inside `jsonb` that any query compares. The policy snapshot (§16.3) holds amounts as JSON integers for the record only; evaluation reads `policy_limits` columns. | ADR-017, ADR-081 |
+| Currency columns | `char(3)` + `CHECK (currency ~ '^[A-Z]{3}$')` (a short value is blank-padded, and the cast to `text` for the regex drops the padding, so `'IN'` fails). `policy_limits.currency` is further limited to `('INR', 'USD')`; `purchase_requests.currency` is not, because a well-formed unsupported code is stored as a `DENY` (ADR-081). | ADR-081 |
+| Deletes | No M2 use case deletes a policy, version, limit or purchase request. The application role's only `DELETE` in the schema is on `idempotency_records` (ADR-087, §16.4). | ADR-062, ADR-087 |
+| Immutability | Policy versions, their limits and (in M2) purchase requests have **no** `UPDATE` grant at all; immutability is a privilege fact, not a convention. | ADR-026, ADR-085 |
+| Credential text | Human- or LLM-supplied free text stored in M2 (`purpose`, `description`) refuses `agp_` in any letter case (ADR-089), as `correlation_id` (ADR-069) and `Idempotency-Key` (ADR-084) do. | ADR-089 |
+| Isolation | `READ COMMITTED`, as M1. | ADR-050 |
+
+### 16.2 Invariants and what enforces them
+
+| ID | Invariant | Database | Application |
+| --- | --- | --- | --- |
+| PR-1 | A policy, its versions and limits, a purchase request and an idempotency record all belong to one agent and that agent's tenant | Composite FKs on `(tenant_id, agent_id, ...)` throughout §16.3; no `UPDATE` on those columns | Tenant and agent from the principal (API_SPEC §1.5) |
+| PR-2 | At most one policy per agent | `spending_policies_agent_key UNIQUE (tenant_id, agent_id)` | `INSERT ... ON CONFLICT DO NOTHING` (§16.9) |
+| PR-3 | Versions are 1, 2, 3 ... per policy, and the current version exists | `UNIQUE (policy_id, version)`; `CHECK (version >= 1)`; deferred FK `spending_policies (id, current_version) → policy_versions (policy_id, version)` | Next version = current + 1 under the policy row lock; conditional `UPDATE ... WHERE current_version = :n` |
+| PR-4 | A version, its limits and its merchant lists never change | No `UPDATE`/`DELETE` grant on `policy_versions`, `policy_limits` | No repository method updates them |
+| PR-5 | Limits are integers with `0 ≤ threshold ≤ max`, one row per currency, supported currencies only | `policy_limits` `CHECK`s and PK `(policy_version_id, currency)` | `agentpay.policy` document validation |
+| PR-6 | A purchase records the exact version it was judged against, or none only for `POLICY_NOT_CONFIGURED` | Composite FK to `policy_versions (tenant_id, agent_id, id)`; `purchase_requests_policy_presence` | Version read inside the create transaction (§16.8 step 4) |
+| PR-7 | Decision, status and reason codes are consistent; a `DENY` never carries an approval code | `purchase_requests_decision_status_m2`, `purchase_requests_decision_reasons`, `purchase_requests_reason_codes_valid` | `agentpay.policy` evaluator, `domain.purchase` state machine |
+| PR-8 | No request reaches `AUTHORIZED` (or any state past creation) in M2; `DENIED` is terminal | `purchase_requests_status_valid` lists only the M2 states; no `UPDATE` grant | Nothing changes a request after creation in M2 |
+| PR-9 | One purchase request per idempotency scope at a time; same hash replays, different hash conflicts | `idempotency_records_scope_key UNIQUE (tenant_id, agent_id, operation, idempotency_key)` | Claim-first protocol (§16.8 step 3) |
+| PR-10 | Every committed idempotency record points at the purchase request it created, in the same tenant and agent | Deferred FK `(tenant_id, agent_id, resource_id) → purchase_requests (tenant_id, agent_id, id)` | Purchase ID generated before `BEGIN` and used for both rows |
+| PR-11 | Amounts are positive integers within the wire range | `purchase_requests_amount_range` | `domain.money.PurchaseAmount`, strict integer transport validation (ADR-081) |
+
+### 16.3 Tables
+
+Creation order in the migration: `spending_policies` (without its deferred FK), `policy_versions`,
+`policy_limits`, `purchase_requests`, `idempotency_records`, then `ALTER TABLE spending_policies
+ADD CONSTRAINT spending_policies_current_version_fkey ...` (the two tables reference each other).
+
+#### `spending_policies`
+
+One row per agent that has ever had a policy. It is the serialisation point for `PUT` (§16.9)
+and the pointer to the current version. No `status` column: "disabled" and "deleted" policies
+do not exist in M2 (API_SPEC §7.5).
+
+```sql
+CREATE TABLE agentpay.spending_policies (
+  id               uuid        NOT NULL,
+  tenant_id        uuid        NOT NULL,
+  agent_id         uuid        NOT NULL,
+  current_version  integer     NOT NULL,
+  created_at       timestamptz NOT NULL,
+  updated_at       timestamptz NOT NULL,
+  CONSTRAINT spending_policies_pkey PRIMARY KEY (id),
+  CONSTRAINT spending_policies_agent_key UNIQUE (tenant_id, agent_id),          -- PR-2; FK index
+  CONSTRAINT spending_policies_tenant_agent_id_key UNIQUE (tenant_id, agent_id, id),  -- FK target
+  CONSTRAINT spending_policies_agent_fkey FOREIGN KEY (tenant_id, agent_id)
+      REFERENCES agentpay.agents (tenant_id, id) ON DELETE RESTRICT,
+  CONSTRAINT spending_policies_current_version_positive CHECK (current_version >= 1),
+  CONSTRAINT spending_policies_timestamps CHECK (updated_at >= created_at)
+);
+-- After policy_versions exists. Deferred: the first PUT inserts the policy row (version 1)
+-- before the version row; the check runs at COMMIT (PR-3).
+ALTER TABLE agentpay.spending_policies ADD CONSTRAINT spending_policies_current_version_fkey
+  FOREIGN KEY (id, current_version) REFERENCES agentpay.policy_versions (policy_id, version)
+  DEFERRABLE INITIALLY DEFERRED;
+```
+
+#### `policy_versions`
+
+```sql
+CREATE TABLE agentpay.policy_versions (
+  id                 uuid        NOT NULL,
+  tenant_id          uuid        NOT NULL,
+  agent_id           uuid        NOT NULL,
+  policy_id          uuid        NOT NULL,
+  version            integer     NOT NULL,
+  allowed_merchants  text[]      NOT NULL,
+  blocked_merchants  text[]      NOT NULL,
+  valid_until        timestamptz NULL,
+  content_hash       bytea       NOT NULL,     -- §16.7 (2)
+  created_by         uuid        NOT NULL,     -- human principal (tenant_admin)
+  effective_at       timestamptz NOT NULL,
+  created_at         timestamptz NOT NULL,
+  CONSTRAINT policy_versions_pkey PRIMARY KEY (id),
+  CONSTRAINT policy_versions_policy_version_key UNIQUE (policy_id, version),   -- PR-3; history order
+  CONSTRAINT policy_versions_tenant_id_key UNIQUE (tenant_id, id),             -- target for policy_limits
+  CONSTRAINT policy_versions_tenant_agent_id_key UNIQUE (tenant_id, agent_id, id),  -- target for purchase_requests
+  CONSTRAINT policy_versions_policy_fkey FOREIGN KEY (tenant_id, agent_id, policy_id)
+      REFERENCES agentpay.spending_policies (tenant_id, agent_id, id) ON DELETE RESTRICT,
+  CONSTRAINT policy_versions_created_by_fkey FOREIGN KEY (created_by)
+      REFERENCES agentpay.human_principals (id) ON DELETE RESTRICT,
+  CONSTRAINT policy_versions_version_positive CHECK (version >= 1),
+  CONSTRAINT policy_versions_content_hash_length CHECK (octet_length(content_hash) = 32),
+  CONSTRAINT policy_versions_effective_is_creation CHECK (effective_at = created_at),   -- ADR-082 (2)
+  CONSTRAINT policy_versions_valid_until_sane CHECK (
+      valid_until IS NULL OR (isfinite(valid_until) AND valid_until > created_at)),
+  -- Character-class backstop only: the full slug pattern (no edge hyphen), uniqueness and
+  -- sort order are enforced in agentpay.policy. Elements cannot contain ',', so joining is safe.
+  -- An empty array has array_ndims NULL, reaches ELSE, and fails the cardinality bound.
+  CONSTRAINT policy_versions_allowed_merchants_valid CHECK (
+      CASE WHEN array_ndims(allowed_merchants) > 1 THEN false ELSE (
+      cardinality(allowed_merchants) BETWEEN 1 AND 100
+      AND array_lower(allowed_merchants, 1) = 1
+      AND array_position(allowed_merchants, NULL) IS NULL
+      AND array_to_string(allowed_merchants, ',') ~ '^[a-z0-9-]{1,64}(,[a-z0-9-]{1,64})*$') END),
+  CONSTRAINT policy_versions_blocked_merchants_valid CHECK (
+      CASE WHEN array_ndims(blocked_merchants) > 1 THEN false ELSE (
+      cardinality(blocked_merchants) <= 100
+      AND array_position(blocked_merchants, NULL) IS NULL
+      AND (cardinality(blocked_merchants) = 0 OR (array_lower(blocked_merchants, 1) = 1
+           AND array_to_string(blocked_merchants, ',') ~ '^[a-z0-9-]{1,64}(,[a-z0-9-]{1,64})*$'))) END),
+  CONSTRAINT policy_versions_merchant_lists_disjoint CHECK (NOT (allowed_merchants && blocked_merchants))
+);
+-- FK index for policy_versions_policy_fkey: not needed separately. Referenced rows are never
+-- deleted (no DELETE grant), and reads go by (policy_id, version) through the unique index.
+```
+
+`GET .../policies/versions` (version descending, API_SPEC §6.13) reads
+`policy_versions_policy_version_key` backwards; the cursor is the last `version`.
+
+#### `policy_limits`
+
+One row per (version, currency). The set of currencies is the policy's allowed-currency list
+(ADR-082). Every version has at least one row; that is cross-row, enforced by the `PUT` use case
+inserting the version and its limits in one transaction (a version with no limits would make
+every request `CURRENCY_NOT_ALLOWED`, which fails closed).
+
+```sql
+CREATE TABLE agentpay.policy_limits (
+  tenant_id                  uuid    NOT NULL,
+  policy_version_id          uuid    NOT NULL,
+  currency                   char(3) NOT NULL,
+  per_transaction_max_minor  bigint  NOT NULL,
+  approval_threshold_minor   bigint  NOT NULL,
+  daily_limit_minor          bigint  NOT NULL,   -- stored in M2, enforced from M3
+  CONSTRAINT policy_limits_pkey PRIMARY KEY (policy_version_id, currency),
+  CONSTRAINT policy_limits_version_fkey FOREIGN KEY (tenant_id, policy_version_id)
+      REFERENCES agentpay.policy_versions (tenant_id, id) ON DELETE RESTRICT,
+  CONSTRAINT policy_limits_currency_supported CHECK (currency IN ('INR', 'USD')),   -- ADR-081
+  CONSTRAINT policy_limits_max_range CHECK (per_transaction_max_minor BETWEEN 1 AND 9007199254740991),
+  CONSTRAINT policy_limits_threshold_range CHECK (
+      approval_threshold_minor >= 0 AND approval_threshold_minor <= per_transaction_max_minor),
+  CONSTRAINT policy_limits_daily_range CHECK (daily_limit_minor BETWEEN 1 AND 9007199254740991)
+);
+-- The PK leads with policy_version_id, which serves the FK lookup; reads always filter by
+-- tenant_id as well (PR-1).
+```
+
+#### `purchase_requests`
+
+Plan §6 columns, minus `expires_at` (no request expiry in M2, ADR-082 (1)), plus
+`policy_snapshot` (ADR-026). `reason_codes` is `text[]` rather than plan §6's `JSONB` so the
+catalogue and the decision rules are `CHECK`s (ADR-085 (2)). No `idempotency_key` column: the
+key lives only in `idempotency_records`, which expires.
+
+```sql
+CREATE TABLE agentpay.purchase_requests (
+  id                 uuid        NOT NULL,
+  tenant_id          uuid        NOT NULL,
+  agent_id           uuid        NOT NULL,
+  merchant_id        text        NOT NULL,
+  amount_minor       bigint      NOT NULL,
+  currency           char(3)     NOT NULL,
+  purpose            text        NOT NULL,
+  description        text        NULL,
+  status             text        NOT NULL,
+  decision           text        NOT NULL,
+  reason_codes       text[]      NOT NULL,
+  policy_version_id  uuid        NULL,
+  policy_snapshot    jsonb       NULL,
+  request_hash       bytea       NOT NULL,     -- §16.7 (1)
+  created_at         timestamptz NOT NULL,
+  updated_at         timestamptz NOT NULL,
+  CONSTRAINT purchase_requests_pkey PRIMARY KEY (id),
+  CONSTRAINT purchase_requests_tenant_agent_id_key UNIQUE (tenant_id, agent_id, id),  -- idempotency FK target
+  CONSTRAINT purchase_requests_agent_fkey FOREIGN KEY (tenant_id, agent_id)
+      REFERENCES agentpay.agents (tenant_id, id) ON DELETE RESTRICT,
+  -- MATCH SIMPLE: skipped when policy_version_id is NULL (POLICY_NOT_CONFIGURED only).
+  CONSTRAINT purchase_requests_policy_version_fkey FOREIGN KEY (tenant_id, agent_id, policy_version_id)
+      REFERENCES agentpay.policy_versions (tenant_id, agent_id, id) ON DELETE RESTRICT,
+  CONSTRAINT purchase_requests_merchant_id_format CHECK (
+      merchant_id ~ '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$'),
+  CONSTRAINT purchase_requests_amount_range CHECK (amount_minor BETWEEN 1 AND 9007199254740991),
+  CONSTRAINT purchase_requests_currency_format CHECK (currency ~ '^[A-Z]{3}$'),
+  CONSTRAINT purchase_requests_purpose_valid CHECK (
+      char_length(purpose) BETWEEN 1 AND 200
+      AND purpose !~ '[[:cntrl:]]' AND purpose !~ '^\s|\s$'
+      AND purpose IS NFC NORMALIZED AND purpose !~* 'agp_'),           -- ADR-089
+  CONSTRAINT purchase_requests_description_valid CHECK (
+      description IS NULL OR (char_length(description) <= 1000
+      AND description !~ '[[:cntrl:]]' AND description !~ '^\s|\s$'
+      AND description IS NFC NORMALIZED AND description !~* 'agp_')),  -- ADR-089
+  -- M2 states only (ADR-085 (4)); the M3-M5 migrations widen this list.
+  CONSTRAINT purchase_requests_status_valid CHECK (
+      status IN ('DENIED', 'PENDING_APPROVAL', 'APPROVED')),
+  CONSTRAINT purchase_requests_decision_valid CHECK (
+      decision IN ('AUTHORIZE', 'REQUIRE_HUMAN_APPROVAL', 'DENY')),
+  -- M2 only: status is a function of the decision at creation (API_SPEC §7.4). M4 replaces it with
+  -- the permanent pair "DENY => DENIED" and "AUTHORIZE => never PENDING_APPROVAL".
+  CONSTRAINT purchase_requests_decision_status_m2 CHECK (
+      (decision, status) IN (('DENY', 'DENIED'), ('REQUIRE_HUMAN_APPROVAL', 'PENDING_APPROVAL'),
+                             ('AUTHORIZE', 'APPROVED'))),
+  CONSTRAINT purchase_requests_reason_codes_valid CHECK (
+      CASE WHEN array_ndims(reason_codes) > 1 THEN false ELSE (
+      cardinality(reason_codes) BETWEEN 1 AND 8
+      AND array_lower(reason_codes, 1) = 1
+      AND array_position(reason_codes, NULL) IS NULL
+      AND reason_codes <@ ARRAY['AGENT_SUSPENDED', 'POLICY_NOT_CONFIGURED', 'POLICY_EXPIRED',
+          'CURRENCY_NOT_SUPPORTED', 'CURRENCY_NOT_ALLOWED', 'MERCHANT_BLOCKED',
+          'MERCHANT_NOT_ALLOWED', 'AMOUNT_EXCEEDS_TRANSACTION_MAX',
+          'AMOUNT_ABOVE_APPROVAL_THRESHOLD', 'WITHIN_POLICY']::text[]) END),   -- M3 adds DAILY_LIMIT_EXCEEDED
+  CONSTRAINT purchase_requests_decision_reasons CHECK (
+      CASE decision
+        WHEN 'AUTHORIZE' THEN reason_codes = ARRAY['WITHIN_POLICY']::text[]
+        WHEN 'REQUIRE_HUMAN_APPROVAL' THEN reason_codes = ARRAY['AMOUNT_ABOVE_APPROVAL_THRESHOLD']::text[]
+        ELSE NOT (reason_codes && ARRAY['WITHIN_POLICY', 'AMOUNT_ABOVE_APPROVAL_THRESHOLD']::text[])
+      END),                                                                -- ADR-028, API_SPEC §13.4
+  CONSTRAINT purchase_requests_policy_presence CHECK (
+      (policy_version_id IS NULL) = ('POLICY_NOT_CONFIGURED' = ANY (reason_codes))),   -- ADR-080 (2)
+  CONSTRAINT purchase_requests_snapshot_presence CHECK (
+      (policy_snapshot IS NULL) = (policy_version_id IS NULL)),
+  CONSTRAINT purchase_requests_snapshot_shape CHECK (
+      policy_snapshot IS NULL OR (jsonb_typeof(policy_snapshot) = 'object'
+      AND octet_length(policy_snapshot::text) <= 32768)),
+  CONSTRAINT purchase_requests_request_hash_length CHECK (octet_length(request_hash) = 32),
+  CONSTRAINT purchase_requests_timestamps CHECK (updated_at >= created_at)
+);
+-- Human list (API_SPEC §6.15): tenant scope, created_at DESC, id DESC. Also the tenant_id FK prefix.
+CREATE INDEX purchase_requests_tenant_created_idx
+  ON agentpay.purchase_requests (tenant_id, created_at DESC, id DESC);
+-- Agent list (own requests), the human agent_id filter, agent detail, and the FK index for
+-- purchase_requests_agent_fkey.
+CREATE INDEX purchase_requests_tenant_agent_created_idx
+  ON agentpay.purchase_requests (tenant_id, agent_id, created_at DESC, id DESC);
+```
+
+No index on `policy_version_id`: referenced versions are never deleted or re-keyed, so the FK
+never needs a reverse lookup, and no M2 query filters by version. M4 adds one if re-evaluation of
+pending requests by version needs it. The `status` and `decision` list filters are applied on
+the index scans above, like `GET /v1/agents?status=` (§3.2); a status index waits for evidence.
+
+The response's `policy_version` is read by joining `policy_versions` on
+`(tenant_id, agent_id, id)`; it is not denormalised.
+
+#### `idempotency_records`
+
+```sql
+CREATE TABLE agentpay.idempotency_records (
+  id               uuid        NOT NULL,
+  tenant_id        uuid        NOT NULL,
+  agent_id         uuid        NOT NULL,
+  operation        text        NOT NULL,
+  idempotency_key  text        NOT NULL,
+  request_hash     bytea       NOT NULL,
+  resource_id      uuid        NOT NULL,     -- the purchase request this key created
+  response_status  smallint    NULL,         -- NULL only inside the creating transaction
+  response_body    bytea       NULL,         -- exact bytes sent; jsonb would reorder keys
+  created_at       timestamptz NOT NULL,
+  expires_at       timestamptz NOT NULL,
+  CONSTRAINT idempotency_records_pkey PRIMARY KEY (id),
+  CONSTRAINT idempotency_records_scope_key
+      UNIQUE (tenant_id, agent_id, operation, idempotency_key),          -- ADR-023, PR-9; FK index
+  CONSTRAINT idempotency_records_agent_fkey FOREIGN KEY (tenant_id, agent_id)
+      REFERENCES agentpay.agents (tenant_id, id) ON DELETE RESTRICT,
+  -- Deferred: the claim (step 3) precedes the purchase insert (step 6) in one transaction.
+  CONSTRAINT idempotency_records_resource_fkey FOREIGN KEY (tenant_id, agent_id, resource_id)
+      REFERENCES agentpay.purchase_requests (tenant_id, agent_id, id)
+      ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED,
+  CONSTRAINT idempotency_records_operation_valid CHECK (operation IN ('purchase_request.create')),
+  CONSTRAINT idempotency_records_key_format CHECK (
+      idempotency_key ~ '^[A-Za-z0-9._:-]{1,128}$' AND idempotency_key !~* 'agp_'),   -- ADR-084
+  CONSTRAINT idempotency_records_request_hash_length CHECK (octet_length(request_hash) = 32),
+  CONSTRAINT idempotency_records_response_status_valid CHECK (response_status = 201),   -- NULL passes
+  CONSTRAINT idempotency_records_response_complete CHECK (
+      (response_status IS NULL) = (response_body IS NULL)),
+  CONSTRAINT idempotency_records_response_size CHECK (octet_length(response_body) <= 65536),
+  CONSTRAINT idempotency_records_retention CHECK (
+      isfinite(created_at) AND expires_at = created_at + interval '24 hours')     -- ADR-024; hours, not a day (DST)
+);
+-- Janitor (§16.11) and nothing else.
+CREATE INDEX idempotency_records_expires_idx ON agentpay.idempotency_records (expires_at);
+```
+
+No index on `resource_id`: purchase requests are never deleted, and replay reads the record by
+its scope, not by resource.
+
+### 16.4 Privileges (in the same M2 revision, after the `CREATE TABLE`s)
+
+```sql
+REVOKE DELETE ON agentpay.spending_policies, agentpay.policy_versions, agentpay.policy_limits,
+                 agentpay.purchase_requests FROM agentpay_app;
+REVOKE UPDATE ON agentpay.spending_policies FROM agentpay_app;
+GRANT  UPDATE (current_version, updated_at) ON agentpay.spending_policies TO agentpay_app;
+-- Immutable (PR-4, PR-8): INSERT and SELECT only. M4 grants UPDATE (status, updated_at) on
+-- purchase_requests and adds the terminal-state trigger in the same revision (ADR-085 (5)).
+REVOKE UPDATE ON agentpay.policy_versions, agentpay.policy_limits, agentpay.purchase_requests
+       FROM agentpay_app;
+REVOKE UPDATE ON agentpay.idempotency_records FROM agentpay_app;
+GRANT  UPDATE (response_status, response_body) ON agentpay.idempotency_records TO agentpay_app;
+-- DELETE on idempotency_records is kept from the default privileges (ADR-087).
+-- audit_events.resource_type gains the M2 resources (drop and re-add the CHECK by name):
+ALTER TABLE agentpay.audit_events DROP CONSTRAINT audit_events_resource_type_valid;
+ALTER TABLE agentpay.audit_events ADD CONSTRAINT audit_events_resource_type_valid CHECK (
+  resource_type IN ('tenant', 'agent', 'agent_credential', 'tenant_membership',
+                    'policy_version', 'purchase_request'));
+```
+
+| Table | SELECT | INSERT | UPDATE | DELETE |
+| --- | --- | --- | --- | --- |
+| `spending_policies` | yes | yes | `current_version, updated_at` | no |
+| `policy_versions` | yes | yes | no | no |
+| `policy_limits` | yes | yes | no | no |
+| `purchase_requests` | yes | yes | no | no |
+| `idempotency_records` | yes | yes | `response_status, response_body` | **yes** (ADR-087) |
+
+**Janitor deletion (ADR-087).** The janitor runs as `agentpay_app`; there is no third role. The
+create path itself must delete an expired record the janitor has not reached (API_SPEC §5.2:
+"treated as absent"), so the application role needs `DELETE` on this one table regardless, and a
+separate role would add a credential, bootstrap changes and a second pool without removing it.
+What limits the blast radius: the grant covers only `idempotency_records`, which holds no
+authoritative state (purchase requests remain); only two repository methods issue `DELETE`, both
+with `expires_at <= :now` in the statement; and M2-04a's privilege test asserts `DELETE` is
+refused on every other `agentpay` table. Deleting a live record early could at worst let a retry
+create a second purchase, the same outcome as a retry after 24 hours.
+
+`SELECT ... FOR UPDATE` / `FOR SHARE` need `UPDATE` on at least one column: `agents`
+(§4), `spending_policies` and `idempotency_records` have it; nothing locks the immutable tables.
+The downgrade drops the five tables and restores the M1 `audit_events_resource_type_valid`.
+
+### 16.5 Idempotency record lifecycle (ADR-023, ADR-024, ADR-087)
+
+| State | Row | Visible to others | Leaves by |
+| --- | --- | --- | --- |
+| Claimed | Inserted in the create transaction, `response_*` NULL | No (uncommitted); a second claim of the same scope **waits** on it | Commit (→ Complete) or rollback (row vanishes; the key was never used) |
+| Complete | `response_status = 201`, `response_body` set, committed with the purchase | Yes | Time: `expires_at <= now` (→ Expired) |
+| Expired | Unchanged row, `expires_at <= now` | Yes, but treated as absent by the create path | `DELETE` by the create path (takeover) or the janitor |
+
+A committed row with NULL `response_body` cannot be produced by the create path (step 8 runs
+before `COMMIT` and must update one row), but no constraint can forbid it across statements. If the
+create path ever reads one, it fails closed: `500 internal_error`, CRITICAL log, nothing written.
+
+### 16.6 Purchase-request state machine as built in M2 (ADR-025, ADR-079)
+
+`domain/purchase.py` holds the full plan §6 state set and the transition table; M2 can only
+create.
+
+| From | To | Trigger | Milestone |
+| --- | --- | --- | --- |
+| — | `DENIED` (terminal) | Decision `DENY` | M2 |
+| — | `PENDING_APPROVAL` | Decision `REQUIRE_HUMAN_APPROVAL` | M2 |
+| — | `APPROVED` | Decision `AUTHORIZE` | M2 |
+| `PENDING_APPROVAL` | `APPROVED`, `DENIED`, `EXPIRED` | Approve, deny, expiry | M4 |
+| `APPROVED` | `AUTHORIZED` | Grant issuance (requires a `HELD` reservation, ADR-079 (3)) | M5 |
+| `AUTHORIZED` | `EXECUTING` → `SUCCEEDED` / `FAILED` | Execute claim, settlement | M5 |
+| any non-terminal | `CANCELLED` | Undecided; M4-01 (ADR-079 (2)) | M4 |
+
+Database enforcement in M2: `purchase_requests_status_valid` admits only the three M2 states and
+the application role cannot `UPDATE` the table, so no row can move at all. When M4 first grants
+`UPDATE (status, updated_at)`, the same revision adds a `BEFORE UPDATE` trigger refusing any change
+from a terminal state (`DENIED`, `SUCCEEDED`, `FAILED`, `EXPIRED`, `CANCELLED`), like §3.8, and
+every transition is a conditional `UPDATE ... WHERE id = :id AND tenant_id = :t AND status = :from`
+under the purchase-request row lock (ADR-050).
+
+### 16.7 Canonical hashes (ADR-086)
+
+Both live in `agentpay.domain.canonical` (stdlib `json` and `hashlib`; no I/O) and are built by
+one helper:
+
+```python
+def canonical_bytes(obj: Mapping[str, object]) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+def _digest(prefix: bytes, obj: Mapping[str, object]) -> bytes:   # 32 bytes
+    return hashlib.sha256(prefix + canonical_bytes(obj)).digest()
+```
+
+**(1) Purchase request hash** (`purchase_requests.request_hash`, `idempotency_records.request_hash`):
+prefix `b"agentpay.purchase-request.v1\x00"`, object with exactly these keys, taken from the
+validated, normalised values that will be stored:
+
+| Key | Value |
+| --- | --- |
+| `amount_minor` | Python `int` (never a float; `bool` refused before this point) |
+| `currency` | Upper case, three ASCII letters (even if unsupported) |
+| `description` | NFC string, or `None` when absent (stored NULL); `""` stays `""` |
+| `merchant_id` | As validated |
+| `purpose` | NFC string |
+
+Rule: two bodies hash equal **exactly when they would store the same row values**. Key order,
+whitespace, currency case and JSON escape spelling (`"A"` vs `"A"`) disappear in decoding
+and normalisation; headers, the credential, the correlation ID and the idempotency key are not
+inputs. Values are NFC-normalised strings with no control characters, so `ensure_ascii=False`
+UTF-8 output is unambiguous. M2-06's property test varies key order, insignificant whitespace,
+currency case and escape spelling and asserts equal hashes, and varies each stored field and
+asserts different hashes.
+
+**(2) Policy content hash** (`policy_versions.content_hash`): prefix
+`b"agentpay.policy-document.v1\x00"` over the canonical document:
+
+```json
+{"allowed_merchants": ["a-demo", "b-demo"], "blocked_merchants": [],
+ "limits": [{"approval_threshold_minor": 2500000, "currency": "INR",
+             "daily_limit_minor": 15000000, "per_transaction_max_minor": 8000000}],
+ "valid_until": null}
+```
+
+`limits` sorted by `currency`; merchant lists sorted (code-point order) and de-duplicated by
+validation; defaults applied (`blocked_merchants: []`, `valid_until: null`); `valid_until` as
+`YYYY-MM-DDTHH:MM:SS.ffffffZ` in UTC. This same object is stored as the purchase's
+`policy_snapshot` (ADR-026), so the snapshot hashes to its version's `content_hash`, which a
+test can check. The identical-document rule of `PUT` (ADR-082 (3)) compares content hashes.
+
+The prefixes keep the two hash domains apart; a format change bumps `v1` and is an ADR.
+
+### 16.8 Transaction: create purchase request (`POST /v1/purchase-requests`, M2-07)
+
+**Before `BEGIN`** (no I/O except the separate authentication transaction, §9.6): authenticate;
+check `Idempotency-Key` shape; validate and normalise the body (strict integer `amount_minor`,
+ADR-081); compute `request_hash`; take the evaluation instant `now` once from the `Clock`;
+generate the purchase-request, idempotency-record and audit IDs.
+
+| Step | Statement | Outcome |
+| --- | --- | --- |
+| 0 | `BEGIN; SET LOCAL lock_timeout = '2s'` | |
+| 1 | `SELECT status FROM agents WHERE tenant_id = :t AND id = :a FOR SHARE` (ADR-083, ADR-088) | `REVOKED` or no row → rollback, `401 credential_revoked` (recorded as R7 `agent_revoked`, own transaction, §9.8). `SUSPENDED` → continue; the evaluator returns `AGENT_SUSPENDED` |
+| 2 | `SELECT revoked_at, revocation_reason, expires_at FROM agent_credentials WHERE tenant_id = :t AND agent_id = :a AND id = :c` (no lock: rotate and revoke need the agent `FOR UPDATE`, which step 1's share lock excludes until commit) | Revoked → rollback, `401 credential_revoked` (R6/R7); `expires_at <= now` → rollback, `401 credential_expired` (R8); rejection recorded as in §9.6, own transaction |
+| 3 | `INSERT INTO idempotency_records (id, tenant_id, agent_id, operation, idempotency_key, request_hash, resource_id, created_at, expires_at) VALUES (...) ON CONFLICT ON CONSTRAINT idempotency_records_scope_key DO NOTHING RETURNING id` | Row returned → claimed, go to 4. No row → step 3a. Lock timeout (`55P03`) here → rollback, `409 idempotency_in_progress`, `Retry-After: 1` |
+| 3a | `SELECT id, request_hash, response_status, response_body, resource_id, expires_at FROM idempotency_records WHERE tenant_id = :t AND agent_id = :a AND operation = :op AND idempotency_key = :k` | `expires_at <= now` → `DELETE FROM idempotency_records WHERE id = :id AND expires_at <= :now`, then repeat step 3 **once** (a second miss → `409 idempotency_in_progress`). Hash differs → rollback, `409 idempotency_key_conflict`, then the conflict audit row in its own transaction. Hash equal → rollback, replay `response_body` with `201`, `Location` from `resource_id`, `Idempotency-Replayed: true`. `response_body` NULL → §16.5 fail-closed |
+| 4 | One statement: `spending_policies sp JOIN policy_versions pv ON pv.tenant_id = sp.tenant_id AND pv.policy_id = sp.id AND pv.version = sp.current_version WHERE sp.tenant_id = :t AND sp.agent_id = :a`, then `policy_limits WHERE tenant_id = :t AND policy_version_id = :pv`. No locks (versions are immutable; ADR-088) | No row → no policy (`POLICY_NOT_CONFIGURED`) |
+| 5 | Evaluate in memory (`agentpay.policy`, API_SPEC §13) with `now` | Decision, reason codes, status |
+| 6 | `INSERT INTO purchase_requests (...)` with `policy_version_id` and `policy_snapshot` (NULL only for `POLICY_NOT_CONFIGURED`) | |
+| 7 | `INSERT INTO audit_events` `purchase_request.created` (§16.12) | |
+| 8 | Render the `201` body once; `UPDATE idempotency_records SET response_status = 201, response_body = :bytes WHERE id = :id AND response_body IS NULL` | Must update 1 row, else raise (rollback, `500`) |
+| 9 | `COMMIT` | Deferred FK `idempotency_records_resource_fkey` checked here. The response sent is the same bytes stored in step 8 |
+
+**Concurrent first use** (C-2, C-3). Two requests with one scope: the second's step 3 waits on
+the first's uncommitted index entry. First commits → the second's `ON CONFLICT` fires, step 3a
+sees the committed row (new statement, new snapshot under `READ COMMITTED`) → replay or `409
+idempotency_key_conflict`. First rolls back → the second's insert succeeds and it is the first
+use. Wait longer than 2 s → `409 idempotency_in_progress`. The loser never evaluates the policy and
+never writes a purchase request. No unique-violation exception is raised on this path; if one ever
+is (a bug bypassing `ON CONFLICT`), it maps to `500` (§16.14).
+
+**Why claim before evaluating** (rather than inserting the record last): it follows ADR-050's
+order (idempotency record before purchase request), means a concurrent duplicate waits before any
+work instead of after it, and keeps the replay decision on a committed row. The cost is the
+step-8 `UPDATE` and the narrow column grant.
+
+What commits together: the idempotency record, the purchase request with its decision, reason
+codes, policy version and snapshot, and the audit row. Any error before `COMMIT` rolls all of
+it back (F-01); no network call happens inside the transaction.
+
+### 16.9 Transaction: create policy version (`PUT /v1/agents/{agent_id}/policies`, M2-04b)
+
+**Before `BEGIN`:** authenticate the human, check `tenant_admin`; validate the document; build the
+canonical document and its `content_hash` (§16.7 (2)); generate IDs; take `now`.
+
+| Step | Statement | Outcome |
+| --- | --- | --- |
+| 1 | `SELECT status FROM agents WHERE tenant_id = :t AND id = :a FOR SHARE` | No row → `404 not_found` (+ R17 record); `REVOKED` → `409 agent_revoked` |
+| 2 | `INSERT INTO spending_policies (id, tenant_id, agent_id, current_version, created_at, updated_at) VALUES (:new, :t, :a, 1, :now, :now) ON CONFLICT ON CONSTRAINT spending_policies_agent_key DO NOTHING RETURNING id` | Row returned → first policy: `base_version` must be `null`, else rollback, `409 policy_version_conflict` (`current_version: null`); go to 4 with `n = 0` |
+| 3 | `SELECT id, current_version FROM spending_policies WHERE tenant_id = :t AND agent_id = :a FOR UPDATE`, then the current version's `content_hash` | Equal to the new hash → rollback, `200` with the current version, no audit (ADR-082 (3)). Else `base_version ≠ current_version` → rollback, `409 policy_version_conflict`. Else `n = current_version` |
+| 4 | `INSERT policy_versions` (`version = n + 1`, `effective_at = created_at = now`); `INSERT policy_limits` (one row per currency) | |
+| 5 | If `n > 0`: `UPDATE spending_policies SET current_version = n + 1, updated_at = :now WHERE id = :p AND tenant_id = :t AND current_version = n` | Must update 1 row |
+| 6 | `INSERT audit_events` `policy.version_created`; `COMMIT` | Deferred `spending_policies_current_version_fkey` checked here |
+
+Two concurrent first `PUT`s: the second's step 2 waits on the first's uncommitted policy row,
+then conflicts and continues at step 3 with the committed row (identical → `200`; otherwise its
+`base_version: null` ≠ 1 → `409`). Two concurrent edits with the same `base_version`: serialised
+by step 3's lock; the second sees the new version → identical `200` or `409`. The agent share lock
+keeps revoke (which takes the agent `FOR UPDATE`) out until commit, while purchase creation (also a
+share lock) runs in parallel.
+
+### 16.10 Lock order from M2 (ADR-088; extends §10, ADR-050, ADR-063)
+
+1. `human_principals`, then `tenant_memberships` (CLI only, as §10)
+2. `agents` (`FOR UPDATE` in M1 mutations; `FOR SHARE` in create-purchase and `PUT` policy)
+3. `agent_credentials`
+4. `spending_policies` (`PUT` policy only)
+5. `idempotency_records`
+6. `purchase_requests`, then grant, execution attempt, reservation, budget bucket (ADR-050; M3–M5)
+
+Create-purchase takes 2, then 5, and inserts 6 (a new row nobody else can wait on in M2). `PUT`
+takes 2 then 4. Neither reads under lock what the other locks, so they cannot deadlock with each
+other or with M1 rotate/revoke/update (2 → 3).
+
+### 16.11 Janitor: idempotency retention (M2-11, ADR-024, ADR-087)
+
+Runs in `apps/worker` as role `janitor`, connecting as `agentpay_app`, every
+`JANITOR_INTERVAL_SECONDS`. Each batch is its own short transaction:
+
+```sql
+DELETE FROM agentpay.idempotency_records
+ WHERE id IN (SELECT id FROM agentpay.idempotency_records
+               WHERE expires_at <= :now
+               ORDER BY id LIMIT 500
+               FOR UPDATE SKIP LOCKED);
+```
+
+Repeat until a batch deletes fewer than 500 rows. `SKIP LOCKED` steps over a record a create
+transaction is taking over (step 3a), so the two never wait on each other; primary-key order
+follows ADR-050's janitor rule. Correctness never depends on the janitor: the create path treats
+an expired row as absent whether or not it has been deleted. `now` comes from the `Clock` (the
+M2-11 unit test uses a fake clock).
+
+### 16.12 Audit catalogue additions (M2)
+
+§11.1's "no hash" rule is about credential and grant hashes. The two content hashes below are
+not secrets and are allowed for these actions only.
+
+| Action | Actor | Resource | `metadata` keys |
+| --- | --- | --- | --- |
+| `policy.version_created` | human | `policy_version` | `agent_id`, `policy_id`, `version`, `content_hash` (hex) |
+| `purchase_request.created` | agent | `purchase_request` | `decision`, `reason_codes`, `policy_version_id` (or null), `merchant_id`, `amount_minor` (JSON integer), `currency`. Never `purpose` or `description` |
+| `purchase_request.idempotency_conflict` | agent | `purchase_request` (the existing request) | `idempotency_key_sha256` (hex of SHA-256 of the key, ADR-084) |
+
+### 16.13 Settings added in M2 (`AGENTPAY_` prefix)
+
+| Setting | Type, default | Used by |
+| --- | --- | --- |
+| `JANITOR_INTERVAL_SECONDS` | `int` 10–3600, 300 | §16.11 |
+
+The 2 s idempotency lock timeout, the 500-row batch and the 24 h retention are code constants
+(contract values, not deployment tuning).
+
+### 16.14 Constraint-to-error mapping (M2 additions to §12)
+
+| Constraint / condition | Raised by | Mapped to |
+| --- | --- | --- |
+| `55P03` lock timeout at §16.8 step 3 | Create purchase | `409 idempotency_in_progress`, `Retry-After: 1` |
+| `55P03` anywhere else | Any M2 use case | `500 internal_error` (rolled back; key not consumed) |
+| `spending_policies_agent_key`, `idempotency_records_scope_key` | Only if `ON CONFLICT` were bypassed | `500 internal_error`, ERROR log |
+| `policy_versions_policy_version_key` | `PUT` with the lock bypassed | `409 policy_version_conflict` |
+| Deferred FK failure at `COMMIT` (`spending_policies_current_version_fkey`, `idempotency_records_resource_fkey`) | Bug in step order | `500 internal_error`, ERROR log |
+| Any other M2 `CHECK` / FK | — | `500 internal_error` (the domain should have refused first) |
+
+### 16.15 Layer placement (M2; adds to §14)
+
+| Layer | M2 content |
+| --- | --- |
+| `agentpay.domain` | `purchase.py`: `PurchaseStatus` (full plan §6 set), `Decision`, `ReasonCode` (catalogue order), transition table (§16.6). `canonical.py`: §16.7 helpers and both hashes. `money.py` exists (M2-03) |
+| `agentpay.policy` (pure; added to the purity contract's `source_modules` by the task that creates it) | `document.py`: `PolicyDocument`, `CurrencyLimits`, validation (API_SPEC §13.1), canonical form. `evaluation.py`: `evaluate(request, agent_status, policy_version_or_none, now) -> PolicyDecision` (decision, reason codes, version ID), API_SPEC §13.3–§13.4 |
+| `agentpay.application` | Use cases `create_policy_version`, `get_current_policy`, `list_policy_versions`, `create_purchase_request`, `list_purchase_requests`, `get_purchase_request`, `purge_idempotency_records`; repository protocols for the five tables; UoW attributes |
+| `agentpay.infrastructure` | `db/tables.py` additions; repositories with the §16.14 mapping; `schema_revision.KNOWN_SCHEMA_REVISIONS` gains the M2 revision (ADR-071) |
+| `apps/api` | Routers `policies.py`, `purchase_requests.py`; strict-integer transport schemas |
+| `apps/worker` | Janitor loop (M2-11) |
+
+### 16.16 Open items (M2)
+
+| # | Item | Handling |
+| --- | --- | --- |
+| DM-7 | `domain.money.parse_amount_minor` accepts decimal-digit **strings** (M2-03), but the wire accepts JSON integers only (ADR-081) | Transport validation must use strict integer typing and never call the string path for a wire amount; M2-07 adds a `422` test for `"6499900"` |
+| DM-8 | "Committed idempotency record has a response" is not a database constraint (§16.5) | Fail closed on read; revisit only if a deferred constraint trigger earns its complexity |
+| DM-9 | Every version has at least one `policy_limits` row is cross-row (§16.3) | Use-case invariant plus an M2-04b test; fails closed if broken |
