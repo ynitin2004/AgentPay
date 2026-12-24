@@ -904,7 +904,9 @@ route. Alert: gauge `agentpay_executions_awaiting_reconciliation` > 0 (M6-12; AD
 
 `scripts/reconcile.py`: read-only; runs the invariant queries (a), (b), (c′), (d′), (e) and the
 reports (f) (executions needing attention) and (g) (outbox rows undelivered for more than 5 min);
-exit 0 clean, 1 invariant rows, 3 report rows only. The recovery drill (M6-09) records its output.
+exit 0 clean, 1 invariant rows, 3 report rows only, 2 usage, settings or database error. All
+seven checks read one `REPEATABLE READ READ ONLY` snapshot; output is check names, counts and
+`(tenant_id, id)` pairs (DATA_MODEL §20.11). The recovery drill (M6-09) records its output.
 The janitor runs the invariant queries every 15 min and exports
 `agentpay_reconciliation_discrepancies{check}` for the M6-12 alert.
 

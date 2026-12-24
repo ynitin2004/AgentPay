@@ -59,7 +59,8 @@ Rules:
 Start every investigation by getting the `correlation_id` and reading `audit_events` for it in order.
 
 **Budget bucket does not reconcile**
-1. Run the reconciliation query for the bucket; note which counter is off and by how much.
+1. Run `uv run python scripts/reconcile.py` (exit 1 and `check=a` lines name the tenant and
+   agent), then the reconciliation query for that bucket; note which counter is off and by how much.
 2. List reservations for the bucket by status; look for one that changed state twice or not at all.
 3. Check audit events for that purchase request: a release and a commit for the same reservation means a missing conditional transition.
 4. Reproduce with a concurrency test before changing code.
