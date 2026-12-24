@@ -162,6 +162,12 @@ class Settings(BaseSettings):
     simulator_base_url: str | None = None
     simulator_timeout_seconds: float = Field(default=5.0, ge=1, le=60)
     simulator_service_token: SecretStr | None = None
+    # M6-07: the worker processes' Prometheus port (``AGENTPAY_METRICS_PORT``). Unset: no
+    # metrics listener. The API serves ``GET /metrics`` on its own port instead. Tracing is
+    # configured by the standard ``OTEL_EXPORTER_OTLP_ENDPOINT`` (agentpay.observability.tracing).
+    metrics_port: int | None = Field(default=None, ge=1024, le=65535)
+    # Loopback unless set: Compose sets 0.0.0.0 so Prometheus reaches it on the internal network.
+    metrics_host: str = "127.0.0.1"
 
     # ---- M6 events, rate limits, reconciliation (DATA_MODEL §20.13; ADR-141 to ADR-146) ----
     # Values are settings, not performance claims. Batch sizes, backoff bases and caps, topic

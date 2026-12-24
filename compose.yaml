@@ -14,6 +14,8 @@
 #   postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (Seastar --memory 1G), api 512 MiB,
 #   worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB. Total 4 GiB while
 #   running; the one-shot migrate service (256 MiB) exits before the API and workers start.
+#   Profile `observability` (M6-07, not started by `make up`): prometheus, jaeger and grafana
+#   at 256 MiB each, so 4.75 GiB with it.
 #
 # Start-up order (ADR-148): postgres healthy -> migrate (alembic upgrade head) exits 0 ->
 # api, worker, execution-worker. A failed migration leaves them not started.
@@ -163,6 +165,8 @@ services:
       AGENTPAY_REDIS_HOST: redis
       AGENTPAY_REDIS_PORT: "6379"
       AGENTPAY_REDPANDA_BOOTSTRAP_SERVERS: redpanda:9092
+      # Tracing (M6-07): off when empty. `make obs-up` sets it to the Jaeger collector.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     ports:
       - "127.0.0.1:${API_PUBLISHED_PORT:-8080}:8000"
     depends_on:
@@ -194,8 +198,12 @@ services:
       # Connects as the application role, like the API (ADR-087: no third role).
       AGENTPAY_POSTGRES_APP_PASSWORD: ${AGENTPAY_POSTGRES_APP_PASSWORD:-agentpay-local-only}
       AGENTPAY_JANITOR_INTERVAL_SECONDS: ${AGENTPAY_JANITOR_INTERVAL_SECONDS:-300}
+      # Prometheus metrics on the Compose network only (M6-07); no host port is published.
+      AGENTPAY_METRICS_PORT: "9100"
+      AGENTPAY_METRICS_HOST: 0.0.0.0
     # The image's HEALTHCHECK probes the API's /healthz, which this process does not serve.
-    # The worker has no port; a crash exits the process and the restart policy brings it back.
+    # The worker serves no HTTP besides metrics; a crash exits the process and the restart
+    # policy brings it back.
     healthcheck:
       disable: true
     # SIGTERM stops the loop after the current batch (one short transaction).
@@ -231,6 +239,8 @@ services:
       SIMULATOR_ADMIN_TOKEN: ${SIMULATOR_ADMIN_TOKEN:-agentpay-local-only-simulator-admin}
       SIMULATOR_HOST: 0.0.0.0
       SIMULATOR_PORT: "8090"
+      # Tracing (M6-07): joins the worker's trace through traceparent; off when empty.
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     ports:
       - "127.0.0.1:${SIMULATOR_PUBLISHED_PORT:-8090}:8090"
     # The image's HEALTHCHECK probes the API's /healthz; the simulator has no unauthenticated
@@ -269,6 +279,10 @@ services:
       AGENTPAY_SIMULATOR_BASE_URL: http://merchant-simulator:8090
       # Must equal the simulator's SIMULATOR_SERVICE_TOKEN (same default literal).
       AGENTPAY_SIMULATOR_SERVICE_TOKEN: ${SIMULATOR_SERVICE_TOKEN:-agentpay-local-only-simulator-service}
+      # M6-07: metrics on the Compose network only; tracing off when the endpoint is empty.
+      AGENTPAY_METRICS_PORT: "9100"
+      AGENTPAY_METRICS_HOST: 0.0.0.0
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     healthcheck:
       disable: true
     # SIGTERM stops the loop after the current dispatch; an interrupted dispatch is recovered
@@ -281,6 +295,62 @@ services:
         condition: service_completed_successfully
       merchant-simulator:
         condition: service_healthy
+    mem_limit: 256m
+    restart: unless-stopped
+
+  # ---- Observability (M6-07), profile `observability`: `make obs-up`. Not started by `make up`.
+  # Prometheus scrapes the API and workers, Grafana shows the purchase-path dashboard, and
+  # Jaeger v2 (an OpenTelemetry Collector distribution) receives OTLP and stores traces in
+  # memory. 256 MiB each, 768 MiB for the profile. docs/OBSERVABILITY.md.
+  prometheus:
+    profiles: ["observability"]
+    image: prom/prometheus:v2.54.1
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=1d
+      - --storage.tsdb.retention.size=200MB
+    volumes:
+      - ./infra/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PUBLISHED_PORT:-9390}:9090"
+    mem_limit: 256m
+    restart: unless-stopped
+
+  jaeger:
+    profiles: ["observability"]
+    image: jaegertracing/jaeger:2.10.0
+    command: ["--config", "/etc/jaeger/config.yaml"]
+    volumes:
+      - ./infra/observability/jaeger.yaml:/etc/jaeger/config.yaml:ro
+    ports:
+      - "127.0.0.1:${JAEGER_PUBLISHED_PORT:-16686}:16686"
+      # OTLP/HTTP for a host-run process (OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318).
+      - "127.0.0.1:${OTLP_PUBLISHED_PORT:-4318}:4318"
+    mem_limit: 256m
+    restart: unless-stopped
+
+  grafana:
+    profiles: ["observability"]
+    image: grafana/grafana:11.2.2
+    environment:
+      # LOCAL DEVELOPMENT ONLY — NOT A SECRET. Anonymous viewers see the dashboard; the admin
+      # login exists only to edit locally.
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-agentpay-local-only}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/purchase-path.json
+    volumes:
+      - ./infra/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:${GRAFANA_PUBLISHED_PORT:-3300}:3000"
+    depends_on:
+      - prometheus
+      - jaeger
     mem_limit: 256m
     restart: unless-stopped
 

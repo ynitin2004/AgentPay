@@ -12,7 +12,7 @@ transaction locks the request before its grant (M5, ``AUTHORIZED``), reservation
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -49,8 +49,17 @@ def _sqlstate(error: DBAPIError) -> str | None:
 
 
 class SqlPurchaseRequestExpiryStore:
-    def __init__(self, engine: sa.Engine) -> None:
+    """``unit_of_work`` builds each candidate's unit of work: the janitor process passes an
+    ``ObservedSqlUnitOfWork`` builder so committed expiries are counted (M6-07)."""
+
+    def __init__(
+        self,
+        engine: sa.Engine,
+        *,
+        unit_of_work: Callable[[sa.Engine], SqlUnitOfWork] = SqlUnitOfWork,
+    ) -> None:
         self._engine = engine
+        self._unit_of_work = unit_of_work
 
     def due_candidates(
         self, now: datetime, limit: int, after: ExpiryCandidate | None
@@ -85,7 +94,7 @@ class SqlPurchaseRequestExpiryStore:
         # caller's commit or at the rollback is translated too; the original stays chained for
         # debugging but is never logged here.
         try:
-            with SqlUnitOfWork(self._engine) as uow:
+            with self._unit_of_work(self._engine) as uow:
                 uow.set_lock_timeout(LOCK_TIMEOUT_MILLISECONDS)
                 yield uow
         except DBAPIError as error:

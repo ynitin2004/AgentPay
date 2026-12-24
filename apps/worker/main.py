@@ -22,7 +22,11 @@ from types import FrameType
 from prometheus_client import CollectorRegistry
 from sqlalchemy.exc import DBAPIError
 
-from agentpay.application.dispatch_executions import DispatchPolicy, ExecutionDispatcher
+from agentpay.application.dispatch_executions import (
+    DispatchOutcome,
+    DispatchPolicy,
+    ExecutionDispatcher,
+)
 from agentpay.application.expire_purchase_requests import (
     ExpiryResult,
     expire_purchase_requests,
@@ -32,17 +36,34 @@ from agentpay.application.purge_idempotency_records import (
     purge_idempotency_records,
 )
 from agentpay.execution.backoff import RetryPolicy
+from agentpay.execution.outcome import AnswerKind
 from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.db.engine import create_app_engine
 from agentpay.infrastructure.db.execution_dispatch import SqlExecutionDispatchStore
 from agentpay.infrastructure.db.idempotency_janitor import SqlExpiredIdempotencyRecords
+from agentpay.infrastructure.db.observed_unit_of_work import (
+    ObservedSqlUnitOfWork,
+    business_metric_catalogue,
+)
 from agentpay.infrastructure.db.reservation_janitor import SqlPurchaseRequestExpiryStore
 from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.infrastructure.settings import Settings
 from agentpay.infrastructure.simulator_client import simulator_client_from_settings
 from agentpay.observability.correlation import new_correlation_id
 from agentpay.observability.logging import configure_logging
-from agentpay.observability.metrics import ReconciliationRequiredMetrics
+from agentpay.observability.metrics import (
+    BusinessMetrics,
+    ExecutionWorkerMetrics,
+    ReconciliationRequiredMetrics,
+    serve_metrics,
+)
+from agentpay.observability.tracing import (
+    configure_tracing,
+    mark_idle,
+    set_attributes,
+    shutdown_tracing,
+    start_span,
+)
 
 logger = logging.getLogger("agentpay.worker.janitor")
 execution_logger = logging.getLogger("agentpay.worker.execution")
@@ -108,8 +129,16 @@ def main() -> None:
     # Fails closed: without the application-role password this raises
     # MissingDatabaseCredentialError and the process exits before any pass.
     engine = create_app_engine(settings)
+    # M6-07: committed expiries (reservations, grants) are counted from their audit records
+    # and served on AGENTPAY_METRICS_PORT when set. The janitor is not traced: it serves no
+    # request and calls nothing over the network.
+    registry = CollectorRegistry()
+    business = BusinessMetrics(registry, business_metric_catalogue())
     records = SqlExpiredIdempotencyRecords(engine)
-    requests = SqlPurchaseRequestExpiryStore(engine)
+    requests = SqlPurchaseRequestExpiryStore(
+        engine, unit_of_work=lambda bound: ObservedSqlUnitOfWork(bound, business)
+    )
+    _start_metrics(registry, settings, logger)
     clock = SystemClock()
     ids = UuidV7Generator()
     stop = threading.Event()
@@ -159,20 +188,56 @@ def run_execution_worker(
             stop.wait(poll_interval_seconds)
 
 
-def execution_iteration(dispatcher: ExecutionDispatcher, stop: threading.Event) -> bool:
+def execution_iteration(
+    dispatcher: ExecutionDispatcher,
+    stop: threading.Event,
+    metrics: ExecutionWorkerMetrics | None = None,
+) -> bool:
     """Finalize scan, then one dispatch (DATA_MODEL §19.10). The startup probe gates only the
-    dispatch: the finalize scan makes no simulator call."""
+    dispatch: the finalize scan makes no simulator call.
+
+    M6-07: the dispatch runs in the root span ``execution.dispatch`` (its children are the
+    claim and settle transactions and the ``simulator.execute`` call), and a dispatch that
+    claimed a row is counted by outcome with its duration. Idle polls and empty finalize scans
+    are marked idle and never exported."""
     dispatcher.finalize_exhausted(stop.is_set)
     if stop.is_set() or not dispatcher.simulator_ready():
         return False
-    return dispatcher.dispatch_one() is not None
+    started = time.perf_counter()
+    with start_span("execution.dispatch") as span:
+        outcome = dispatcher.dispatch_one()
+        if outcome is None:
+            # Nothing was due: the exporter drops this trace (one per idle poll otherwise).
+            mark_idle(span)
+        else:
+            set_attributes(span, {"agentpay.dispatch.outcome": outcome.value})
+    if outcome is not None and metrics is not None:
+        metrics.observe_dispatch(outcome.value, time.perf_counter() - started)
+    return outcome is not None
+
+
+def _start_metrics(registry: CollectorRegistry, settings: Settings, log: logging.Logger) -> None:
+    port = settings.metrics_port
+    if port is None:
+        return
+    serve_metrics(registry, port, settings.metrics_host)
+    log.info("metrics.listening", extra={"port": port})
 
 
 def main_execution() -> None:
     settings = Settings()
     configure_logging(settings.log_level)
+    provider = configure_tracing("agentpay-execution-worker")
+    # One registry for this process (M6-07), served on AGENTPAY_METRICS_PORT when set.
+    registry = CollectorRegistry()
+    worker_metrics = ExecutionWorkerMetrics(
+        registry,
+        dispatch_outcomes=[outcome.value for outcome in DispatchOutcome],
+        simulator_answers=[kind.value for kind in AnswerKind],
+    )
+    business = BusinessMetrics(registry, business_metric_catalogue())
     # Both fail closed before any work: no app-role password, or no simulator URL/token.
-    simulator = simulator_client_from_settings(settings)
+    simulator = simulator_client_from_settings(settings, metrics=worker_metrics)
     engine = create_app_engine(settings)
     stop = threading.Event()
 
@@ -186,7 +251,12 @@ def main_execution() -> None:
     signal.signal(signal.SIGINT, request_stop)
 
     dispatcher = ExecutionDispatcher(
-        store=SqlExecutionDispatchStore(engine),
+        store=SqlExecutionDispatchStore(
+            engine,
+            unit_of_work=lambda bound: ObservedSqlUnitOfWork(
+                bound, business, name_worker_spans=True
+            ),
+        ),
         simulator=simulator,
         clock=SystemClock(),
         ids=UuidV7Generator(),
@@ -199,23 +269,26 @@ def main_execution() -> None:
                 max_seconds=settings.execution_retry_max_seconds,
             ),
         ),
-        reconciliation_counter=ReconciliationRequiredMetrics(CollectorRegistry()),
+        reconciliation_counter=ReconciliationRequiredMetrics(registry),
         new_correlation_id=new_correlation_id,
         sleep=time.sleep,
     )
+    _start_metrics(registry, settings, execution_logger)
     execution_logger.info(
         "execution_worker.started",
         extra={"poll_interval_seconds": settings.execution_poll_interval_seconds},
     )
     try:
         run_execution_worker(
-            lambda: execution_iteration(dispatcher, stop),
+            lambda: execution_iteration(dispatcher, stop, worker_metrics),
             settings.execution_poll_interval_seconds,
             stop,
         )
     finally:
         simulator.close()
         engine.dispose()
+        if provider is not None:
+            shutdown_tracing(provider)
         execution_logger.info("execution_worker.stopped")
 
 

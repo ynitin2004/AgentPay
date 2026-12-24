@@ -7,7 +7,7 @@ is checked out while the worker calls the simulator (ADR-031).
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 import sqlalchemy as sa
@@ -18,6 +18,7 @@ from agentpay.application.dispatch_executions import (
     DispatchDatabaseError,
 )
 from agentpay.infrastructure.db.unit_of_work import SqlUnitOfWork
+from agentpay.observability.tracing import set_attributes, start_span
 
 
 def _sqlstate(error: DBAPIError) -> str | None:
@@ -26,16 +27,31 @@ def _sqlstate(error: DBAPIError) -> str | None:
 
 
 class SqlExecutionDispatchStore:
-    def __init__(self, engine: sa.Engine) -> None:
+    """``unit_of_work`` builds each transaction's unit of work: the process entrypoint passes
+    an ``ObservedSqlUnitOfWork`` builder (metrics and span names, M6-07)."""
+
+    def __init__(
+        self,
+        engine: sa.Engine,
+        *,
+        unit_of_work: Callable[[sa.Engine], SqlUnitOfWork] = SqlUnitOfWork,
+    ) -> None:
         self._engine = engine
+        self._unit_of_work = unit_of_work
 
     @contextmanager
     def transaction(self) -> Iterator[SqlUnitOfWork]:
-        # The try spans BEGIN, every statement, the caller's commit and the rollback; the
-        # driver error stays chained for debugging but its text (row values) is never logged.
-        try:
-            with SqlUnitOfWork(self._engine) as uow:
-                uow.set_lock_timeout(LOCK_TIMEOUT_MILLISECONDS)
-                yield uow
-        except DBAPIError as error:
-            raise DispatchDatabaseError(_sqlstate(error)) from error
+        # One span per transaction (M6-07); its first execution-attempt statement names it.
+        with start_span("execution.transaction") as span:
+            # The try spans BEGIN, every statement, the caller's commit and the rollback; the
+            # driver error stays chained for debugging but its text (row values) is never
+            # logged, nor put on the span (only the SQLSTATE is).
+            try:
+                with self._unit_of_work(self._engine) as uow:
+                    uow.set_lock_timeout(LOCK_TIMEOUT_MILLISECONDS)
+                    yield uow
+            except DBAPIError as error:
+                sqlstate = _sqlstate(error)
+                if sqlstate is not None:
+                    set_attributes(span, {"agentpay.db.sqlstate": sqlstate})
+                raise DispatchDatabaseError(sqlstate) from error

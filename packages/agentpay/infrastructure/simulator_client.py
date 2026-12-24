@@ -13,10 +13,12 @@ header and never logged; simulator text is never logged or stored.
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from typing import Final
 
 import httpx2
+from opentelemetry.trace import Span, SpanKind
 
 from agentpay.application.dispatch_executions import ProbeResult
 from agentpay.domain.execution import AttemptErrorCode
@@ -28,6 +30,8 @@ from agentpay.execution.outcome import (
     classify_transport_failure,
 )
 from agentpay.infrastructure.settings import Settings
+from agentpay.observability.metrics import ExecutionWorkerMetrics
+from agentpay.observability.tracing import outgoing_trace_headers, set_attributes, start_span
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +70,9 @@ class HttpMerchantSimulator:
         timeout_seconds: float,
         *,
         transport: httpx2.BaseTransport | None = None,
+        metrics: ExecutionWorkerMetrics | None = None,
     ) -> None:
+        self._metrics = metrics
         self._client = httpx2.Client(
             base_url=base_url,
             timeout=httpx2.Timeout(timeout_seconds),
@@ -79,6 +85,34 @@ class HttpMerchantSimulator:
         )
 
     def execute(self, sent: SentExecution) -> Answer:
+        """One call in a CLIENT span ``simulator.execute`` whose W3C context is sent in
+        ``traceparent`` (M6-07). The span carries the execution ID, status and classified
+        answer only; never the token, the body or simulator text."""
+        started = time.perf_counter()
+        with start_span(
+            "simulator.execute",
+            kind=SpanKind.CLIENT,
+            attributes={
+                "http.request.method": "POST",
+                "http.route": "/v1/executions",
+                "agentpay.execution_id": str(sent.execution_id),
+            },
+        ) as span:
+            answer = self._execute(sent, span)
+            set_attributes(
+                span,
+                {
+                    "agentpay.simulator.answer": answer.kind.value,
+                    "agentpay.simulator.error_code": None
+                    if answer.error_code is None
+                    else answer.error_code.value,
+                },
+            )
+        if self._metrics is not None:
+            self._metrics.observe_simulator_call(answer.kind.value, time.perf_counter() - started)
+        return answer
+
+    def _execute(self, sent: SentExecution, span: Span) -> Answer:
         try:
             response = self._client.post(
                 "/v1/executions",
@@ -88,6 +122,7 @@ class HttpMerchantSimulator:
                     "amount_minor": sent.amount_minor,
                     "currency": sent.currency,
                 },
+                headers=outgoing_trace_headers(),
             )
         except httpx2.TransportError as error:
             failure = transport_failure_of(error)
@@ -100,6 +135,7 @@ class HttpMerchantSimulator:
                 },
             )
             return classify_transport_failure(failure)
+        set_attributes(span, {"http.response.status_code": response.status_code})
         answer = classify_response(
             response.status_code,
             response.content,
@@ -135,7 +171,10 @@ class HttpMerchantSimulator:
 
 
 def simulator_client_from_settings(
-    settings: Settings, *, transport: httpx2.BaseTransport | None = None
+    settings: Settings,
+    *,
+    transport: httpx2.BaseTransport | None = None,
+    metrics: ExecutionWorkerMetrics | None = None,
 ) -> HttpMerchantSimulator:
     """Refuses to start (``SimulatorConfigurationError``) without a usable URL and token."""
     base_url = settings.simulator_base_url
@@ -152,5 +191,5 @@ def simulator_client_from_settings(
             "AGENTPAY_SIMULATOR_SERVICE_TOKEN must be at least 32 printable ASCII bytes"
         )
     return HttpMerchantSimulator(
-        base_url, raw, settings.simulator_timeout_seconds, transport=transport
+        base_url, raw, settings.simulator_timeout_seconds, transport=transport, metrics=metrics
     )
