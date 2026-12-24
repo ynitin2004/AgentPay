@@ -1,6 +1,6 @@
 """The SQLAlchemy tables name the same tables, columns, constraints, and indexes as the M1
-identity migration, the M2 migration (f4472ce48603) and the M3 migration (f86fd9327d90),
-without a database.
+identity migration, the M2 migration (f4472ce48603), the M3 migration (f86fd9327d90) and the
+M4 migration (69a91957fb9a), without a database.
 
 This is the fast drift check. The authoritative one builds a database from the metadata and
 compares its catalog with the migrated database
@@ -20,6 +20,7 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
 from agentpay.infrastructure.db import tables
+from agentpay.infrastructure.db.schema_revision import EXPECTED_SCHEMA_REVISION
 
 MIGRATION = (
     Path(__file__).resolve().parents[2]
@@ -48,6 +49,10 @@ M2_TABLE_DDL = (
 )
 M3 = MIGRATION.with_name("20261218_f86fd9327d90_m3_budget_reservations.py")
 M3_TABLE_DDL = ("BUDGET_BUCKETS", "SPENDING_RESERVATIONS")
+M4 = MIGRATION.with_name("20261218_69a91957fb9a_m4_approvals.py")
+M4_TABLE_DDL = ("APPROVALS",)
+# The M4 statements that change tables created earlier (DATA_MODEL §18.3).
+M4_ALTERATIONS = ("MEMBERSHIP_KEY", "REQUEST_EXPIRES_AT", "REQUEST_CHECKS", "IDEMPOTENCY_CHANGES")
 
 _CREATE_TABLE = re.compile(r"CREATE TABLE agentpay\.(\w+) \(")
 _COLUMN = re.compile(
@@ -59,6 +64,12 @@ _COLUMN = re.compile(
 )
 # Added outside a CREATE TABLE: ALTER TABLE agentpay.<table> ADD CONSTRAINT <name>.
 _ADDED_CONSTRAINT = re.compile(r"ALTER TABLE agentpay\.(\w+) ADD CONSTRAINT (\w+)\s")
+# One ALTER TABLE with several clauses (the M4 revision).
+_ALTERED_TABLE = re.compile(r"ALTER TABLE agentpay\.(\w+)\s")
+_ADD_CONSTRAINT_CLAUSE = re.compile(r"\bADD CONSTRAINT (\w+)\s")
+_DROP_CONSTRAINT_CLAUSE = re.compile(r"\bDROP CONSTRAINT (\w+)\b")
+_ADD_COLUMN_CLAUSE = re.compile(r"\bADD COLUMN (\w+) (uuid|timestamptz) NULL\b")
+_DROP_NOT_NULL_CLAUSE = re.compile(r"\bALTER COLUMN (\w+) DROP NOT NULL\b")
 _CONSTRAINT = re.compile(r"CONSTRAINT (\w+)\s")
 _INDEX = re.compile(r"CREATE (?:UNIQUE )?INDEX (\w+) ON agentpay\.(\w+) ")
 
@@ -91,6 +102,22 @@ def m3() -> ModuleType:
     return _load("m3_budget_reservations_migration", M3)
 
 
+@pytest.fixture(scope="module")
+def m4() -> ModuleType:
+    return _load("m4_approvals_migration", M4)
+
+
+def _m4_alterations(m4: ModuleType) -> list[tuple[str, str]]:
+    """(table, statement) for each M4 ALTER TABLE on a table created earlier."""
+    altered = []
+    for name in M4_ALTERATIONS:
+        statement = getattr(m4, name)
+        match = _ALTERED_TABLE.search(statement)
+        assert match is not None, name
+        altered.append((match.group(1), statement))
+    return altered
+
+
 def _tables_in(module: ModuleType, names: tuple[str, ...]) -> dict[str, str]:
     found: dict[str, str] = {}
     for name in names:
@@ -105,9 +132,14 @@ def _migration_tables(migration: ModuleType) -> dict[str, str]:
     return _tables_in(migration, TABLE_DDL)
 
 
-def _all_tables(migration: ModuleType, m2: ModuleType, m3: ModuleType) -> dict[str, str]:
+def _all_tables(
+    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType
+) -> dict[str, str]:
     return (
-        _migration_tables(migration) | _tables_in(m2, M2_TABLE_DDL) | _tables_in(m3, M3_TABLE_DDL)
+        _migration_tables(migration)
+        | _tables_in(m2, M2_TABLE_DDL)
+        | _tables_in(m3, M3_TABLE_DDL)
+        | _tables_in(m4, M4_TABLE_DDL)
     )
 
 
@@ -127,36 +159,54 @@ def _type_name(column: sa.Column[Any]) -> str:
 
 
 def test_the_metadata_has_exactly_the_migrations_tables(
-    migration: ModuleType, m2: ModuleType, m3: ModuleType
+    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType
 ) -> None:
     assert set(tables.metadata.tables) == {
-        f"agentpay.{name}" for name in _all_tables(migration, m2, m3)
+        f"agentpay.{name}" for name in _all_tables(migration, m2, m3, m4)
     }
 
 
 def test_columns_types_and_nullability_match(
-    migration: ModuleType, m2: ModuleType, m3: ModuleType
+    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType
 ) -> None:
-    for name, ddl in _all_tables(migration, m2, m3).items():
+    for name, ddl in _all_tables(migration, m2, m3, m4).items():
         expected = [(c, t, n == "NULL") for c, t, n in _COLUMN.findall(ddl)]
+        # M4 appends nullable columns and drops one NOT NULL on earlier tables.
+        for table_name, statement in _m4_alterations(m4):
+            if table_name != name:
+                continue
+            relaxed = set(_DROP_NOT_NULL_CLAUSE.findall(statement))
+            expected = [(c, t, nullable or c in relaxed) for c, t, nullable in expected]
+            expected += [(c, t, True) for c, t in _ADD_COLUMN_CLAUSE.findall(statement)]
         table = tables.metadata.tables[f"agentpay.{name}"]
         actual = [(c.name, _type_name(c), bool(c.nullable)) for c in table.columns]
         assert actual == expected, name
 
 
 def test_constraint_names_match(
-    migration: ModuleType, path_and_reason: ModuleType, m2: ModuleType, m3: ModuleType
+    migration: ModuleType,
+    path_and_reason: ModuleType,
+    m2: ModuleType,
+    m3: ModuleType,
+    m4: ModuleType,
 ) -> None:
-    for name, ddl in _all_tables(migration, m2, m3).items():
+    for name, ddl in _all_tables(migration, m2, m3, m4).items():
         table = tables.metadata.tables[f"agentpay.{name}"]
         actual = {str(c.name) for c in table.constraints}
-        added = {constraint for t, constraint, _ in path_and_reason.ADDED if t == name}
-        added |= {constraint for t, constraint in _later_added_constraints(m2, m3) if t == name}
-        assert actual == set(_CONSTRAINT.findall(ddl)) | added, name
+        expected = set(_CONSTRAINT.findall(ddl))
+        expected |= {constraint for t, constraint, _ in path_and_reason.ADDED if t == name}
+        expected |= {constraint for t, constraint in _later_added_constraints(m2, m3) if t == name}
+        for table_name, statement in _m4_alterations(m4):
+            if table_name == name:
+                expected -= set(_DROP_CONSTRAINT_CLAUSE.findall(statement))
+                expected |= set(_ADD_CONSTRAINT_CLAUSE.findall(statement))
+        assert actual == expected, name
 
 
-def test_index_names_match(migration: ModuleType, m2: ModuleType, m3: ModuleType) -> None:
-    statements = "\n".join((*migration.INDEXES, *m2.INDEXES, *m3.INDEXES))
+def test_index_names_match(
+    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType
+) -> None:
+    statements = "\n".join((*migration.INDEXES, *m2.INDEXES, *m3.INDEXES, *m4.REQUEST_INDEXES))
     expected = {(index, table) for index, table in _INDEX.findall(statements)}
     actual = {
         (str(index.name), table.name)
@@ -218,7 +268,11 @@ def test_the_hardening_revision_replaces_checks_of_the_identity_revision(
 
 
 def test_the_metadata_checks_are_the_latest_definitions(
-    hardening: ModuleType, path_and_reason: ModuleType, m2: ModuleType, m3: ModuleType
+    hardening: ModuleType,
+    path_and_reason: ModuleType,
+    m2: ModuleType,
+    m3: ModuleType,
+    m4: ModuleType,
 ) -> None:
     checks = _check_texts()
     latest = {constraint: after for _t, constraint, _b, after in hardening.CHANGES}
@@ -228,8 +282,51 @@ def test_the_metadata_checks_are_the_latest_definitions(
     latest |= {constraint: m2.NAME_CHECK for _t, constraint in m2.NAME_CHECKS}
     latest |= {constraint: after for _t, constraint, _b, after in m3.CHANGES}
     latest |= {constraint: definition for _t, constraint, definition in m3.ADDED}
+    # The three M4 replacements whose definitions the revision names (DATA_MODEL §18.3); the
+    # integration catalogue comparison covers every other M4 CHECK.
+    latest["purchase_requests_status_valid"] = m4.STATUS_AFTER
+    latest["idempotency_records_operation_valid"] = m4.OPERATION_AFTER
+    latest["idempotency_records_response_status_valid"] = m4.RESPONSE_STATUS_AFTER
     for constraint, definition in latest.items():
         assert checks[constraint] == definition, constraint
+    assert "purchase_requests_decision_status_m2" not in checks
+
+
+def test_the_m4_revision_restores_the_m2_definitions_and_follows_m3(
+    m2: ModuleType, m3: ModuleType, m4: ModuleType
+) -> None:
+    assert m4.down_revision == m3.revision
+    assert m4.revision == EXPECTED_SCHEMA_REVISION
+
+    def squeezed(text: str) -> str:
+        return "".join(text.split())
+
+    # The downgrade restores what M2 created, verbatim (M3 did not change these).
+    for ddl, constraint, before in (
+        (m2.PURCHASE_REQUESTS, "purchase_requests_status_valid", m4.STATUS_BEFORE),
+        (m2.PURCHASE_REQUESTS, "purchase_requests_decision_status_m2", m4.DECISION_STATUS_M2),
+        (m2.IDEMPOTENCY_RECORDS, "idempotency_records_operation_valid", m4.OPERATION_BEFORE),
+        (
+            m2.IDEMPOTENCY_RECORDS,
+            "idempotency_records_response_status_valid",
+            m4.RESPONSE_STATUS_BEFORE,
+        ),
+    ):
+        assert squeezed(f"{constraint} CHECK ({before})") in squeezed(ddl), constraint
+        assert squeezed(f"CONSTRAINT {constraint} CHECK ({before})") in squeezed(
+            m4.REQUEST_RESTORE + m4.IDEMPOTENCY_RESTORE
+        ), constraint
+    assert tables.PURCHASE_STATUSES == ("DENIED", "PENDING_APPROVAL", "APPROVED", "EXPIRED")
+    status_after = "status IN (" + ", ".join(f"'{s}'" for s in tables.PURCHASE_STATUSES) + ")"
+    assert status_after == m4.STATUS_AFTER
+    operations = ", ".join(f"'{op}'" for op in tables.IDEMPOTENCY_OPERATIONS)
+    assert f"operation IN ({operations})" == m4.OPERATION_AFTER
+    # The approve-time catalogue: the purchase catalogue with AGENT_REVOKED after
+    # AGENT_SUSPENDED (OQ-M4-9), as the approvals CHECK lists it.
+    approval_codes = tables.APPROVAL_REASON_CODES
+    assert approval_codes == ("AGENT_SUSPENDED", "AGENT_REVOKED", *tables.PURCHASE_REASON_CODES[1:])
+    listed = m4.APPROVALS.split("revalidation_reason_codes <@ ARRAY[", 1)[1].split("]", 1)[0]
+    assert tuple(re.findall(r"'(\w+)'", listed)) == tables.APPROVAL_REASON_CODES
 
 
 def test_the_m3_revision_restores_the_m2_definitions_and_follows_m2(

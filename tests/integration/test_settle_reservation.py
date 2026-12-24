@@ -137,7 +137,9 @@ class Ledger:
                                                      "policy_snapshot": Jsonb({"limits": []}),
                                                      "request_hash": b"\x03" * 32,
                                                      "created_at": created,
-                                                     "updated_at": created})  # fmt: skip
+                                                     "updated_at": created,
+                                                     # 69a91957fb9a: the reservation's.
+                                                     "expires_at": created + TTL})  # fmt: skip
             self.conn.execute(
                 "UPDATE agentpay.budget_buckets SET reserved_minor = reserved_minor + %s"
                 " WHERE tenant_id = %s AND agent_id = %s AND currency = 'INR'"

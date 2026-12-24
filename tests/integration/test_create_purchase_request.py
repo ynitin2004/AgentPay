@@ -259,9 +259,13 @@ def test_each_decision_is_stored_with_its_version_snapshot_audit_and_response(
         "reservation": None if decision == "DENY" else body["reservation"],
         "created_at": body["created_at"],
         "updated_at": body["created_at"],
+        # M4 (API_SPEC §6.14, §16.2): the reservation's deadline, null for DENY; no approval yet.
+        "expires_at": None if decision == "DENY" else body["reservation"]["expires_at"],
+        "approval": None,
     }
     # The reservation member sits between policy_version and created_at (API_SPEC §6.14).
     assert list(body)[12:15] == ["policy_version", "reservation", "created_at"]
+    assert list(body)[-3:] == ["updated_at", "expires_at", "approval"]
     [row] = env.purchases()
     assert str(row["id"]) == body["request_id"]
     assert (row["decision"], row["status"], row["reason_codes"]) == (decision, status, codes)
@@ -382,11 +386,10 @@ def test_no_request_reaches_authorized_even_by_direct_insert(env: Env) -> None:
             " request_hash, created_at, updated_at FROM agentpay.purchase_requests WHERE id = %s",
             (uuid.uuid4(), row["id"]),
         )
-    # Both CHECKs refuse it; PostgreSQL names the first one it evaluates.
-    assert caught.value.diag.constraint_name in {
-        "purchase_requests_status_valid",
-        "purchase_requests_decision_status_m2",
-    }
+    # From 69a91957fb9a the BEFORE INSERT trigger refuses a status a request is never born in,
+    # before purchase_requests_status_valid and purchase_requests_decision_status (which also
+    # refuse it) are evaluated.
+    assert caught.value.diag.constraint_name == "purchase_requests_created_status"
 
 
 # ---- idempotency (API_SPEC §5.2) -------------------------------------------------------------

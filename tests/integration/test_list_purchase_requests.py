@@ -43,6 +43,8 @@ REPRESENTATION_KEYS = {
     "reservation",  # M3 (API_SPEC §6.14)
     "created_at",
     "updated_at",
+    "expires_at",  # M4 (API_SPEC §6.14, §16.5)
+    "approval",  # M4 (API_SPEC §16.2)
 }
 
 

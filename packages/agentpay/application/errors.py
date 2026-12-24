@@ -12,6 +12,7 @@ from typing import ClassVar
 
 from agentpay.application.ports import AuthenticationUnavailableCause
 from agentpay.domain.principals import ActorType
+from agentpay.domain.purchase import PurchaseStatus
 from agentpay.identity.rejections import AuthFailureReason
 
 
@@ -120,6 +121,26 @@ class BudgetBusyError(ApplicationError):
     the caller retries (``503``, ``Retry-After: 1``)."""
 
     code = "budget_busy"
+
+
+class PurchaseRequestNotPendingError(ApplicationError):
+    """Approve or deny on a request that is not ``PENDING_APPROVAL`` (DATA_MODEL §18.7 A2), or
+    that was past its deadline and has just been expired in the same call (A3, ``status`` is
+    ``EXPIRED``). ``409``; the idempotency key is not consumed (API_SPEC §16.7)."""
+
+    code = "purchase_request_not_pending"
+
+    def __init__(self, status: PurchaseStatus) -> None:
+        super().__init__(f"purchase request is {status.value}")
+        self.status = status
+
+
+class PurchaseRequestBusyError(ApplicationError):
+    """A row lock of an approve or deny (agent, request, reservation, bucket) was not granted
+    within the lock timeout (DATA_MODEL §18.13, A15). Everything rolled back, the key is not
+    consumed; ``503``, ``Retry-After: 1``."""
+
+    code = "purchase_request_busy"
 
 
 class CredentialNoLongerValidError(ApplicationError):

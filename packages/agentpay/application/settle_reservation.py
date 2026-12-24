@@ -1,7 +1,7 @@
-"""Commit or release a purchase's spending reservation (DATA_MODEL §17.6, §17.7, §17.13;
-ADR-095 (2), ADR-097; F-54).
+"""Commit, release or expire a purchase's spending reservation (DATA_MODEL §17.6, §17.7,
+§17.13, §18.9; ADR-095 (2), ADR-097, ADR-109; F-54).
 
-Both operations run inside a unit of work the caller owns and never commit it: M4 (approval
+These operations run inside a unit of work the caller owns and never commit it: M4 (approval
 denied, request expired) and M5 (execution settled) call them in their own transactions after
 locking the purchase request (ADR-050). They write no audit row; the caller's action records the
 outcome in its metadata.
@@ -49,6 +49,18 @@ def release_reservation(
     return _settle(uow, tenant_id, purchase_request_id, now, ReservationStatus.RELEASED)
 
 
+def expire_reservation(
+    uow: UnitOfWork, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID, now: datetime
+) -> SettleResult:
+    """``HELD -> EXPIRED`` only when ``expires_at <= now`` (BR-8): ``reserved -= amount``.
+
+    Called by ``expire_purchase_request`` (DATA_MODEL §18.9 E2, E3) under the request lock. A
+    row still ``HELD`` after the guarded update is a hold that is not due while its request is
+    (AP-9 broken) and raises ``InvariantViolationError``, as any unseen ``HELD`` row does here.
+    """
+    return _settle(uow, tenant_id, purchase_request_id, now, ReservationStatus.EXPIRED)
+
+
 def _settle(
     uow: UnitOfWork,
     tenant_id: uuid.UUID,
@@ -70,8 +82,9 @@ def _settle(
             return SettleResult(SettleOutcome.NOT_FOUND, None)
         if current.status is ReservationStatus.HELD:
             # The conditional UPDATE matched nothing yet the row reads HELD: it was not visible
-            # to the UPDATE. A caller that locked the purchase first (ADR-050) cannot see this,
-            # because the reservation commits with its purchase.
+            # to the UPDATE, or (EXPIRED only) it is not due. A caller that locked the purchase
+            # first (ADR-050) sees neither: the reservation commits with its purchase and
+            # shares its deadline (AP-9).
             raise InvariantViolationError()
         return SettleResult(SettleOutcome.NOT_HELD, current)
 

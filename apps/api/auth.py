@@ -28,6 +28,7 @@ from agentpay.application.authenticate_request import (
 from agentpay.application.context import (
     AdminContext,
     AgentContext,
+    ApproverContext,
     PlatformAdminContext,
     RequestOrigin,
 )
@@ -164,7 +165,8 @@ _INSUFFICIENT_ROLE_DETAIL = "The caller lacks the role this endpoint requires."
 
 class HumanAccess:
     """Dependencies for endpoints only humans may call: ``tenant_admin`` (the ``/v1/agents``
-    administration endpoints) and ``platform_admin`` (``POST /v1/tenants``), API_SPEC §4.2.
+    administration endpoints), ``approver`` (the approval queue, approve and deny, M4) and
+    ``platform_admin`` (``POST /v1/tenants``), API_SPEC §4.2.
 
     The ``Authorization`` header is classified and checked exactly as for agent endpoints, so
     R1-R11 answer the same way here. An agent credential that authenticates is then refused
@@ -191,6 +193,16 @@ class HumanAccess:
             actor=Actor.human(human.human_principal_id),
             correlation_id=origin.correlation_id,
         )
+
+    def approver(self, request: Request) -> ApproverContext:
+        """A human with ``approver`` in its tenant (API_SPEC §16.1-§16.4), or a ``401`` /
+        ``403`` / ``503``. Any agent credential is R12 whatever its scopes; a human without
+        the role (``tenant_admin`` only, a ``platform_admin`` with no membership, no
+        membership) is R14 with ``required_role: approver`` (ADR-099)."""
+        origin = request_origin(request)
+        human = self._human(request, origin, HumanAuthority.APPROVER)
+        # check_human_authority allowed it, so of() cannot refuse.
+        return ApproverContext.of(human, origin.correlation_id)
 
     def platform_admin(self, request: Request) -> PlatformAdminContext:
         """A human with the ``platform_admin`` flag, or a ``401`` / ``403`` / ``503``.

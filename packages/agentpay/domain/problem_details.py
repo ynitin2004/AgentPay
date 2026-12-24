@@ -50,6 +50,9 @@ class ProblemCode(StrEnum):
     IDEMPOTENCY_IN_PROGRESS = "idempotency_in_progress"
     # M3 budget step (API_SPEC §2.2 "Added in M3", ADR-095 (5)).
     BUDGET_BUSY = "budget_busy"
+    # M4 approve and deny (API_SPEC §2.2 "Added in M4", §16.3).
+    PURCHASE_REQUEST_NOT_PENDING = "purchase_request_not_pending"
+    PURCHASE_REQUEST_BUSY = "purchase_request_busy"
 
 
 _TITLES: dict[ProblemCode, str] = {
@@ -83,6 +86,8 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.IDEMPOTENCY_KEY_CONFLICT: "Idempotency key reused with a different request",
     ProblemCode.IDEMPOTENCY_IN_PROGRESS: "Idempotency key in use",
     ProblemCode.BUDGET_BUSY: "Budget busy",
+    ProblemCode.PURCHASE_REQUEST_NOT_PENDING: "Purchase request not pending",
+    ProblemCode.PURCHASE_REQUEST_BUSY: "Purchase request busy",
 }
 
 

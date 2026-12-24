@@ -11,8 +11,10 @@ from collections.abc import Callable
 from types import TracebackType
 from typing import Protocol, Self
 
+from agentpay.application.errors import ApplicationError
 from agentpay.application.repositories import (
     AgentRepository,
+    ApprovalRepository,
     AuditEventRepository,
     BudgetBucketRepository,
     CredentialRepository,
@@ -83,6 +85,15 @@ class UnitOfWork(Protocol):
         """Bound every row-lock wait for the rest of this transaction (``SET LOCAL
         lock_timeout``). A wait past it raises; the repository says what it maps to."""
         ...
+
+    def raise_on_lock_timeout(self, error: type[ApplicationError]) -> None:
+        """For the rest of this unit of work, a lock-wait timeout that no repository mapped
+        leaves the ``with`` block as ``error()``, after the rollback (approve and deny map
+        every such wait to ``503 purchase_request_busy``, DATA_MODEL §18.13)."""
+        ...
+
+    @property
+    def approvals(self) -> ApprovalRepository: ...
 
 
 UnitOfWorkFactory = Callable[[], UnitOfWork]

@@ -130,6 +130,8 @@ class World:
     purchase_id: uuid.UUID
     bucket_id: uuid.UUID
     reservation_id: uuid.UUID
+    at_m3_revision: bool = False
+    """True in a database migrated only to f86fd9327d90, before ``expires_at`` exists."""
 
     def purchase(self, **overrides: Any) -> Row:
         row: Row = {"id": _id(), "tenant_id": self.tenant_id, "agent_id": self.agent_id,
@@ -139,7 +141,11 @@ class World:
                     "reason_codes": ["WITHIN_POLICY"], "policy_version_id": self.version_id,
                     "policy_snapshot": Jsonb({"limits": []}), "request_hash": b"\x03" * 32,
                     "created_at": NOW, "updated_at": NOW}  # fmt: skip
-        return row | overrides
+        row |= overrides
+        if "expires_at" not in overrides and not self.at_m3_revision:
+            # From 69a91957fb9a: the reservation's deadline, none for DENY (test_m4_schema.py).
+            row["expires_at"] = None if row["decision"] == "DENY" else NOW + TTL
+        return row
 
     def denied(self, *reasons: str, **overrides: Any) -> Row:
         return self.purchase(status="DENIED", decision="DENY", reason_codes=list(reasons),
@@ -172,11 +178,11 @@ class World:
         return self.purchase(**overrides)
 
 
-def _build_world(conn: psycopg.Connection) -> World:
+def _build_world(conn: psycopg.Connection, *, at_m3_revision: bool = False) -> World:
     tenant_id, agent_id, other_agent_id, principal_id, policy_id = (_id() for _ in range(5))
     w = World(conn=conn, tenant_id=tenant_id, agent_id=agent_id, other_agent_id=other_agent_id,
               version_id=_id(), purchase_id=_id(), bucket_id=_id(),
-              reservation_id=_id())  # fmt: skip
+              reservation_id=_id(), at_m3_revision=at_m3_revision)  # fmt: skip
     _insert(conn, "tenants", {"id": tenant_id, "name": _unique("tenant"), "status": "ACTIVE",
                               "created_at": NOW})  # fmt: skip
     for aid in (agent_id, other_agent_id):
@@ -985,21 +991,21 @@ def test_upgrade_downgrade_upgrade_changes_exactly_the_m3_objects(
 
 def _daily_limit_purchase(conn: psycopg.Connection) -> str:
     with conn.transaction():
-        w = _build_world(conn)
+        w = _build_world(conn, at_m3_revision=True)
         _insert(conn, "purchase_requests", w.denied("DAILY_LIMIT_EXCEEDED"))
     return "purchase_requests_reason_codes_valid"
 
 
 def _system_audit_row(conn: psycopg.Connection) -> str:
     with conn.transaction():
-        w = _build_world(conn)
+        w = _build_world(conn, at_m3_revision=True)
         _insert(conn, "audit_events", _audit(w, resource_type="tenant"))
     return "audit_events_actor_id_matches_type"
 
 
 def _reservation_audit_row(conn: psycopg.Connection) -> str:
     with conn.transaction():
-        w = _build_world(conn)
+        w = _build_world(conn, at_m3_revision=True)
         _insert(conn, "audit_events", _audit(w, actor_type="operator"))
     return "audit_events_resource_type_valid"
 

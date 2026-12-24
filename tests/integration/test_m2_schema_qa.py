@@ -184,7 +184,13 @@ class World:
             "created_at": NOW,
             "updated_at": NOW,
         }
-        return {**row, **o}
+        merged = {**row, **o}
+        # From M4 (DATA_MODEL §18.3, AP-7): a deadline on every non-DENY row, NULL on a DENY.
+        if "expires_at" not in o:
+            merged["expires_at"] = (
+                None if merged["decision"] == "DENY" else NOW + timedelta(hours=1)
+            )
+        return merged
 
     def record_row(self, a: Agent, resource_id: uuid.UUID, **o: Any) -> dict[str, Any]:
         row = {
@@ -248,9 +254,17 @@ def world(app: psycopg.Connection) -> Iterator[World]:
 # ---- privileges (§16.4) ----------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("table", ["policy_versions", "policy_limits", "purchase_requests"])
-def test_the_application_role_holds_update_on_no_column_of_an_immutable_table(
-    app: psycopg.Connection, table: str
+@pytest.mark.parametrize(
+    ("table", "updatable"),
+    [
+        ("policy_versions", set()),
+        ("policy_limits", set()),
+        # M4 (DATA_MODEL §18.5): status and updated_at only, for the trigger-guarded transitions.
+        ("purchase_requests", {"status", "updated_at"}),
+    ],
+)
+def test_the_application_role_holds_update_only_on_the_granted_columns(
+    app: psycopg.Connection, table: str, updatable: set[str]
 ) -> None:
     granted = app.execute(
         "SELECT a.attname FROM pg_catalog.pg_attribute a"
@@ -258,7 +272,7 @@ def test_the_application_role_holds_update_on_no_column_of_an_immutable_table(
         " AND has_column_privilege(current_user, a.attrelid, a.attnum, 'UPDATE')",
         (f"{SCHEMA}.{table}",),
     ).fetchall()
-    assert granted == []
+    assert {str(name) for (name,) in granted} == updatable
 
 
 @pytest.mark.parametrize(
@@ -267,9 +281,11 @@ def test_the_application_role_holds_update_on_no_column_of_an_immutable_table(
         ("policy_versions", "allowed_merchants"),
         ("policy_versions", "version"),
         ("policy_limits", "per_transaction_max_minor"),
-        ("purchase_requests", "status"),
         ("purchase_requests", "decision"),
         ("purchase_requests", "amount_minor"),
+        ("purchase_requests", "reason_codes"),
+        ("purchase_requests", "expires_at"),
+        ("purchase_requests", "created_at"),
         ("spending_policies", "agent_id"),
         ("spending_policies", "tenant_id"),
         ("idempotency_records", "request_hash"),
@@ -376,17 +392,17 @@ _DECISION_ROWS = {
 @pytest.mark.parametrize("status", [*_LATER_STATES, "authorized", "approved", "Approved"])
 @pytest.mark.parametrize("decision", list(_DECISION_ROWS))
 def test_no_post_creation_status_can_be_stored(world: World, status: str, decision: str) -> None:
+    # M4 (DATA_MODEL §18.4): the BEFORE INSERT trigger refuses any status a request is not born
+    # in, ahead of the CHECKs, so one name is expected for every case (EXPIRED included, which
+    # purchase_requests_status_valid now lists).
     row = world.purchase_row(
         world.agents["a1"], status=status, decision=decision, **_DECISION_ROWS[decision]
     )
     caught = _refused(world.conn, errors.CheckViolation, "purchase_requests", row)
-    assert _constraint(caught) in {
-        "purchase_requests_status_valid",
-        "purchase_requests_decision_status_m2",
-    }
+    assert _constraint(caught) == "purchase_requests_created_status"
 
 
-def test_the_status_check_lists_only_the_m2_states(migrator: psycopg.Connection) -> None:
+def test_the_status_check_lists_exactly_the_m4_states(migrator: psycopg.Connection) -> None:
     (definition,) = migrator.execute(
         "SELECT pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint"
         " WHERE conname = 'purchase_requests_status_valid'"
@@ -395,19 +411,28 @@ def test_the_status_check_lists_only_the_m2_states(migrator: psycopg.Connection)
         "DENIED",
         "PENDING_APPROVAL",
         "APPROVED",
+        "EXPIRED",
     }
 
 
 @pytest.mark.parametrize(
     ("decision", "status"),
-    [("DENY", "APPROVED"), ("AUTHORIZE", "DENIED"), ("REQUIRE_HUMAN_APPROVAL", "APPROVED")],
+    [
+        ("DENY", "APPROVED"),
+        ("DENY", "PENDING_APPROVAL"),
+        ("AUTHORIZE", "DENIED"),
+        ("AUTHORIZE", "PENDING_APPROVAL"),
+    ],
 )
 def test_status_must_follow_the_decision(world: World, decision: str, status: str) -> None:
+    # DENY is DENIED; AUTHORIZE never pending or denied. From ADR-111 the insert trigger refuses
+    # any non-creation pair first (purchase_requests_created_status); the CHECK
+    # purchase_requests_decision_status still backs it (test_m4_schema.py tests it alone).
     row = world.purchase_row(
         world.agents["a1"], decision=decision, status=status, **_DECISION_ROWS[decision]
     )
     caught = _refused(world.conn, errors.CheckViolation, "purchase_requests", row)
-    assert _constraint(caught) == "purchase_requests_decision_status_m2"
+    assert _constraint(caught) == "purchase_requests_created_status"
 
 
 @pytest.mark.parametrize(
@@ -617,7 +642,9 @@ def test_an_idempotency_record_cannot_point_at_another_agents_purchase(
 # ---- the deferred current_version FK (PR-3) ------------------------------------------------------
 
 
-def test_the_two_m2_deferred_fks_are_initially_deferred(migrator: psycopg.Connection) -> None:
+def test_the_deferred_fks_are_exactly_the_m2_pair_and_the_m4_approval_fk(
+    migrator: psycopg.Connection,
+) -> None:
     rows = migrator.execute(
         "SELECT k.conname, k.condeferrable, k.condeferred FROM pg_catalog.pg_constraint k"
         " JOIN pg_catalog.pg_namespace n ON n.oid = k.connamespace"
@@ -625,6 +652,7 @@ def test_the_two_m2_deferred_fks_are_initially_deferred(migrator: psycopg.Connec
         (SCHEMA,),
     ).fetchall()
     assert rows == [
+        ("idempotency_records_approval_fkey", True, True),  # M4, DATA_MODEL §18.3
         ("idempotency_records_resource_fkey", True, True),
         ("spending_policies_current_version_fkey", True, True),
     ]
@@ -712,6 +740,13 @@ def test_one_record_per_scope(world: World) -> None:
         ({"idempotency_key": "k" * 129}, "idempotency_records_key_format"),
         ({"idempotency_key": ""}, "idempotency_records_key_format"),
         ({"operation": "purchase_request.approve"}, "idempotency_records_operation_valid"),
+        # M4: the same unknown operation in a human shape, so only operation_valid is broken.
+        (
+            {"operation": "approval.cancel", "agent_id": None, "human_principal_id": _id()},
+            "idempotency_records_operation_valid",
+        ),
+        # M4 principal shape: an agent-owned create also carrying a human.
+        ({"human_principal_id": _id()}, "idempotency_records_principal_shape"),
         (
             {"response_status": 200, "response_body": b"{}"},
             "idempotency_records_response_status_valid",

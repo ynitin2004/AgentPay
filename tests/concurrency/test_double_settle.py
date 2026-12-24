@@ -478,11 +478,17 @@ def test_f55_settles_racing_two_janitor_passes_end_in_exactly_one_terminal_state
     # Exactly one winner per reservation: the settlers won exactly the non-EXPIRED rows.
     assert settled == {rid: s for rid, s in final.items() if s != "EXPIRED"}
     assert len(pass_results) == passes
-    assert sum(p.expired for p in pass_results) == len(expired)
+    # From M4 the passes are request-driven (ADR-109). The settlers call the settle primitive
+    # without the request lock and never move a request (that is M5's caller's job), so every
+    # request is still open and due and is expired exactly once, by one of the two passes;
+    # only holds the settlers had not closed expire as holds (§18.9 E2). Kept as direct
+    # settles: commit has no M4 path; deny racing the janitor is in test_approval_races.py.
+    assert sum(p.expired for p in pass_results) == len(reservations)
     for p in pass_results:
-        # Each pass read every candidate before the race began.
-        assert p.expired + p.skipped == len(reservations), p
-        assert (p.busy, p.failed, p.stopped_early) == (0, 0, False), p
+        # Each pass read every candidate before the race began; the other pass's wins show as
+        # busy (SKIP LOCKED) or skipped (already expired when locked).
+        assert p.expired + p.skipped + p.busy == len(reservations), p
+        assert (p.failed, p.stopped_early) == (0, False), p
     assert expired and settled, "the race never overlapped; the test proved nothing"
     audit = app.execute(
         "SELECT resource_id FROM agentpay.audit_events WHERE tenant_id = ANY(%s)"
@@ -490,6 +496,20 @@ def test_f55_settles_racing_two_janitor_passes_end_in_exactly_one_terminal_state
         (list(tenant_ids),),
     ).fetchall()
     assert sorted(row[0] for row in audit) == sorted(expired)  # exactly one row each
+    by_request = {r.purchase_request_id: r.id for r in reservations}
+    request_rows = app.execute(
+        "SELECT r.id, r.status, a.metadata ->> 'reservation_status'"
+        " FROM agentpay.purchase_requests r LEFT JOIN agentpay.audit_events a"
+        " ON a.resource_id = r.id AND a.action = 'purchase_request.expired'"
+        " WHERE r.id = ANY(%s)",
+        (list(by_request),),
+    ).fetchall()
+    # One expiry row per request (a second would be a second row here), recording the hold as
+    # the winning pass found it under the request lock.
+    assert sorted(request_rows) == sorted(
+        (request_id, "EXPIRED", final[reservation_id])
+        for request_id, reservation_id in by_request.items()
+    )
     _assert_counters(app, tenants, reservations, final)
     for tenant_id in tenant_ids:
         assert_reconciled(engine, since=EARLIEST, tenant_id=tenant_id)

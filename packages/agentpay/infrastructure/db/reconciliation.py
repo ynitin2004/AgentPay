@@ -1,11 +1,12 @@
-"""Reconciliation queries for budgets and reservations (DATA_MODEL §17.9, task M3-12).
+"""Reconciliation queries for budgets, reservations, requests and approvals (DATA_MODEL §17.9,
+task M3-12; §18.10, task M4-12).
 
 Read-only, no locks, runnable as ``agentpay_app``. Each query returns the rows that violate an
 invariant; an empty list is the pass. A non-empty result is a bug to investigate, never
 something to auto-correct, so nothing here writes.
 
-Both run on the caller's snapshot: query (a) is exact only when no reserve or settle is in
-flight (tests run it after joining their threads).
+All run on the caller's snapshot: they are exact only when no reserve, settle, approve, deny or
+expiry is in flight (tests run them after joining their threads).
 """
 
 from __future__ import annotations
@@ -17,10 +18,19 @@ from datetime import date, datetime
 import sqlalchemy as sa
 
 from agentpay.infrastructure.db.tables import (
+    approvals,
     budget_buckets,
     purchase_requests,
     spending_reservations,
 )
+
+# Request states that hold budget in M4 (AP-9). M5 widens this list with its states.
+_OPEN_REQUEST_STATUSES = ("PENDING_APPROVAL", "APPROVED")
+
+
+def _require_aware(value: datetime, name: str) -> None:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware")
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +57,33 @@ class DecisionDiscrepancy:
     purchase_request_id: uuid.UUID
     decision: str
     reservation_id: uuid.UUID | None
+
+
+@dataclass(frozen=True, slots=True)
+class RequestReservationDiscrepancy:
+    """A ``HELD`` reservation under a request that is not open, an unexpired open request without
+    a ``HELD`` reservation, or a request and reservation with different deadlines (AP-7, AP-9)."""
+
+    tenant_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    status: str
+    expires_at: datetime | None
+    reservation_id: uuid.UUID | None
+    reservation_status: str | None
+    reservation_expires_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalDiscrepancy:
+    """An approval whose outcome disagrees with its request's status, or a human-approval request
+    that left ``PENDING_APPROVAL`` as approved or denied with no approval row (AP-11)."""
+
+    tenant_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    status: str
+    decision: str
+    approval_id: uuid.UUID | None
+    outcome: str | None
 
 
 def bucket_discrepancies(
@@ -140,8 +177,7 @@ def decision_discrepancies(
 ) -> list[DecisionDiscrepancy]:
     """Query (b). ``since`` is the M3 deployment instant: purchases created before it have no
     reservation by design, so only a ``DENY`` with a reservation is reported for them."""
-    if since.tzinfo is None or since.utcoffset() is None:
-        raise ValueError("since must be timezone-aware")
+    _require_aware(since, "since")
     pr = purchase_requests
     r = spending_reservations
     statement = (
@@ -163,6 +199,104 @@ def decision_discrepancies(
             purchase_request_id=row.id,
             decision=row.decision,
             reservation_id=row.reservation_id,
+        )
+        for row in connection.execute(statement)
+    ]
+
+
+def request_reservation_discrepancies(
+    connection: sa.Connection,
+    *,
+    now: datetime,
+    tenant_id: uuid.UUID | None = None,
+) -> list[RequestReservationDiscrepancy]:
+    """Query (c). ``now`` is the caller's clock: an open request whose deadline is after it must
+    still hold its reservation; one at or past it may be waiting for the janitor."""
+    _require_aware(now, "now")
+    pr = purchase_requests
+    r = spending_reservations
+    is_open = pr.c.status.in_(_OPEN_REQUEST_STATUSES)
+    statement = (
+        sa.select(
+            pr.c.tenant_id,
+            pr.c.id,
+            pr.c.status,
+            pr.c.expires_at,
+            r.c.id.label("reservation_id"),
+            r.c.status.label("reservation_status"),
+            r.c.expires_at.label("reservation_expires_at"),
+        )
+        .select_from(pr.outerjoin(r, r.c.purchase_request_id == pr.c.id))
+        .where(
+            sa.or_(
+                sa.and_(r.c.status == "HELD", sa.not_(is_open)),
+                sa.and_(
+                    is_open,
+                    pr.c.expires_at > now,
+                    sa.or_(r.c.id.is_(None), r.c.status != "HELD"),
+                ),
+                sa.and_(r.c.id.is_not(None), pr.c.expires_at.is_distinct_from(r.c.expires_at)),
+            )
+        )
+        .order_by(pr.c.tenant_id, pr.c.id)
+    )
+    if tenant_id is not None:
+        statement = statement.where(pr.c.tenant_id == tenant_id)
+    return [
+        RequestReservationDiscrepancy(
+            tenant_id=row.tenant_id,
+            purchase_request_id=row.id,
+            status=row.status,
+            expires_at=row.expires_at,
+            reservation_id=row.reservation_id,
+            reservation_status=row.reservation_status,
+            reservation_expires_at=row.reservation_expires_at,
+        )
+        for row in connection.execute(statement)
+    ]
+
+
+def approval_discrepancies(
+    connection: sa.Connection,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> list[ApprovalDiscrepancy]:
+    """Query (d). An approved request may since have expired; a denied one never changes."""
+    pr = purchase_requests
+    a = approvals
+    statement = (
+        sa.select(
+            pr.c.tenant_id,
+            pr.c.id,
+            pr.c.status,
+            pr.c.decision,
+            a.c.id.label("approval_id"),
+            a.c.outcome,
+        )
+        .select_from(pr.outerjoin(a, a.c.purchase_request_id == pr.c.id))
+        .where(
+            sa.or_(
+                sa.and_(a.c.outcome == "APPROVED", pr.c.status.not_in(("APPROVED", "EXPIRED"))),
+                sa.and_(a.c.outcome == "DENIED", pr.c.status != "DENIED"),
+                sa.and_(
+                    a.c.id.is_(None),
+                    pr.c.decision == "REQUIRE_HUMAN_APPROVAL",
+                    pr.c.status.in_(("APPROVED", "DENIED")),
+                ),
+            )
+        )
+        .order_by(pr.c.tenant_id, pr.c.id)
+    )
+    if tenant_id is not None:
+        statement = statement.where(pr.c.tenant_id == tenant_id)
+    return [
+        ApprovalDiscrepancy(
+            tenant_id=row.tenant_id,
+            purchase_request_id=row.id,
+            status=row.status,
+            decision=row.decision,
+            approval_id=row.approval_id,
+            outcome=row.outcome,
         )
         for row in connection.execute(statement)
     ]

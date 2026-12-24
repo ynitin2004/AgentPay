@@ -26,6 +26,12 @@ invariant against the bucket's own ``limit_minor`` (the limit of its last admiss
 lowered policy does not rewrite; the policy limit decides only whether the *next* request fits.
 After every step the §17.9 reconciliation (scoped to the tenant) must be empty.
 
+Adapted for M4-05 (ADR-109): the janitor is request-driven, so the model also tracks each
+request's status. A due open request expires whatever its hold's status; only a ``HELD`` hold
+moves a counter. Settles stay direct ``commit_reservation``/``release_reservation`` calls (the
+primitive M5 calls; no M4 path commits), which move no request; approve and deny are exercised
+by the M4-09 machine in ``test_approval_state_machine.py``.
+
 Reproducible: ``derandomize=True`` with ``database=None`` makes Hypothesis generate the same
 examples on every run (the recorded seed is the fixed derandomized one); ``print_blob=True``
 prints a reproduction blob for any failure.
@@ -131,6 +137,13 @@ class ModelReservation:
     period: date
     expires_at: datetime
     status: ReservationStatus
+    request_status: str
+    """The purchase request's status. From M4 (ADR-109) the janitor expires open, due requests,
+    whatever their hold's status: a request whose hold was settled directly here (the M5 settle
+    primitive, which moves no request) still expires as a request, with no counter change."""
+
+
+OPEN_REQUEST = frozenset({"PENDING_APPROVAL", "APPROVED"})
 
 
 @dataclass(frozen=True)
@@ -280,7 +293,11 @@ class BudgetMachine(RuleBasedStateMachine):
         bucket.reserved += amount
         bucket.limit = self.policy_limit  # ADR-092: the limit of the last admission
         self.reservations[creation.request_id] = ModelReservation(
-            amount, period, now + timedelta(seconds=TTL_SECONDS), ReservationStatus.HELD
+            amount,
+            period,
+            now + timedelta(seconds=TTL_SECONDS),
+            ReservationStatus.HELD,
+            expected[1],
         )
 
     @precondition(lambda self: bool(self.sent))
@@ -352,10 +369,12 @@ class BudgetMachine(RuleBasedStateMachine):
         result = expire_reservations(
             self.store, self.clock, UuidV7Generator(), correlation_id="qa-m3-08-janitor"
         )
+        # Request-driven (ADR-109): every open, due request is a candidate and expires; only a
+        # still-HELD hold expires with it and moves the counter (§18.9 E2).
         due = [
             m
             for m in self.reservations.values()
-            if m.status is ReservationStatus.HELD and m.expires_at <= now
+            if m.request_status in OPEN_REQUEST and m.expires_at <= now
         ]
         assert (result.expired, result.skipped, result.busy, result.failed) == (
             len(due),
@@ -364,9 +383,13 @@ class BudgetMachine(RuleBasedStateMachine):
             0,
         )
         for model in due:
-            model.status = ReservationStatus.EXPIRED
-            self.buckets[model.period].reserved -= model.amount
-        self.seen["EXPIRED"] += len(due)
+            model.request_status = "EXPIRED"
+            if model.status is ReservationStatus.HELD:
+                model.status = ReservationStatus.EXPIRED
+                self.buckets[model.period].reserved -= model.amount
+                self.seen["EXPIRED"] += 1
+            else:
+                self.seen[f"request_expired_over_{model.status.value}"] += 1
 
     @rule()
     def advance_past_ttl_and_expire(self) -> None:
@@ -420,6 +443,16 @@ class BudgetMachine(RuleBasedStateMachine):
             (self.tenant_id,),
         ).fetchone()
         assert purchases == (len(self.sent),)
+        # Every request's status too: an expired or denied one never reopens.
+        requests: dict[uuid.UUID, str] = dict(
+            self.db.execute(
+                "SELECT id, status FROM agentpay.purchase_requests WHERE tenant_id = %s",
+                (self.tenant_id,),
+            ).fetchall()
+        )
+        assert requests == {pid: m.request_status for pid, m in self.reservations.items()} | {
+            pid: "DENIED" for pid in self.denied
+        }
 
     @invariant()
     def reconciled(self) -> None:
@@ -459,6 +492,7 @@ def test_m3_08_random_reserve_settle_expire_and_limit_changes_keep_the_budget_in
         "second_utc_day", "replay", "not_found", "COMMITTED", "RELEASED", "EXPIRED",
         "settled_after_expires_at", "not_held_after_COMMITTED", "not_held_after_RELEASED",
         "not_held_after_EXPIRED", "limit_lowered_below_usage",
+        "request_expired_over_COMMITTED", "request_expired_over_RELEASED",
     }  # fmt: skip
     missing = {name for name in required if BudgetMachine.seen[name] == 0}
     assert not missing, (missing, BudgetMachine.seen)

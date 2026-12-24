@@ -1,4 +1,5 @@
-"""SQLAlchemy Core tables for the M1 identity, M2 policy and purchase, and M3 budget schemas.
+"""SQLAlchemy Core tables for the M1 identity, M2 policy and purchase, M3 budget and M4
+approval schemas.
 
 The Alembic revisions are the source of truth: ``18bb3aa4fb5a`` (DATA_MODEL §3),
 ``4f0ffc4a5b5a`` (which tightens six of its CHECKs under the same names), ``446d3cbf2d46``
@@ -7,7 +8,9 @@ The Alembic revisions are the source of truth: ``18bb3aa4fb5a`` (DATA_MODEL §3)
 tables, the widened ``audit_events_resource_type_valid`` and the ADR-089 name CHECKs) and
 ``f86fd9327d90`` (DATA_MODEL §17: ``budget_buckets``, ``spending_reservations``, the
 reservation FK target on ``purchase_requests``, ``DAILY_LIMIT_EXCEEDED`` and the ADR-096
-audit actor and resource). These
+audit actor and resource) and the M4 revision (DATA_MODEL §18.3: ``approvals``, the membership
+key, ``purchase_requests.expires_at`` with its CHECKs and partial indexes, and the human
+principal on ``idempotency_records``). These
 definitions mirror them so repositories can build queries, and so repositories can map a
 violated constraint to a domain error by its name (DATA_MODEL §12, §16.14). Every constraint and
 index carries the migration's name. tests/integration/test_identity_schema.py builds a database
@@ -15,8 +18,9 @@ from this metadata and compares its catalog with the migrated one, so a drift fa
 suite.
 
 Not represented here, because only the migration manages them: the terminal-state triggers
-``agentpay.forbid_identity_reopen`` and ``agentpay.forbid_reservation_reopen``, and the
-application role's privileges (DATA_MODEL §3.8, §4, §16.4, §17.4).
+``agentpay.forbid_identity_reopen``, ``agentpay.forbid_reservation_reopen`` and
+``agentpay.forbid_purchase_request_reopen``, and the application role's privileges
+(DATA_MODEL §3.8, §4, §16.4, §17.4, §18.4, §18.5).
 """
 
 from __future__ import annotations
@@ -220,6 +224,10 @@ tenant_memberships = sa.Table(
     _timestamp("updated_at"),
     sa.PrimaryKeyConstraint("id", name="tenant_memberships_pkey"),
     sa.UniqueConstraint("human_principal_id", name="tenant_memberships_one_tenant_per_human"),
+    # FK target for approvals and idempotency_records (AP-2, AP-10; M4).
+    sa.UniqueConstraint(
+        "tenant_id", "human_principal_id", name="tenant_memberships_tenant_principal_key"
+    ),
     sa.ForeignKeyConstraint(
         ["tenant_id"], [tenants.c.id], name="tenant_memberships_tenant_fkey", ondelete="RESTRICT"
     ),
@@ -502,6 +510,9 @@ PURCHASE_REASON_CODES = (
     "WITHIN_POLICY",
 )
 
+# purchase_requests_status_valid from M4 (DATA_MODEL §18.3).
+PURCHASE_STATUSES = ("DENIED", "PENDING_APPROVAL", "APPROVED", "EXPIRED")
+
 purchase_requests = sa.Table(
     "purchase_requests",
     metadata,
@@ -521,6 +532,8 @@ purchase_requests = sa.Table(
     sa.Column("request_hash", sa.LargeBinary(), nullable=False),
     _timestamp("created_at"),
     _timestamp("updated_at"),
+    # M4 (ADR-101, ADR-107): the reservation's expires_at; NULL exactly for DENY. No UPDATE grant.
+    _timestamp("expires_at", nullable=True),
     sa.PrimaryKeyConstraint("id", name="purchase_requests_pkey"),
     sa.UniqueConstraint(
         "tenant_id", "agent_id", "id", name="purchase_requests_tenant_agent_id_key"
@@ -562,20 +575,31 @@ purchase_requests = sa.Table(
         f" AND {_free_text_check('description')})",
         "purchase_requests_description_valid",
     ),
-    # M2 states only (ADR-085 (4)); the M3-M5 migrations widen the list.
+    # M4 states (ADR-107 (2)); M5 widens the list again.
     _check(
-        "status IN ('DENIED', 'PENDING_APPROVAL', 'APPROVED')", "purchase_requests_status_valid"
+        "status IN (" + ", ".join(f"'{status}'" for status in PURCHASE_STATUSES) + ")",
+        "purchase_requests_status_valid",
     ),
     _check(
         "decision IN ('AUTHORIZE', 'REQUIRE_HUMAN_APPROVAL', 'DENY')",
         "purchase_requests_decision_valid",
     ),
-    # M2 only: status is a function of the decision at creation; M4 replaces it.
+    # The permanent rule (ADR-107 (3)), replacing M2's purchase_requests_decision_status_m2:
+    # DENY is always DENIED; M5 widens the AUTHORIZE and REQUIRE_HUMAN_APPROVAL lists.
     _check(
-        "(decision, status) IN (('DENY', 'DENIED'),"
-        " ('REQUIRE_HUMAN_APPROVAL', 'PENDING_APPROVAL'), ('AUTHORIZE', 'APPROVED'))",
-        "purchase_requests_decision_status_m2",
+        "CASE decision WHEN 'DENY' THEN status = 'DENIED'"
+        " WHEN 'AUTHORIZE' THEN status IN ('APPROVED', 'EXPIRED')"
+        " ELSE status IN ('PENDING_APPROVAL', 'APPROVED', 'DENIED', 'EXPIRED') END",
+        "purchase_requests_decision_status",
     ),
+    # AP-7.
+    _check("(decision = 'DENY') = (expires_at IS NULL)", "purchase_requests_expiry_presence"),
+    _check(
+        "expires_at IS NULL OR (isfinite(expires_at) AND expires_at >= created_at)",
+        "purchase_requests_expiry_valid",
+    ),
+    # AP-8: never expired before its deadline.
+    _check("status <> 'EXPIRED' OR updated_at >= expires_at", "purchase_requests_expiry_not_early"),
     _check(
         "CASE WHEN array_ndims(reason_codes) > 1 THEN false ELSE ("
         "cardinality(reason_codes) BETWEEN 1 AND 8"
@@ -631,17 +655,150 @@ sa.Index(
     purchase_requests.c.created_at.desc(),
     purchase_requests.c.id.desc(),
 )
+# The approver queue (API_SPEC §16.1): pending only, in due order per tenant.
+sa.Index(
+    "purchase_requests_pending_queue_idx",
+    purchase_requests.c.tenant_id,
+    purchase_requests.c.expires_at,
+    purchase_requests.c.id,
+    postgresql_where=sa.text("status = 'PENDING_APPROVAL'"),
+)
+# The expiry janitor (DATA_MODEL §18.9): every open request in due order, all tenants.
+sa.Index(
+    "purchase_requests_open_expiry_idx",
+    purchase_requests.c.expires_at,
+    purchase_requests.c.id,
+    postgresql_where=sa.text("status IN ('PENDING_APPROVAL', 'APPROVED')"),
+)
 
+# The approve-time evaluation's catalogue (API_SPEC §13.3): the purchase catalogue with
+# AGENT_REVOKED after AGENT_SUSPENDED (OQ-M4-9). Never on a purchase request.
+APPROVAL_REASON_CODES = (
+    PURCHASE_REASON_CODES[0],
+    "AGENT_REVOKED",
+    *PURCHASE_REASON_CODES[1:],
+)
+
+# DATA_MODEL §18.3, ADR-105. Immutable: the application role has SELECT and INSERT only (§18.5).
+approvals = sa.Table(
+    "approvals",
+    metadata,
+    _uuid("id"),
+    _uuid("tenant_id"),
+    _uuid("agent_id"),
+    _uuid("purchase_request_id"),
+    # human_principals.id
+    _uuid("approver_id"),
+    _text("action"),
+    _text("outcome"),
+    _text("note", nullable=True),
+    # APPROVE only.
+    _text("revalidation_decision", nullable=True),
+    sa.Column("revalidation_reason_codes", postgresql.ARRAY(sa.Text()), nullable=True),
+    # APPROVE only; NULL only with POLICY_NOT_CONFIGURED.
+    _uuid("revalidation_policy_version_id", nullable=True),
+    # The action's evaluation instant.
+    _timestamp("decided_at"),
+    sa.PrimaryKeyConstraint("id", name="approvals_pkey"),
+    # AP-1.
+    sa.UniqueConstraint("purchase_request_id", name="approvals_purchase_key"),
+    # FK target for idempotency_records_approval_fkey (AP-10), and the index for
+    # approvals_approver_fkey.
+    sa.UniqueConstraint("tenant_id", "approver_id", "id", name="approvals_tenant_approver_id_key"),
+    # AP-2.
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "agent_id", "purchase_request_id"],
+        [purchase_requests.c.tenant_id, purchase_requests.c.agent_id, purchase_requests.c.id],
+        name="approvals_purchase_fkey",
+        ondelete="RESTRICT",
+    ),
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "approver_id"],
+        [tenant_memberships.c.tenant_id, tenant_memberships.c.human_principal_id],
+        name="approvals_approver_fkey",
+        ondelete="RESTRICT",
+    ),
+    # MATCH SIMPLE: skipped when revalidation_policy_version_id is NULL.
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "agent_id", "revalidation_policy_version_id"],
+        [policy_versions.c.tenant_id, policy_versions.c.agent_id, policy_versions.c.id],
+        name="approvals_revalidation_policy_version_fkey",
+        ondelete="RESTRICT",
+    ),
+    _check("action IN ('APPROVE', 'DENY')", "approvals_action_valid"),
+    _check("outcome IN ('APPROVED', 'DENIED')", "approvals_outcome_valid"),
+    # AP-4.
+    _check("action <> 'DENY' OR outcome = 'DENIED'", "approvals_deny_outcome"),
+    _check(
+        "(action = 'APPROVE') = (revalidation_decision IS NOT NULL)"
+        " AND (action = 'APPROVE') = (revalidation_reason_codes IS NOT NULL)"
+        " AND (action = 'DENY' OR (revalidation_policy_version_id IS NULL)"
+        " = ('POLICY_NOT_CONFIGURED' = ANY (revalidation_reason_codes)))"
+        " AND (action = 'APPROVE' OR revalidation_policy_version_id IS NULL)",
+        "approvals_revalidation_presence",
+    ),
+    # AP-4, AP-5.
+    _check(
+        "action <> 'APPROVE' OR (revalidation_decision = 'DENY') = (outcome = 'DENIED')",
+        "approvals_outcome_matches_revalidation",
+    ),
+    _check(
+        "revalidation_decision IN ('AUTHORIZE', 'REQUIRE_HUMAN_APPROVAL', 'DENY')",
+        "approvals_revalidation_decision_valid",
+    ),
+    _check(
+        "revalidation_reason_codes IS NULL OR ("
+        "CASE WHEN array_ndims(revalidation_reason_codes) > 1 THEN false ELSE ("
+        "cardinality(revalidation_reason_codes) BETWEEN 1 AND 9"
+        " AND array_lower(revalidation_reason_codes, 1) = 1"
+        " AND array_position(revalidation_reason_codes, NULL) IS NULL"
+        " AND revalidation_reason_codes <@ ARRAY["
+        + ", ".join(f"'{code}'" for code in APPROVAL_REASON_CODES)
+        + "]::text[]) END)",
+        "approvals_revalidation_reason_codes_valid",
+    ),
+    # AP-5: a DENY revalidation holds only hard codes, a non-DENY one none.
+    _check(
+        "CASE revalidation_decision"
+        " WHEN 'AUTHORIZE' THEN revalidation_reason_codes = ARRAY['WITHIN_POLICY']::text[]"
+        " WHEN 'REQUIRE_HUMAN_APPROVAL'"
+        " THEN revalidation_reason_codes = ARRAY['AMOUNT_ABOVE_APPROVAL_THRESHOLD']::text[]"
+        " WHEN 'DENY' THEN NOT (revalidation_reason_codes"
+        " && ARRAY['WITHIN_POLICY', 'AMOUNT_ABOVE_APPROVAL_THRESHOLD']::text[])"
+        " ELSE true END",
+        "approvals_revalidation_decision_reasons",
+    ),
+    # ADR-093.
+    _check(
+        "revalidation_reason_codes IS NULL"
+        " OR NOT ('DAILY_LIMIT_EXCEEDED' = ANY (revalidation_reason_codes))"
+        " OR revalidation_reason_codes = ARRAY['DAILY_LIMIT_EXCEEDED']::text[]",
+        "approvals_revalidation_daily_limit_alone",
+    ),
+    # ADR-089, ADR-104.
+    _check(
+        f"note IS NULL OR (char_length(note) BETWEEN 1 AND 500 AND {_free_text_check('note')})",
+        "approvals_note_valid",
+    ),
+    _check("isfinite(decided_at)", "approvals_decided_at_finite"),
+)
+
+# An agent's operation first, then the two human ones (idempotency_records_principal_shape).
+IDEMPOTENCY_OPERATIONS = ("purchase_request.create", "approval.approve", "approval.deny")
+
+# DATA_MODEL §16.3 with the M4 changes of §18.3 (ADR-106): exactly one of agent_id and
+# human_principal_id is set, and the operation says which.
 idempotency_records = sa.Table(
     "idempotency_records",
     metadata,
     _uuid("id"),
     _uuid("tenant_id"),
-    _uuid("agent_id"),
+    # NULL exactly on human (approval) records from M4.
+    _uuid("agent_id", nullable=True),
     _text("operation"),
     _text("idempotency_key"),
     sa.Column("request_hash", sa.LargeBinary(), nullable=False),
-    # The purchase request this key created.
+    # The purchase request this key created, or on a human record the approval it recorded.
     _uuid("resource_id"),
     # NULL only inside the creating transaction.
     sa.Column("response_status", sa.SmallInteger(), nullable=True),
@@ -649,13 +806,24 @@ idempotency_records = sa.Table(
     sa.Column("response_body", sa.LargeBinary(), nullable=True),
     _timestamp("created_at"),
     _timestamp("expires_at"),
+    # M4: the approver on approve/deny records; NULL on agent records.
+    _uuid("human_principal_id", nullable=True),
     sa.PrimaryKeyConstraint("id", name="idempotency_records_pkey"),
+    # NULLs never collide (NULLS DISTINCT), so each scope key ignores the other kind's rows.
     sa.UniqueConstraint(
         "tenant_id",
         "agent_id",
         "operation",
         "idempotency_key",
         name="idempotency_records_scope_key",
+    ),
+    # API_SPEC §16.7; also the index for idempotency_records_human_fkey.
+    sa.UniqueConstraint(
+        "tenant_id",
+        "human_principal_id",
+        "operation",
+        "idempotency_key",
+        name="idempotency_records_human_scope_key",
     ),
     sa.ForeignKeyConstraint(
         ["tenant_id", "agent_id"],
@@ -672,13 +840,44 @@ idempotency_records = sa.Table(
         deferrable=True,
         initially="DEFERRED",
     ),
-    _check("operation IN ('purchase_request.create')", "idempotency_records_operation_valid"),
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "human_principal_id"],
+        [tenant_memberships.c.tenant_id, tenant_memberships.c.human_principal_id],
+        name="idempotency_records_human_fkey",
+        ondelete="RESTRICT",
+    ),
+    # Deferred: the claim precedes the approval insert (DATA_MODEL §18.8). Skipped (MATCH
+    # SIMPLE) on agent records.
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "human_principal_id", "resource_id"],
+        [approvals.c.tenant_id, approvals.c.approver_id, approvals.c.id],
+        name="idempotency_records_approval_fkey",
+        ondelete="RESTRICT",
+        deferrable=True,
+        initially="DEFERRED",
+    ),
+    # AP-10.
+    _check(
+        "CASE operation WHEN 'purchase_request.create'"
+        " THEN agent_id IS NOT NULL AND human_principal_id IS NULL"
+        " ELSE agent_id IS NULL AND human_principal_id IS NOT NULL END",
+        "idempotency_records_principal_shape",
+    ),
+    _check(
+        "operation IN (" + ", ".join(f"'{op}'" for op in IDEMPOTENCY_OPERATIONS) + ")",
+        "idempotency_records_operation_valid",
+    ),
     _check(
         "idempotency_key ~ '^[A-Za-z0-9._:-]{1,128}$' AND idempotency_key !~* 'agp_'",
         "idempotency_records_key_format",
     ),
     _check("octet_length(request_hash) = 32", "idempotency_records_request_hash_length"),
-    _check("response_status = 201", "idempotency_records_response_status_valid"),
+    # NULL passes, as before.
+    _check(
+        "CASE operation WHEN 'purchase_request.create' THEN response_status = 201"
+        " ELSE response_status = 200 END",
+        "idempotency_records_response_status_valid",
+    ),
     _check(
         "(response_status IS NULL) = (response_body IS NULL)",
         "idempotency_records_response_complete",

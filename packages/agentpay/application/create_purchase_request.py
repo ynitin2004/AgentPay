@@ -318,7 +318,7 @@ class CreatePurchaseRequest:
                 # Read-only so far (a takeover delete is undone too): leave without commit.
                 return replay
             current = uow.policy_versions.current(tenant_id, agent_id)
-            policy, snapshot = (None, None) if current is None else _policy_of(current)
+            policy, snapshot = (None, None) if current is None else policy_of(current)
             evaluation = evaluate_policy(
                 proposal=PurchaseProposal(
                     merchant_id=purchase.merchant_id,
@@ -356,6 +356,8 @@ class CreatePurchaseRequest:
                 request_hash=record.request_hash,
                 created_at=now,
                 updated_at=now,
+                # DATA_MODEL §18.6: the reservation's deadline is the request's; DENY has none.
+                expires_at=None if decision is Decision.DENY else budget.expires_at,
             )
             uow.purchase_requests.add(row)
             reservation = None
@@ -501,10 +503,11 @@ def _claim(uow: UnitOfWork, record: IdempotencyRecordRow, now: datetime) -> Purc
     )
 
 
-def _policy_of(row: PolicyVersionRow) -> tuple[PolicyVersion, Mapping[str, object]]:
+def policy_of(row: PolicyVersionRow) -> tuple[PolicyVersion, Mapping[str, object]]:
     """The version as the evaluator takes it, and its canonical document, stored as the
     purchase's snapshot (ADR-026). The snapshot must hash to the version's ``content_hash``,
-    so the record always says exactly what was applied."""
+    so the record always says exactly what was applied. Also the approve re-evaluation's
+    reader of the current version (DATA_MODEL §18.7)."""
     document = PolicyDocument.build(
         limits=tuple(
             CurrencyLimit(
@@ -620,4 +623,5 @@ def _view(
         ),
         created_at=row.created_at,
         updated_at=row.updated_at,
+        expires_at=row.expires_at,
     )

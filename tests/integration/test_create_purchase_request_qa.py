@@ -384,6 +384,6 @@ def test_no_purchase_row_anywhere_is_authorized(env: Env) -> None:
     env.post(purchase())
     count = env.rows(
         "SELECT count(*) AS n FROM agentpay.purchase_requests WHERE status NOT IN"
-        " ('DENIED', 'PENDING_APPROVAL', 'APPROVED')"
+        " ('DENIED', 'PENDING_APPROVAL', 'APPROVED', 'EXPIRED')"
     )
     assert count == [{"n": 0}]

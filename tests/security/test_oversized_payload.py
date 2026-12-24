@@ -441,13 +441,17 @@ def test_wire_declared_oversize_is_answered_before_the_body_is_sent(
 
 
 def test_wire_chunked_oversize_is_413(calls_reset: LiveServer) -> None:
+    # Exactly one byte over the limit, then the client stops and reads, as a client does that
+    # watches for an early response. The earlier form kept streaming 4 KiB past the limit, so the
+    # server closed with request bytes still unread: the kernel then answers with RST and may
+    # discard the queued 413 (no lingering close, RFC 9112 §9.6), which made this test fail about
+    # 1 run in 70 on loopback (QA-M4-03-1). The rule under test is unchanged and the boundary is
+    # sharper: 16 x 4096 = LIMIT bytes are served (next test), LIMIT + 1 are refused.
     piece = b"k" * 4096
     chunk = f"{len(piece):x}\r\n".encode() + piece + b"\r\n"
     with _connect(calls_reset) as sock:
         sock.sendall(b"POST /qa/echo HTTP/1.1\r\nHost: qa\r\nTransfer-Encoding: chunked\r\n\r\n")
-        for _ in range(LIMIT // 4096 + 1):
-            _send_quietly(sock, chunk)
-        _send_quietly(sock, b"0\r\n\r\n")
+        _send_quietly(sock, chunk * (LIMIT // 4096) + b"1\r\nk\r\n")
         raw = _read_until_closed(sock)
 
     assert _status_lines(raw)[0].startswith(b"HTTP/1.1 413")

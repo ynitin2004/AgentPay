@@ -1,13 +1,17 @@
-"""The reservation expiry janitor against real PostgreSQL as ``agentpay_app`` (DATA_MODEL §17.8).
+"""The expiry janitor's hold handling against real PostgreSQL as ``agentpay_app`` (DATA_MODEL
+§17.8, §18.9; ADR-109).
 
-F-55 (expiry racing a settle), F-56 (an abandoned reservation expires, counters released once,
-``reservation.expired`` audit with actor ``system``) and F-57 (a busy bucket rolls back only
-that reservation, which the next pass expires; ADR-098 extends this to any database error).
+The M3 cases kept on the M4 request-driven janitor: F-55 (expiry racing a settle), F-56 (an
+abandoned hold expires, counters released once, ``reservation.expired`` audit with actor
+``system``) and F-57 (a busy bucket rolls back only that request, which the next pass expires;
+ADR-098 extends this to any database error). Every hold here hangs on an ``APPROVED`` request
+with the same deadline (AP-9), so each due hold is reached through its request, which expires
+with it. ``tests/integration/test_request_expiry.py`` covers the request side.
 
-Rows are committed, because the janitor opens its own connection and transaction per
-reservation. Every test uses the same fixed ``NOW`` as its clock and its own tenant and agent,
-and gives rows it must not expire ``expires_at > NOW``; assertions look only at the test's own
-rows, because a pass expires every due row in the database.
+Rows are committed, because the janitor opens its own connection and transaction per request.
+Every test uses the same fixed ``NOW`` as its clock and its own tenant and agent, and gives rows
+it must not expire ``expires_at > NOW``; assertions look only at the test's own rows, because a
+pass expires every due row in the database.
 """
 
 from __future__ import annotations
@@ -27,13 +31,13 @@ import sqlalchemy as sa
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from agentpay.application.expire_reservations import (
+from agentpay.application.expire_purchase_requests import (
     ExpiryCandidate,
     ExpiryResult,
-    expire_reservations,
+    expire_purchase_requests,
 )
 from agentpay.infrastructure.db.engine import create_app_engine
-from agentpay.infrastructure.db.reservation_janitor import SqlReservationExpiryStore
+from agentpay.infrastructure.db.reservation_janitor import SqlPurchaseRequestExpiryStore
 from agentpay.infrastructure.ids import UuidV7Generator
 
 from .conftest import SCHEMA, PostgresInstance
@@ -105,7 +109,9 @@ class Agent:
                 "status": "APPROVED", "decision": "AUTHORIZE",
                 "reason_codes": ["WITHIN_POLICY"], "policy_version_id": self.version_id,
                 "policy_snapshot": Jsonb({"limits": []}), "request_hash": b"\x03" * 32,
-                "created_at": created_at, "updated_at": created_at})  # fmt: skip
+                "created_at": created_at, "updated_at": created_at,
+                # From 69a91957fb9a the request carries its reservation's deadline.
+                "expires_at": expires_at})  # fmt: skip
             _insert(self.conn, "spending_reservations", {
                 "id": reservation_id, "tenant_id": self.tenant_id, "agent_id": self.agent_id,
                 "purchase_request_id": purchase_id, "currency": "INR",
@@ -119,6 +125,31 @@ class Agent:
                     (status, expires_at, reservation_id),
                 )
         return reservation_id
+
+    def purchase_of(self, reservation_id: uuid.UUID) -> uuid.UUID:
+        row = self.conn.execute(
+            "SELECT purchase_request_id FROM agentpay.spending_reservations WHERE id = %s",
+            (reservation_id,),
+        ).fetchone()
+        assert row is not None
+        return uuid.UUID(str(row[0]))
+
+    def request_status(self, reservation_id: uuid.UUID) -> str:
+        """The status of the purchase request that ``reservation_id`` belongs to."""
+        row = self.conn.execute(
+            "SELECT status FROM agentpay.purchase_requests WHERE id = %s",
+            (self.purchase_of(reservation_id),),
+        ).fetchone()
+        assert row is not None
+        return str(row[0])
+
+    def request_audit_rows(self) -> list[tuple[Any, ...]]:
+        return self.conn.execute(
+            "SELECT actor_type, resource_id, metadata FROM agentpay.audit_events"
+            " WHERE tenant_id = %s AND action = 'purchase_request.expired'"
+            " ORDER BY created_at, id",
+            (self.tenant_id,),
+        ).fetchall()
 
     def reservation_row(self, reservation_id: uuid.UUID) -> tuple[str, datetime | None]:
         row = self.conn.execute(
@@ -175,8 +206,8 @@ def engine(postgres: PostgresInstance) -> Iterator[sa.Engine]:
 
 
 @pytest.fixture
-def store(engine: sa.Engine) -> SqlReservationExpiryStore:
-    return SqlReservationExpiryStore(engine)
+def store(engine: sa.Engine) -> SqlPurchaseRequestExpiryStore:
+    return SqlPurchaseRequestExpiryStore(engine)
 
 
 @pytest.fixture
@@ -218,7 +249,7 @@ def _make_agent(app: psycopg.Connection) -> Agent:
 
 
 def run_pass(store: Any) -> ExpiryResult:
-    return expire_reservations(
+    return expire_purchase_requests(
         store, FixedClock(), UuidV7Generator(), correlation_id="janitor-test-pass"
     )
 
@@ -227,7 +258,7 @@ def run_pass(store: Any) -> ExpiryResult:
 
 
 def test_a_due_held_reservation_expires_and_releases_its_amount_once(
-    store: SqlReservationExpiryStore, agent: Agent
+    store: SqlPurchaseRequestExpiryStore, agent: Agent
 ) -> None:
     agent.bucket(reserved=1_500, committed=2_000)
     # The committed 2 000 is a real COMMITTED reservation, so the bucket reconciles (§17.9 (a))
@@ -240,7 +271,10 @@ def test_a_due_held_reservation_expires_and_releases_its_amount_once(
 
     assert first.expired >= 1
     assert agent.reservation_row(due) == ("EXPIRED", NOW)
+    assert agent.request_status(due) == "EXPIRED"
     assert agent.reservation_row(not_due) == ("HELD", None)
+    assert agent.request_status(not_due) == "APPROVED"
+    # Its request was due too and expires alone; a settled hold is never moved again.
     assert agent.reservation_row(committed) == ("COMMITTED", DUE)
     assert agent.counters() == (500, 2_000)  # committed untouched: expiry is not a commit
     updated_at = agent.conn.execute(
@@ -253,6 +287,7 @@ def test_a_due_held_reservation_expires_and_releases_its_amount_once(
 
     assert agent.counters() == (500, 2_000)
     assert len(agent.audit_rows()) == 1
+    assert len(agent.request_audit_rows()) == 2  # the due hold's request and the committed one's
     # Release the not-due hold as a settle would: a HELD row due at NOW + 1 µs would otherwise
     # be expired by a later module's pass at that instant and change its exact counts.
     with agent.conn.transaction():
@@ -261,7 +296,7 @@ def test_a_due_held_reservation_expires_and_releases_its_amount_once(
 
 
 def test_expiry_writes_a_reservation_expired_audit_row_with_actor_system(
-    store: SqlReservationExpiryStore, agent: Agent
+    store: SqlPurchaseRequestExpiryStore, agent: Agent
 ) -> None:
     agent.bucket(reserved=2_500)
     due = agent.reservation(2_500)
@@ -292,19 +327,20 @@ def test_expiry_writes_a_reservation_expired_audit_row_with_actor_system(
     ]
 
 
-def test_expires_at_equal_to_now_is_due(store: SqlReservationExpiryStore, agent: Agent) -> None:
+def test_expires_at_equal_to_now_is_due(store: SqlPurchaseRequestExpiryStore, agent: Agent) -> None:
     agent.bucket(reserved=700)
     at_now = agent.reservation(700, expires_at=NOW)
 
     run_pass(store)
 
     assert agent.reservation_row(at_now) == ("EXPIRED", NOW)
+    assert agent.request_status(at_now) == "EXPIRED"
     assert agent.counters() == (0, 0)
 
 
 @pytest.mark.parametrize("status", ["COMMITTED", "RELEASED", "EXPIRED"])
-def test_a_settled_reservation_is_never_touched(
-    store: SqlReservationExpiryStore, agent: Agent, status: str
+def test_a_settled_reservation_is_never_touched_and_its_due_request_expires_alone(
+    store: SqlPurchaseRequestExpiryStore, agent: Agent, status: str
 ) -> None:
     agent.bucket(reserved=0, committed=1_000 if status == "COMMITTED" else 0)
     settled = agent.reservation(1_000, status=status, expires_at=DUE)
@@ -314,10 +350,14 @@ def test_a_settled_reservation_is_never_touched(
     assert agent.reservation_row(settled) == (status, DUE)
     assert agent.counters() == (0, 1_000 if status == "COMMITTED" else 0)
     assert agent.audit_rows() == []
+    assert agent.request_status(settled) == "EXPIRED"
+    [(actor, resource, metadata)] = agent.request_audit_rows()
+    assert (actor, resource) == ("system", agent.purchase_of(settled))
+    assert metadata["reservation_status"] == status
 
 
 def test_expiry_on_the_next_day_changes_the_reservations_own_day_bucket(
-    store: SqlReservationExpiryStore, agent: Agent
+    store: SqlPurchaseRequestExpiryStore, agent: Agent
 ) -> None:
     # Made at 23:00 on D-1, expired by a janitor running on D (§17.10, F-58).
     yesterday = datetime(2026, 12, 17, 23, 0, tzinfo=UTC)
@@ -337,11 +377,12 @@ def test_expiry_on_the_next_day_changes_the_reservations_own_day_bucket(
 
 class SettlingStore:
     """Delegates to the SQL store, settling one reservation in another committed transaction
-    between the candidate read and the first expiry transaction."""
+    between the candidate read and the first expiry transaction. The settle takes no request
+    lock (the M3 shape); M5's callers lock the request first (§18.12)."""
 
     def __init__(
         self,
-        inner: SqlReservationExpiryStore,
+        inner: SqlPurchaseRequestExpiryStore,
         postgres: PostgresInstance,
         agent: Agent,
         reservation_id: uuid.UUID,
@@ -359,7 +400,8 @@ class SettlingStore:
     ) -> Sequence[ExpiryCandidate]:
         batch = self._inner.due_candidates(now, limit, after)
         if after is None:
-            assert self._reservation_id in {c.reservation_id for c in batch}
+            purchase = self._agent.purchase_of(self._reservation_id)
+            assert purchase in {c.purchase_request_id for c in batch}
             with self._postgres.connect_app() as other, other.transaction():
                 settle(other, self._agent, self._reservation_id, self._to)
         return batch
@@ -367,7 +409,7 @@ class SettlingStore:
 
 @pytest.mark.parametrize("winner", ["COMMITTED", "RELEASED"])
 def test_a_settle_between_selection_and_update_wins_and_counters_stay_correct(
-    store: SqlReservationExpiryStore,
+    store: SqlPurchaseRequestExpiryStore,
     postgres: PostgresInstance,
     agent: Agent,
     winner: str,
@@ -378,11 +420,17 @@ def test_a_settle_between_selection_and_update_wins_and_counters_stay_correct(
 
     result = run_pass(SettlingStore(store, postgres, agent, raced, winner))
 
-    assert result.skipped >= 1
+    # The settled hold's request is still open and due, so it expires alone (E2 finds the hold
+    # settled and changes no counter).
+    assert result.expired >= 2
     assert agent.reservation_row(raced) == (winner, NOW)
+    assert agent.request_status(raced) == "EXPIRED"
     assert agent.reservation_row(other) == ("EXPIRED", NOW)
     assert agent.counters() == (0, 1_000 if winner == "COMMITTED" else 0)
     assert [row[4] for row in agent.audit_rows()] == [other]
+    by_request = {row[1]: row[2] for row in agent.request_audit_rows()}
+    assert by_request[agent.purchase_of(raced)]["reservation_status"] == winner
+    assert by_request[agent.purchase_of(other)]["reservation_status"] == "EXPIRED"
 
 
 def _wait_for_lock_waiter(postgres: PostgresInstance, timeout: float = 1.5) -> None:
@@ -399,11 +447,12 @@ def _wait_for_lock_waiter(postgres: PostgresInstance, timeout: float = 1.5) -> N
     raise AssertionError("the janitor never waited on the settle's row lock")
 
 
-def test_a_settle_holding_the_row_makes_expiry_wait_recheck_and_skip(
-    store: SqlReservationExpiryStore, postgres: PostgresInstance, agent: Agent
+def test_a_settle_holding_the_row_makes_expiry_wait_recheck_and_change_no_counter(
+    store: SqlPurchaseRequestExpiryStore, postgres: PostgresInstance, agent: Agent
 ) -> None:
-    # READ COMMITTED re-check (§17.6): the janitor's UPDATE blocks on the settle's row lock,
-    # then sees status = 'RELEASED' on the new row version and matches 0 rows.
+    # READ COMMITTED re-check (§17.6): the janitor's E2 UPDATE blocks on the settle's row lock,
+    # then sees status = 'RELEASED' on the new row version and matches 0 rows; the request,
+    # which the settle did not lock, expires alone.
     agent.bucket(reserved=1_000)
     raced = agent.reservation(1_000)
     results: list[ExpiryResult] = []
@@ -417,17 +466,20 @@ def test_a_settle_holding_the_row_makes_expiry_wait_recheck_and_skip(
         janitor.join(timeout=10)
 
     assert not janitor.is_alive()
-    assert results and results[0].skipped >= 1
+    assert results and results[0].expired >= 1
     assert agent.reservation_row(raced) == ("RELEASED", NOW)
+    assert agent.request_status(raced) == "EXPIRED"
     assert agent.counters() == (0, 0)
     assert agent.audit_rows() == []
+    [(_, _, metadata)] = agent.request_audit_rows()
+    assert metadata["reservation_status"] == "RELEASED"
 
 
 # ---- F-57: a busy bucket -----------------------------------------------------------------
 
 
 def test_busy_bucket_is_retried(
-    store: SqlReservationExpiryStore, postgres: PostgresInstance, agent: Agent
+    store: SqlPurchaseRequestExpiryStore, postgres: PostgresInstance, agent: Agent
 ) -> None:
     bucket_id = agent.bucket(reserved=1_000)
     due = agent.reservation(1_000)
@@ -441,22 +493,25 @@ def test_busy_bucket_is_retried(
 
     assert busy.busy >= 1
     assert agent.reservation_row(due) == ("HELD", None)
+    assert agent.request_status(due) == "APPROVED"  # E1 rolled back with the rest
     assert agent.counters() == (1_000, 0)
     assert agent.audit_rows() == []
+    assert agent.request_audit_rows() == []
 
     retried = run_pass(store)
 
     assert retried.expired >= 1
     assert agent.reservation_row(due) == ("EXPIRED", NOW)
+    assert agent.request_status(due) == "EXPIRED"
     assert agent.counters() == (0, 0)
     assert len(agent.audit_rows()) == 1
 
 
-# ---- ADR-098: any other database error costs only that reservation -------------------------
+# ---- ADR-098: any other database error costs only that request -----------------------------
 
 
 def test_a_database_error_on_one_reservation_is_counted_failed_and_logged_with_its_sqlstate(
-    store: SqlReservationExpiryStore,
+    store: SqlPurchaseRequestExpiryStore,
     agent: Agent,
     app: psycopg.Connection,
     caplog: pytest.LogCaptureFixture,
@@ -473,19 +528,22 @@ def test_a_database_error_on_one_reservation_is_counted_failed_and_logged_with_i
             (agent.tenant_id,),
         )
     try:
-        with caplog.at_level(logging.ERROR, logger="agentpay.application.expire_reservations"):
+        with caplog.at_level(logging.ERROR, logger="agentpay.application.expire_purchase_requests"):
             result = run_pass(store)
 
         assert result.failed >= 1
         assert agent.reservation_row(poisoned) == ("HELD", None)
+        assert agent.request_status(poisoned) == "APPROVED"
         assert agent.counters() == (100, 0)
         assert agent.audit_rows() == []
+        assert agent.request_audit_rows() == []
         assert healthy_agent.reservation_row(healthy) == ("EXPIRED", NOW)
+        assert healthy_agent.request_status(healthy) == "EXPIRED"
         assert healthy_agent.counters() == (0, 0)
         mine = [
             r for r in caplog.records
-            if r.getMessage() == "reservation_janitor.expiry_failed"
-            and r.__dict__["reservation_id"] == str(poisoned)
+            if r.getMessage() == "expiry_janitor.expiry_failed"
+            and r.__dict__["purchase_request_id"] == str(agent.purchase_of(poisoned))
         ]  # fmt: skip
         assert [(r.levelno, r.__dict__["sqlstate"]) for r in mine] == [(logging.ERROR, "23514")]
     finally:
@@ -496,4 +554,5 @@ def test_a_database_error_on_one_reservation_is_counted_failed_and_logged_with_i
             )
         run_pass(store)
     assert agent.reservation_row(poisoned) == ("EXPIRED", NOW)
+    assert agent.request_status(poisoned) == "EXPIRED"
     assert agent.counters() == (0, 0)

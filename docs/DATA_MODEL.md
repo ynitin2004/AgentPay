@@ -16,11 +16,18 @@ canonical hashes, the M2 transactions and lock order. It follows ADR-079 to ADR-
 accepted M2-01 contract) and ADR-085 to ADR-089 (decided under the user's delegation). §1's
 conventions apply unchanged except the "Money" and "Deletes" rows, which §16.1 extends.
 
+**M4 (task M4-02, 2026-12-18)** adds §18: the `approvals` table, request expiry, the human
+idempotency scope, the re-evaluation decision table, the approve/deny/expiry transactions and the
+one global lock order (§18.12, which supersedes the partial lists in §10, §16.10 and §17.7). It
+follows ADR-099 to ADR-104 (the accepted M4-01 contract) and ADR-105 to ADR-110. The §17.8
+janitor's candidate source is replaced by §18.9.
+
 Contents: 1 Conventions · 2 Identity invariants · 3 Tables · 4 Privileges · 5 Agent credential
 hashing · 6 Human token verification · 7 Authentication-path writes · 8 State machines ·
 9 Transaction boundaries · 10 Lock order · 11 Audit and security-event catalogue ·
 12 Constraint-to-error mapping · 13 Settings · 14 Layer placement · 15 Open items ·
-16 M2: policies, purchase requests, idempotency
+16 M2: policies, purchase requests, idempotency · 17 M3: budget buckets and reservations ·
+18 M4: approvals and request expiry
 
 ---
 
@@ -1489,7 +1496,8 @@ create path ever reads one, it fails closed: `500 internal_error`, CRITICAL log,
 ### 16.6 Purchase-request state machine as built in M2 (ADR-025, ADR-079)
 
 `domain/purchase.py` holds the full plan §6 state set and the transition table; M2 can only
-create.
+create. From M4 its transition table is exactly the §18.4 trigger's (M4-04a): the M5 rows below
+return to it when M5 widens the trigger.
 
 | From | To | Trigger | Milestone |
 | --- | --- | --- | --- |
@@ -2013,7 +2021,9 @@ purchase). A bucket statement (2) that updates no row raises `InvariantViolation
 (§17.13). They write no audit row; the caller's
 action (`approval.denied`, `execution.succeeded`, M4/M5) records the reservation outcome in its
 metadata. M3 has no HTTP endpoint and no production caller for them; M3-05/M3-07/M3-08 exercise
-them through tests.
+them through tests. From M4 the same module has `expire_reservation(uow, ...)` (`HELD → EXPIRED`
+with the `expires_at <= :now` guard), which the §18.9 expiry operation calls as E2/E3; a row
+still `HELD` after it is a hold not due under a due request and raises `InvariantViolationError`.
 
 ### 17.7 Lock order from M3 (ADR-050, ADR-088; unchanged, made concrete)
 
@@ -2066,6 +2076,10 @@ lock short.
 counting against the budget until the janitor expires it (conservative: it can only refuse
 spend, never allow overspend). The create path does **not** expire other reservations inline:
 it holds the bucket lock, and taking reservation locks after it would invert §17.7.
+
+**From M4 the candidates come from `purchase_requests`, not `spending_reservations`, and each
+transaction locks the request first (§18.9, ADR-109); the per-candidate isolation, the keyset
+cursor and the counts above are kept.**
 
 In M3 the janitor only moves the reservation. The purchase request is unchanged (no `UPDATE`
 grant until M4): a `PENDING_APPROVAL` or `APPROVED` request whose reservation expired can never
@@ -2158,4 +2172,623 @@ M3-09 tests 23:59:59.999999 and 00:00:00 with a fake clock: two buckets, each wi
 | --- | --- | --- |
 | DM-10 | BR-7 and BR-9 are cross-row/cross-table | Same-transaction writes plus reconciliation (§17.9) after every concurrency/property test |
 | DM-11 | Expiry vs grant issuance / execution (M5) | M5-01 must make them mutually exclusive (lock the reservation at grant issuance and skip non-`APPROVED`/`PENDING_APPROVAL` purchases in the janitor, or equivalent) |
-| DM-12 | A request's reservation expires while the request stays `PENDING_APPROVAL`/`APPROVED` in M3 | Accepted for M3 (no request `UPDATE` until M4); M4-01 defines request expiry and how it relates to `expires_at` (ADR-094) |
+| DM-12 | A request's reservation expires while the request stays `PENDING_APPROVAL`/`APPROVED` in M3 | Accepted for M3 (no request `UPDATE` until M4); M4-01 defines request expiry and how it relates to `expires_at` (ADR-094). **Closed in M4** (§18.9, ADR-109) |
+
+## 18. M4: human approvals, request expiry (M4-02)
+
+Sources: plan §2 A7, A14, A15, A22, §4 "Approval path", §6 (`approvals`, state machines), §10
+(concurrency test 5, invariants); API_SPEC §1.6, §2.2, §16 (OQ-M4-1 to OQ-M4-12, accepted as
+ADR-099 to ADR-104); ADR-020, 024, 027, 028, 035, 050, 056, 083, 085 (5), 086–088, 091–098; this
+section's decisions are ADR-105 to ADR-110. Skill applied: `supabase-postgres-best-practices`
+(explicit constraint names, FK columns indexed or the exception stated, partial indexes matching
+the two hot predicates, short transactions, one lock order, least-privilege column grants, no
+data rewrite of append-only tables).
+
+### 18.1 Conventions added in M4
+
+| Item | Rule | Source |
+| --- | --- | --- |
+| Request deadline | `purchase_requests.expires_at` = the reservation's `expires_at` for every non-`DENY` request (one instant, set at creation, never changed by the application: no `UPDATE` grant on it). `NULL` exactly for `DENY` | ADR-101, ADR-107 |
+| Expired | `now >= expires_at`, `now` taken once per request or janitor pass from the `Clock` | API_SPEC §16.5 |
+| Request updates | Only `status` and `updated_at`, only through a legal transition (trigger, §18.4), always `updated_at = GREATEST(updated_at, :now)` (a writer whose clock is behind never breaks `updated_at >= created_at`, as §17.1) | ADR-107 |
+| Approvals | Immutable once inserted: no `UPDATE` or `DELETE` grant | ADR-105 |
+| Human principal on a row | A typed column `human_principal_id`/`approver_id` with a composite FK to `tenant_memberships (tenant_id, human_principal_id)`, which proves the human belonged to that tenant when the row was written | ADR-105, ADR-106 |
+| Isolation, lock timeout | `READ COMMITTED`; `SET LOCAL lock_timeout = '2s'` in every M4 transaction (code constant, as §16.13) | ADR-050, ADR-087 |
+
+### 18.2 Invariants and what enforces them
+
+| ID | Invariant | Database | Application |
+| --- | --- | --- | --- |
+| AP-1 | At most one approval per purchase request | `approvals_purchase_key UNIQUE (purchase_request_id)` | Insert only after a 1-row `PENDING_APPROVAL →` transition under the request lock |
+| AP-2 | An approval belongs to its request's tenant and agent, and its approver is a member of that tenant | FK `(tenant_id, agent_id, purchase_request_id) → purchase_requests`; FK `(tenant_id, approver_id) → tenant_memberships (tenant_id, human_principal_id)` | Tenant and approver from the verified JWT and server-side membership (ADR-056) |
+| AP-3 | An approval never changes | No `UPDATE`/`DELETE` grant | No repository method updates it |
+| AP-4 | `DENY` always ends `DENIED`; an `APPROVE` ends `DENIED` exactly when its re-evaluation decided `DENY`; `DENY` carries no revalidation and `APPROVE` always does | `approvals_deny_outcome`, `approvals_revalidation_presence`, `approvals_outcome_matches_revalidation` | `agentpay.approvals.decide_approval` (§18.7) |
+| AP-5 | A hard code or `DAILY_LIMIT_EXCEEDED` is never approved (ADR-028, ADR-093) | AP-4 `CHECK`s plus `approvals_revalidation_decision_reasons` and `approvals_revalidation_daily_limit_alone` (a `DENY` revalidation holds only hard codes, and a non-`DENY` one holds none) | Evaluator (§18.7) |
+| AP-6 | A terminal request never changes; every request change is a legal transition; a request is born only in its creation pair `(DENY, DENIED)`, `(REQUIRE_HUMAN_APPROVAL, PENDING_APPROVAL)` or `(AUTHORIZE, APPROVED)` (ADR-111) | Trigger `purchase_requests_forbid_reopen` (§18.4); column grants | `domain.purchase` transition table; conditional `UPDATE ... WHERE status = :from` |
+| AP-7 | A `DENY` request has no deadline; every other request has one, not before its creation | `purchase_requests_expiry_presence`, `purchase_requests_expiry_valid` | Create sets it (§18.6) |
+| AP-8 | A request is never expired before its deadline | `purchase_requests_expiry_not_early` (`EXPIRED ⇒ updated_at >= expires_at`) | Expiry only when `expires_at <= :now` |
+| AP-9 | From M4: a request in `PENDING_APPROVAL`/`APPROVED` whose deadline has not passed has a `HELD` reservation with the same `expires_at`, and a `HELD` reservation's request is in `PENDING_APPROVAL`/`APPROVED` | Cross-table: not a constraint | Request and reservation change in the same transaction (§18.8, §18.9); reconciliation (c) (§18.10) |
+| AP-10 | One approve (or deny) per `(tenant, human, operation, key)` at a time; a committed human record points at the approval it recorded, written by the same human in the same tenant | `idempotency_records_human_scope_key`; deferred FK `idempotency_records_approval_fkey` | Claim-first protocol (§18.8 step 2) |
+| AP-11 | An approval's outcome agrees with its request (`APPROVED` approval → request `APPROVED` or later; `DENIED` approval → request `DENIED`) | Cross-table: not a constraint | Same transaction; reconciliation (d) (§18.10) |
+
+### 18.3 Tables and changes to existing tables
+
+One Alembic revision, `69a91957fb9a` (`migrations/versions/20261218_69a91957fb9a_m4_approvals.py`),
+`down_revision = "f86fd9327d90"`, owned by M4-03 (ADR-110). It creates one
+table and changes three. Statement order in `upgrade()`:
+
+1. `tenant_memberships_tenant_principal_key`.
+2. `purchase_requests`: `ADD COLUMN expires_at`; the backfill `UPDATE`; the replaced and new
+   `CHECK`s (one `ALTER TABLE`, validated against the backfilled rows); the two partial indexes.
+3. `CREATE TABLE approvals` (needs 1 for its approver FK).
+4. `idempotency_records` changes (one `ALTER TABLE`; needs 1 and 3 for its FKs).
+5. `forbid_purchase_request_reopen()` and its trigger, `REVOKE EXECUTE ... FROM PUBLIC` (after the
+   backfill, which the trigger would refuse as a same-status update).
+6. Privileges (§18.5).
+
+`downgrade()` first **stops** (raises, nothing changed) if any request is `EXPIRED`, any
+`approvals` row exists, or any `idempotency_records` row has `human_principal_id` set: dropping them
+would rewrite history, as §17.3's downgrade rule. Otherwise it reverses 6 → 1: revoke the request
+`UPDATE` grant; drop trigger and function; restore the M2/M3 `idempotency_records` `CHECK`s, drop
+the two FKs, the human scope key and the column, `SET NOT NULL` on `agent_id`; drop `approvals`;
+drop the indexes and the new `CHECK`s, restore `purchase_requests_status_valid` and
+`purchase_requests_decision_status_m2`, drop `expires_at`; drop the membership key.
+`KNOWN_SCHEMA_REVISIONS` gains the revision (ADR-071). No new setting.
+
+#### `tenant_memberships` (one new unique constraint)
+
+```sql
+-- FK target for approvals and idempotency_records (AP-2, AP-10). The table is small (one row per
+-- human); the existing tenant_memberships_one_tenant_per_human UNIQUE (human_principal_id) stays.
+ALTER TABLE agentpay.tenant_memberships ADD CONSTRAINT tenant_memberships_tenant_principal_key
+  UNIQUE (tenant_id, human_principal_id);
+```
+
+No privilege change. Membership key columns are not updatable by the application (§4), so the
+FKs below never block a role change: setting `approver` or `tenant_admin` updates non-key
+columns, which takes `FOR NO KEY UPDATE` and does not conflict with an FK's `FOR KEY SHARE`.
+
+#### `approvals` (new)
+
+Plan §6 columns with four changes (ADR-105): no `idempotency_key` (the key lives in
+`idempotency_records`, which can replay a response and expires, OQ-M4-2); plan `decision` is split
+into `action` (the route called) and `outcome` (what happened to the request), because an approve
+can end `DENIED` (API_SPEC §16.6); the approve-time evaluation is stored in three `revalidation_*`
+columns (plan `policy_version_id` becomes `revalidation_policy_version_id`, beside its decision and
+codes); `agent_id` is carried so both purchase and policy-version FKs can be composite.
+
+```sql
+CREATE TABLE agentpay.approvals (
+  id                              uuid        NOT NULL,
+  tenant_id                       uuid        NOT NULL,
+  agent_id                        uuid        NOT NULL,
+  purchase_request_id             uuid        NOT NULL,
+  approver_id                     uuid        NOT NULL,   -- human_principals.id
+  action                          text        NOT NULL,
+  outcome                         text        NOT NULL,
+  note                            text        NULL,
+  revalidation_decision           text        NULL,       -- APPROVE only
+  revalidation_reason_codes       text[]      NULL,       -- APPROVE only
+  revalidation_policy_version_id  uuid        NULL,       -- APPROVE only; NULL only with POLICY_NOT_CONFIGURED
+  decided_at                      timestamptz NOT NULL,   -- the action's evaluation instant `now`
+  CONSTRAINT approvals_pkey PRIMARY KEY (id),
+  CONSTRAINT approvals_purchase_key UNIQUE (purchase_request_id),                         -- AP-1
+  -- FK target for idempotency_records_approval_fkey (AP-10); leads with (tenant_id, approver_id),
+  -- so it is also the index for approvals_approver_fkey.
+  CONSTRAINT approvals_tenant_approver_id_key UNIQUE (tenant_id, approver_id, id),
+  CONSTRAINT approvals_purchase_fkey FOREIGN KEY (tenant_id, agent_id, purchase_request_id)
+      REFERENCES agentpay.purchase_requests (tenant_id, agent_id, id) ON DELETE RESTRICT,  -- AP-2
+  CONSTRAINT approvals_approver_fkey FOREIGN KEY (tenant_id, approver_id)
+      REFERENCES agentpay.tenant_memberships (tenant_id, human_principal_id) ON DELETE RESTRICT,  -- AP-2
+  -- MATCH SIMPLE: skipped when revalidation_policy_version_id is NULL.
+  CONSTRAINT approvals_revalidation_policy_version_fkey
+      FOREIGN KEY (tenant_id, agent_id, revalidation_policy_version_id)
+      REFERENCES agentpay.policy_versions (tenant_id, agent_id, id) ON DELETE RESTRICT,
+  CONSTRAINT approvals_action_valid CHECK (action IN ('APPROVE', 'DENY')),
+  CONSTRAINT approvals_outcome_valid CHECK (outcome IN ('APPROVED', 'DENIED')),
+  CONSTRAINT approvals_deny_outcome CHECK (action <> 'DENY' OR outcome = 'DENIED'),        -- AP-4
+  CONSTRAINT approvals_revalidation_presence CHECK (
+      (action = 'APPROVE') = (revalidation_decision IS NOT NULL)
+      AND (action = 'APPROVE') = (revalidation_reason_codes IS NOT NULL)
+      AND (action = 'DENY' OR (revalidation_policy_version_id IS NULL)
+                              = ('POLICY_NOT_CONFIGURED' = ANY (revalidation_reason_codes)))
+      AND (action = 'APPROVE' OR revalidation_policy_version_id IS NULL)),                 -- AP-4
+  CONSTRAINT approvals_outcome_matches_revalidation CHECK (
+      action <> 'APPROVE' OR (revalidation_decision = 'DENY') = (outcome = 'DENIED')),     -- AP-4, AP-5
+  CONSTRAINT approvals_revalidation_decision_valid CHECK (
+      revalidation_decision IN ('AUTHORIZE', 'REQUIRE_HUMAN_APPROVAL', 'DENY')),           -- NULL passes
+  CONSTRAINT approvals_revalidation_reason_codes_valid CHECK (
+      revalidation_reason_codes IS NULL OR (
+      CASE WHEN array_ndims(revalidation_reason_codes) > 1 THEN false ELSE (
+      cardinality(revalidation_reason_codes) BETWEEN 1 AND 9
+      AND array_lower(revalidation_reason_codes, 1) = 1
+      AND array_position(revalidation_reason_codes, NULL) IS NULL
+      AND revalidation_reason_codes <@ ARRAY['AGENT_SUSPENDED', 'AGENT_REVOKED',
+          'POLICY_NOT_CONFIGURED', 'POLICY_EXPIRED', 'CURRENCY_NOT_SUPPORTED',
+          'CURRENCY_NOT_ALLOWED', 'MERCHANT_BLOCKED', 'MERCHANT_NOT_ALLOWED',
+          'AMOUNT_EXCEEDS_TRANSACTION_MAX', 'DAILY_LIMIT_EXCEEDED',
+          'AMOUNT_ABOVE_APPROVAL_THRESHOLD', 'WITHIN_POLICY']::text[]) END)),
+  CONSTRAINT approvals_revalidation_decision_reasons CHECK (
+      CASE revalidation_decision
+        WHEN 'AUTHORIZE' THEN revalidation_reason_codes = ARRAY['WITHIN_POLICY']::text[]
+        WHEN 'REQUIRE_HUMAN_APPROVAL'
+             THEN revalidation_reason_codes = ARRAY['AMOUNT_ABOVE_APPROVAL_THRESHOLD']::text[]
+        WHEN 'DENY' THEN NOT (revalidation_reason_codes
+             && ARRAY['WITHIN_POLICY', 'AMOUNT_ABOVE_APPROVAL_THRESHOLD']::text[])
+        ELSE true END),                                                                    -- AP-5
+  CONSTRAINT approvals_revalidation_daily_limit_alone CHECK (
+      revalidation_reason_codes IS NULL
+      OR NOT ('DAILY_LIMIT_EXCEEDED' = ANY (revalidation_reason_codes))
+      OR revalidation_reason_codes = ARRAY['DAILY_LIMIT_EXCEEDED']::text[]),               -- ADR-093
+  CONSTRAINT approvals_note_valid CHECK (
+      note IS NULL OR (char_length(note) BETWEEN 1 AND 500
+      AND note !~ '[[:cntrl:]]' AND note !~ '^\s|\s$'
+      AND note IS NFC NORMALIZED AND note !~* 'agp_')),                                    -- ADR-089, ADR-104
+  CONSTRAINT approvals_decided_at_finite CHECK (isfinite(decided_at))
+);
+```
+
+`AGENT_REVOKED` sits after `AGENT_SUSPENDED` in the catalogue (check 1; an agent has one status,
+so the two never occur together). It is allowed here and not in
+`purchase_requests_reason_codes_valid` (a revoked agent cannot create, OQ-M4-9). The bound is
+one more than `purchase_requests_reason_codes_valid`'s 8 because the catalogue gained one code;
+M4-04a's evaluator test asserts no reachable evaluation exceeds it.
+
+No index for `approvals_purchase_fkey` or `approvals_revalidation_policy_version_fkey`: referenced
+purchases and versions are never deleted or re-keyed, and reads by purchase use
+`approvals_purchase_key`. Every representation of a purchase (§6.14–§6.16, §16.1) reads its
+approval by `purchase_request_id` through that unique index, with `tenant_id` in the filter.
+
+#### `purchase_requests` (changes)
+
+```sql
+ALTER TABLE agentpay.purchase_requests ADD COLUMN expires_at timestamptz NULL;
+-- Backfill (OQ-M4-8, ADR-109), as the migrator, before the trigger and the CHECKs below exist:
+UPDATE agentpay.purchase_requests pr
+   SET expires_at = COALESCE((SELECT r.expires_at FROM agentpay.spending_reservations r
+                               WHERE r.purchase_request_id = pr.id), pr.created_at)
+ WHERE pr.decision <> 'DENY';
+
+ALTER TABLE agentpay.purchase_requests
+  DROP CONSTRAINT purchase_requests_status_valid,
+  ADD CONSTRAINT purchase_requests_status_valid CHECK (
+      status IN ('DENIED', 'PENDING_APPROVAL', 'APPROVED', 'EXPIRED')),        -- M5 widens again
+  DROP CONSTRAINT purchase_requests_decision_status_m2,
+  -- Permanent rule (replaces the M2 one-to-one pair): DENY is always DENIED; AUTHORIZE is never
+  -- pending and (in M4) never denied; REQUIRE_HUMAN_APPROVAL may end any M4 way. M5 widens the
+  -- AUTHORIZE and REQUIRE_HUMAN_APPROVAL lists with its states.
+  ADD CONSTRAINT purchase_requests_decision_status CHECK (
+      CASE decision
+        WHEN 'DENY' THEN status = 'DENIED'
+        WHEN 'AUTHORIZE' THEN status IN ('APPROVED', 'EXPIRED')
+        ELSE status IN ('PENDING_APPROVAL', 'APPROVED', 'DENIED', 'EXPIRED') END),
+  ADD CONSTRAINT purchase_requests_expiry_presence CHECK (
+      (decision = 'DENY') = (expires_at IS NULL)),                                   -- AP-7
+  ADD CONSTRAINT purchase_requests_expiry_valid CHECK (
+      expires_at IS NULL OR (isfinite(expires_at) AND expires_at >= created_at)),    -- AP-7
+  ADD CONSTRAINT purchase_requests_expiry_not_early CHECK (
+      status <> 'EXPIRED' OR updated_at >= expires_at);                              -- AP-8
+
+-- Approver queue (API_SPEC §16.1): tenant scope, expires_at ASC, id ASC, pending only.
+CREATE INDEX purchase_requests_pending_queue_idx
+  ON agentpay.purchase_requests (tenant_id, expires_at, id) WHERE status = 'PENDING_APPROVAL';
+-- Expiry janitor candidates (§18.9): every open request in due order, all tenants.
+CREATE INDEX purchase_requests_open_expiry_idx
+  ON agentpay.purchase_requests (expires_at, id) WHERE status IN ('PENDING_APPROVAL', 'APPROVED');
+```
+
+`expires_at >= created_at` (not `>`): a backfilled M2 request with no reservation gets
+`created_at` (it is due at once and the janitor expires it, §18.9); every request created from M4
+has `expires_at = created_at + RESERVATION_TTL_SECONDS > created_at`. The equality
+`purchase_requests.expires_at = spending_reservations.expires_at` is cross-table (both rows are
+written by one statement sequence from one value, §18.6) and is checked by reconciliation (c).
+
+Both partial indexes hold only open requests, which leave that state within one TTL, so they stay
+small. The queue's optional `agent_id` filter is applied on the index scan, as §16.3 does for
+`status`. `purchase_requests_reason_codes_valid` is unchanged: `AGENT_REVOKED` never appears on a
+purchase request.
+
+#### `idempotency_records` (changes; OQ-M4-2, ADR-106)
+
+The record gains a second principal kind. Two typed nullable columns, exactly one set, replace
+the "polymorphic `(actor_type, actor_id)`" wording of OQ-M4-2: each column then carries a real FK,
+and the existing agent scope constraint stays valid unchanged for the M2/M3 path.
+
+```sql
+ALTER TABLE agentpay.idempotency_records
+  ALTER COLUMN agent_id DROP NOT NULL,
+  ADD COLUMN human_principal_id uuid NULL,
+  -- Exactly one principal, and the operation says which (AP-10).
+  ADD CONSTRAINT idempotency_records_principal_shape CHECK (
+      CASE operation
+        WHEN 'purchase_request.create' THEN agent_id IS NOT NULL AND human_principal_id IS NULL
+        ELSE agent_id IS NULL AND human_principal_id IS NOT NULL END),
+  DROP CONSTRAINT idempotency_records_operation_valid,
+  ADD CONSTRAINT idempotency_records_operation_valid CHECK (
+      operation IN ('purchase_request.create', 'approval.approve', 'approval.deny')),
+  DROP CONSTRAINT idempotency_records_response_status_valid,
+  ADD CONSTRAINT idempotency_records_response_status_valid CHECK (
+      CASE operation WHEN 'purchase_request.create' THEN response_status = 201
+                     ELSE response_status = 200 END),                    -- NULL passes, as before
+  -- Human scope (API_SPEC §16.7). NULL human_principal_id on agent rows never collides, and NULL
+  -- agent_id on human rows never collides in idempotency_records_scope_key (NULLS DISTINCT).
+  ADD CONSTRAINT idempotency_records_human_scope_key
+      UNIQUE (tenant_id, human_principal_id, operation, idempotency_key),
+  ADD CONSTRAINT idempotency_records_human_fkey FOREIGN KEY (tenant_id, human_principal_id)
+      REFERENCES agentpay.tenant_memberships (tenant_id, human_principal_id) ON DELETE RESTRICT,
+  -- Deferred: the claim (§18.8 step 2) precedes the approval insert (step 8). resource_id is the
+  -- approval's id on human rows; skipped (MATCH SIMPLE) on agent rows.
+  ADD CONSTRAINT idempotency_records_approval_fkey
+      FOREIGN KEY (tenant_id, human_principal_id, resource_id)
+      REFERENCES agentpay.approvals (tenant_id, approver_id, id)
+      ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED;
+```
+
+`idempotency_records_agent_fkey` and `idempotency_records_resource_fkey` are unchanged; with
+`agent_id` NULL both are skipped by `MATCH SIMPLE`, and `idempotency_records_principal_shape`
+guarantees that only human rows have it NULL. `idempotency_records_human_scope_key` (leading with
+`tenant_id, human_principal_id`) is the index for `idempotency_records_human_fkey`; the approval FK
+needs none (approvals are never deleted). The `retention`, `key_format`, `request_hash_length`,
+`response_complete` and `response_size` `CHECK`s apply to both kinds unchanged. The idempotency
+janitor (§16.11) deletes expired rows of both kinds by `expires_at` alone; no change.
+
+**Approval request hash** (`request_hash` on human rows, ADR-106; ADR-086 style, built by
+`agentpay.domain.canonical._digest`): prefix `b"agentpay.approval-action.v1\x00"`, object with
+exactly the keys
+
+| Key | Value |
+| --- | --- |
+| `note` | The validated, NFC-normalised note string, or `None` when the body is absent, `{}`, or has no `note` |
+| `request_id` | `str(uuid.UUID(path_value))`: lower-case, hyphenated, 36 characters, whatever spelling the path used |
+
+Two calls hash equal exactly when they name the same request and would store the same note. The
+operation (`approval.approve` / `approval.deny`) is in the scope, not the hash, so approve and
+deny keys are independent (API_SPEC §16.7). M4-04a adds known-answer vectors and a property test
+(body absent ≡ `{}`; any note change or request change changes the hash).
+
+### 18.4 Purchase-request trigger (AP-6, ADR-107)
+
+```sql
+CREATE FUNCTION agentpay.forbid_purchase_request_reopen() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF (NEW.decision, NEW.status) NOT IN (('DENY', 'DENIED'),
+                                          ('REQUIRE_HUMAN_APPROVAL', 'PENDING_APPROVAL'),
+                                          ('AUTHORIZE', 'APPROVED')) THEN
+      RAISE EXCEPTION 'purchase request % must not be created % %', NEW.id, NEW.decision,
+                      NEW.status
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'purchase_requests_created_status';
+    END IF;
+  ELSIF OLD.status IN ('DENIED', 'EXPIRED', 'SUCCEEDED', 'FAILED', 'CANCELLED') THEN
+    RAISE EXCEPTION 'purchase request % is %', OLD.id, OLD.status
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'purchase_requests_terminal';
+  ELSIF (OLD.status, NEW.status) NOT IN (('PENDING_APPROVAL', 'APPROVED'),
+                                         ('PENDING_APPROVAL', 'DENIED'),
+                                         ('PENDING_APPROVAL', 'EXPIRED'),
+                                         ('APPROVED', 'EXPIRED')) THEN
+    RAISE EXCEPTION 'purchase request % cannot move from % to %', OLD.id, OLD.status, NEW.status
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'purchase_requests_transition';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER purchase_requests_forbid_reopen
+  BEFORE INSERT OR UPDATE ON agentpay.purchase_requests
+  FOR EACH ROW EXECUTE FUNCTION agentpay.forbid_purchase_request_reopen();
+REVOKE EXECUTE ON FUNCTION agentpay.forbid_purchase_request_reopen() FROM PUBLIC;
+```
+
+`SECURITY INVOKER`, as §3.8 and §17.3. It binds every role, the owner included. An `INSERT` must
+carry the creation pair `(DENY, DENIED)`, `(REQUIRE_HUMAN_APPROVAL, PENDING_APPROVAL)` or
+`(AUTHORIZE, APPROVED)` (ADR-111): the permanent `purchase_requests_decision_status` `CHECK` also
+admits `(REQUIRE_HUMAN_APPROVAL, APPROVED | DENIED | EXPIRED)` and `(AUTHORIZE, EXPIRED)`, but those
+are reachable only by a transition, so a request needing approval is never born decided. An
+`UPDATE` that is not one of the four M4 transitions is refused, including a same-status write and
+any write to a non-status column of an open row. A `NULL` decision or status passes the trigger
+(the comparison is not true) and is refused by `NOT NULL`. M5's revision replaces the function body (`CREATE OR REPLACE`) with
+its wider transition list. Not covered (accepted, as ADR-097): the owner can drop the trigger.
+
+### 18.5 Privileges
+
+```sql
+REVOKE UPDATE, DELETE ON agentpay.approvals FROM agentpay_app;              -- AP-3
+GRANT  UPDATE (status, updated_at) ON agentpay.purchase_requests TO agentpay_app;
+```
+
+| Table | SELECT | INSERT | UPDATE | DELETE |
+| --- | --- | --- | --- | --- |
+| `approvals` | yes | yes | no | no |
+| `purchase_requests` | yes | yes | `status, updated_at` (was: none) | no |
+| `idempotency_records` | yes | yes | `response_status, response_body` (unchanged) | yes (unchanged, ADR-087) |
+
+`expires_at`, `decision`, `reason_codes` and every other request column stay immutable to the
+application. The `UPDATE` column grant is what lets `agentpay_app` take `SELECT ... FOR UPDATE` on
+`purchase_requests` (§16.4 note). `approvals` is never locked (no `UPDATE` column needed). M4-03's
+privilege test extends M3-03's: `UPDATE` of `expires_at` (or any other request column) and any
+`UPDATE`/`DELETE` on `approvals` refused for `agentpay_app`.
+
+### 18.6 Create purchase: one change (extends §16.8, §17.5)
+
+Step 6 inserts `expires_at` = the reservation's `expires_at` (computed before `BEGIN`, §17.5) when
+the final decision is not `DENY`, and `NULL` when it is (including a `DAILY_LIMIT_EXCEEDED` denial
+at step 5c). Nothing else in the create transaction changes; it takes no new lock.
+
+### 18.7 Re-evaluation at approve: decision table (ADR-102, ADR-108)
+
+Inputs, read inside the approve transaction with the one evaluation instant `now` (§18.8): the
+request row (locked), the agent's status (share-locked), the agent's **current** policy version
+and its limits (unlocked; versions are immutable), the reservation (locked) and its bucket
+(locked, only for B′ or a release). Pure functions decide; the application only reads and writes:
+
+- `agentpay.policy.evaluate_policy(proposal=, agent_suspended=, agent_revoked=, policy=, now=)`:
+  §13.3 checks 1–9 with `AGENT_REVOKED` beside `AGENT_SUSPENDED` at check 1.
+- `agentpay.spending.still_fits(reserved=, committed=, limit=)`: B′, `committed + reserved <= limit`
+  (this request's hold is already inside `reserved`).
+- `agentpay.approvals.decide_approval(evaluation, budget_fits)` → outcome, revalidation decision,
+  revalidation codes; B′ is consulted only when the evaluation has no hard code.
+
+Rows are evaluated top to bottom; the first that matches applies. "Release" is §17.6's
+conditional transition `HELD → RELEASED` plus `reserved_minor -= amount` on the hold's own bucket
+(`budget_period` of the reservation, never today's). Request transitions are conditional on
+`status = 'PENDING_APPROVAL'` and must update one row.
+
+| # | Condition at approve (after locks) | HTTP | Request status | Reservation | Approval row | `revalidation` (decision; codes) | Audit (same transaction) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A1 | No request with this id in the caller's tenant | `404 not_found` | — | — | none | — | R17 `resource.not_found`, own transaction |
+| A2 | Status is not `PENDING_APPROVAL` (`APPROVED`, `DENIED`, `EXPIRED`; includes a request created `AUTHORIZE` or `DENY`) | `409 purchase_request_not_pending`, `request_status` = current (ADR-112) | unchanged | unchanged | none | — | none; transaction rolled back, key not consumed |
+| A3 | `PENDING_APPROVAL` and `now >= expires_at` (includes every pre-M4 row backfilled from an expired reservation or from `created_at`) | `409 purchase_request_not_pending`, `request_status: "EXPIRED"` | `→ EXPIRED` | `HELD → EXPIRED` and `reserved -= amount` if `HELD`; otherwise unchanged | none | — | `purchase_request.expired` (+ `reservation.expired` if it moved), actor `system`; the idempotency claim is deleted before `COMMIT` (key not consumed) |
+| A4 | `PENDING_APPROVAL`, unexpired, reservation missing or not `HELD` | `500 internal_error` | unchanged | unchanged | none | — | none; rolled back; ERROR log `approval.invariant_violated` (AP-9 broken; reconciliation (c) also reports it) |
+| A5 | Agent `REVOKED` | `200` | `→ DENIED` | release | `APPROVE`/`DENIED` | `DENY`; `AGENT_REVOKED` plus every other hard code found by checks 2–8 | `approval.revalidation_denied` |
+| A6 | Agent `SUSPENDED` | `200` | `→ DENIED` | release | `APPROVE`/`DENIED` | `DENY`; `AGENT_SUSPENDED` plus every other hard code | `approval.revalidation_denied` |
+| A7 | Agent has no policy (cannot happen from a pending request: policies are never deleted; listed so the outcome is defined) | `200` | `→ DENIED` | release | `APPROVE`/`DENIED`, `revalidation_policy_version_id` NULL | `DENY`; `POLICY_NOT_CONFIGURED` (plus agent code if any) | `approval.revalidation_denied` |
+| A8 | Current version expired (`valid_until <= now`) | `200` | `→ DENIED` | release | `APPROVE`/`DENIED` | `DENY`; `POLICY_EXPIRED` (+ other hard codes) | `approval.revalidation_denied` |
+| A9 | Currency removed from the current version's `limits` (`CURRENCY_NOT_ALLOWED`), or no longer in `SUPPORTED_CURRENCIES` after a code change (`CURRENCY_NOT_SUPPORTED`) | `200` | `→ DENIED` | release | `APPROVE`/`DENIED` | `DENY`; that code (+ others; dependent checks skipped per §13.3) | `approval.revalidation_denied` |
+| A10 | Merchant now blocked, or no longer on the allow-list | `200` | `→ DENIED` | release | `APPROVE`/`DENIED` | `DENY`; `MERCHANT_BLOCKED` / `MERCHANT_NOT_ALLOWED` (+ others) | `approval.revalidation_denied` |
+| A11 | Per-transaction maximum lowered below the amount | `200` | `→ DENIED` | release | `APPROVE`/`DENIED` | `DENY`; `AMOUNT_EXCEEDS_TRANSACTION_MAX` (+ others) | `approval.revalidation_denied` |
+| A12 | No hard code; B′ does not fit (daily limit of the current version lowered below the bucket's `committed + reserved`) | `200` | `→ DENIED` | release | `APPROVE`/`DENIED` | `DENY`; `["DAILY_LIMIT_EXCEEDED"]` alone | `approval.revalidation_denied` |
+| A13 | No hard code; B′ fits; `amount > threshold` (policy unchanged; or a new version whose threshold, maximum, limit or lists changed but still admit the request with approval) | `200` | `→ APPROVED` | stays `HELD`, `expires_at` unchanged | `APPROVE`/`APPROVED` | `REQUIRE_HUMAN_APPROVAL`; `["AMOUNT_ABOVE_APPROVAL_THRESHOLD"]` | `approval.approved` |
+| A14 | No hard code; B′ fits; `amount <= threshold` (threshold raised to or above the amount) | `200` | `→ APPROVED` | stays `HELD` | `APPROVE`/`APPROVED` | `AUTHORIZE`; `["WITHIN_POLICY"]` | `approval.approved` |
+| A15 | Any input cannot be read (database error), or a lock wait exceeds 2 s (agent, request, reservation, bucket) | `500 internal_error` / `503 purchase_request_busy` | unchanged | unchanged | none | — | none; rolled back, key not consumed |
+
+Deny (`/deny`) uses rows A1–A4 and A15 unchanged, and then always: request `→ DENIED`, release,
+approval `DENY`/`DENIED` with all three `revalidation_*` NULL, audit `approval.denied`, `200`. Deny
+never re-evaluates, takes no agent lock and reads no policy (it only removes authority).
+
+Notes:
+
+- **A14 is not "fresh approval required".** Plan A14 asks for a fresh approval when the approval
+  requirements changed; in M4 the approval is recorded at the moment of the human's action and
+  evaluated against the version current at that moment (A13/A14 record it in
+  `revalidation_policy_version_id`), so the human's action *is* the fresh approval. No row keeps
+  the request `PENDING_APPROVAL`. The case the plan guards against — a change after approval —
+  is M5's (re-evaluation at grant issuance and execution, ADR-027, Q6).
+- **Unchanged version still runs the full evaluation**: agent status and `valid_until` can change
+  without a new version (A5, A6, A8).
+- **Every hard code is reported** (ADR-080 (3)); `DAILY_LIMIT_EXCEEDED` appears only when no hard
+  code was found (B′ is skipped otherwise, ADR-093). A hard denial is never overridable: no input of
+  the human's changes A5–A12 (ADR-028).
+- **Budget re-check B′ never increments anything**; the bucket is locked `FOR UPDATE` only to read a
+  value that concurrent reserves have finished with, and to release in A5–A12.
+- The evaluation reads `merchant_id`, `amount_minor`, `currency` from the locked request row, never
+  from the client (§16.6).
+
+### 18.8 Transactions: approve and deny (ADR-108)
+
+**Before `BEGIN`** (no I/O except the separate human-authentication transaction, §9.7): verify the
+JWT; resolve tenant and roles from the server-side membership; refuse an agent credential (R12) or
+a human without `approver` (R14); validate the path UUID (non-UUID → `404`), the `Idempotency-Key`
+syntax and the body (`note`); compute the approval request hash (§18.3); take `now` once from the
+`Clock`; generate the claim id, the approval id and the audit ids.
+
+| Step | Statement | Outcome |
+| --- | --- | --- |
+| 0 | `BEGIN; SET LOCAL lock_timeout = '2s'` | |
+| 1 | `SELECT agent_id FROM purchase_requests WHERE tenant_id = :t AND id = :p` (no lock; `agent_id` is immutable) | No row → remember "not found", skip 1b, continue at 2 (the `404` is returned at step 3, after the idempotency check, API_SPEC §1.6) |
+| 1b | **Approve only:** `SELECT status FROM agents WHERE tenant_id = :t AND id = :agent FOR SHARE` (ADR-083 pattern) | Serialises with suspend, revoke and rotate (`FOR UPDATE`); compatible with create-purchase and `PUT` policy (`FOR SHARE`). `55P03` → rollback, `503 purchase_request_busy` |
+| 2 | `INSERT INTO idempotency_records (id, tenant_id, agent_id, human_principal_id, operation, idempotency_key, request_hash, resource_id, created_at, expires_at) VALUES (:claim, :t, NULL, :h, :op, :k, :hash, :approval_id, :now, :now + 24 h) ON CONFLICT ON CONSTRAINT idempotency_records_human_scope_key DO NOTHING RETURNING id` | Row → claimed. No row → 2a. `55P03` → rollback, `409 idempotency_in_progress`, `Retry-After: 1` |
+| 2a | `SELECT id, request_hash, response_status, response_body, resource_id, expires_at FROM idempotency_records WHERE tenant_id = :t AND human_principal_id = :h AND operation = :op AND idempotency_key = :k` | As §16.8 step 3a: expired → `DELETE ... WHERE id = :id AND expires_at <= :now`, repeat 2 once; hash differs → rollback, `409 idempotency_key_conflict`, audit `approval.idempotency_conflict` in its own transaction; hash equal → rollback, replay the stored bytes with `200` and `Idempotency-Replayed: true` (no re-evaluation, no audit, even if the request has since expired); `response_body` NULL → fail closed (§16.5) |
+| 3 | `SELECT id, agent_id, status, decision, merchant_id, amount_minor, currency, expires_at FROM purchase_requests WHERE tenant_id = :t AND id = :p FOR UPDATE` | No row → rollback, `404` (R17 record, own transaction). Status ≠ `PENDING_APPROVAL` → rollback, `409 purchase_request_not_pending` (A2). `55P03` → `503 purchase_request_busy`. A different `agent_id` from step 1 cannot happen (immutable) |
+| 4 | If `now >= expires_at`: the **expiry operation** (§18.9, E1–E4) with `source = 'approval_call'`, then `DELETE FROM idempotency_records WHERE id = :claim AND response_body IS NULL` (must delete 1 row), `COMMIT`, `409 purchase_request_not_pending` with `request_status: "EXPIRED"` (A3) | |
+| 5 | `SELECT id, status, amount_minor, currency, budget_period FROM spending_reservations WHERE tenant_id = :t AND purchase_request_id = :p FOR UPDATE` | Missing or not `HELD` → raise `InvariantViolationError`, rollback, `500` (A4) |
+| 6 | **Approve only:** current policy version and limits (§16.8 step 4, unchanged, no locks); evaluate (§18.7). If no hard code: `SELECT reserved_minor, committed_minor FROM budget_buckets WHERE tenant_id = :t AND agent_id = :a AND currency = :cur AND budget_period = :period FOR UPDATE`, then B′ with the **current** version's `daily_limit_minor` | `decide_approval` → `APPROVED` or `DENIED` (A5–A14). Bucket missing → `InvariantViolationError` (a `HELD` reservation's bucket exists by FK) |
+| 7 | `APPROVED`: `UPDATE purchase_requests SET status = 'APPROVED', updated_at = GREATEST(updated_at, :now) WHERE tenant_id = :t AND id = :p AND status = 'PENDING_APPROVAL'`. `DENIED` (approve A5–A12, or deny): §17.6 statements (1) `:to = 'RELEASED'` and (2) via `release_reservation` (must return `TRANSITIONED`; the bucket lock is already held when B′ ran), then the same request `UPDATE` with `'DENIED'` | Each must update 1 row, else raise (rollback, `500`) |
+| 8 | `INSERT INTO approvals (...)` with `decided_at = :now` | |
+| 9 | `INSERT audit_events` (§18.11) | |
+| 10 | Render the `200` body once; `UPDATE idempotency_records SET response_status = 200, response_body = :bytes WHERE id = :claim AND response_body IS NULL` | Must update 1 row |
+| 11 | `COMMIT` | Deferred `idempotency_records_approval_fkey` checked here. The response sent is the bytes stored at step 10 |
+
+**What commits together** (plan §4 "persist approval/denial + audit atomically"): the idempotency
+record with its stored response, the request transition, the reservation transition and bucket
+counter (deny paths), the approval row, the audit row. On the A3 path: the request and reservation
+expiry, the bucket counter and the two `system` audit rows, with the claim removed. A rollback
+anywhere leaves everything as it was and the key unused (F-01 pattern). No network call inside.
+
+**Concurrent same-key first use** behaves as §16.8: the second waits at step 2 on the first's
+uncommitted index entry; first commits a `200` → the second replays or conflicts; first rolls back
+or deletes its claim (A3) → the second becomes the first use and then sees the request's
+then-current state. **Two different keys or humans** on one request serialise at step 3 (§18.12).
+
+### 18.9 Request expiry: shared operation and janitor (ADR-109; replaces the §17.8 candidate source)
+
+**Expiry operation** `expire_purchase_request(uow, tenant_id, request_id, from_status, now, source)`
+in `agentpay.application`, run inside the caller's unit of work, which already holds the request
+row lock and has seen `from_status ∈ {PENDING_APPROVAL, APPROVED}` and `expires_at <= now`. It
+does not commit.
+
+| Step | Statement | Outcome |
+| --- | --- | --- |
+| E1 | `UPDATE purchase_requests SET status = 'EXPIRED', updated_at = GREATEST(updated_at, :now) WHERE tenant_id = :t AND id = :p AND status = :from AND expires_at <= :now` | Must update 1 row, else raise |
+| E2 | §17.6 statement (1) with `:to = 'EXPIRED'` and the `expires_at <= :now` guard | 1 row → E3. 0 rows → plain read: no reservation (M2-era row) or a non-`HELD` one (M3 janitor already expired it) → no counter change; a `HELD` one that is not due → raise `InvariantViolationError` (AP-9: its deadline would differ from the request's) |
+| E3 | §17.6 statement (2) | Must update 1 row |
+| E4 | `INSERT audit_events` `purchase_request.expired`, and `reservation.expired` if E2 moved the reservation; actor `system` | |
+
+**Janitor.** Same worker, same `JANITOR_INTERVAL_SECONDS` tick, same `Clock`, as §17.8; it now
+starts from the request, so that, like every other mutation of an existing purchase, it locks the
+purchase request first (ADR-050):
+
+```sql
+-- Candidates, no lock, one statement (uses purchase_requests_open_expiry_idx):
+SELECT id, tenant_id, expires_at FROM agentpay.purchase_requests
+ WHERE status IN ('PENDING_APPROVAL', 'APPROVED') AND expires_at <= :now
+   [AND (expires_at, id) > (:last_expires_at, :last_id)   -- every batch after the first]
+ ORDER BY expires_at, id LIMIT 500;
+```
+
+Then **one transaction per candidate** (`SET LOCAL lock_timeout = '2s'`):
+
+```sql
+SELECT status, expires_at FROM agentpay.purchase_requests
+ WHERE tenant_id = :t AND id = :p FOR UPDATE SKIP LOCKED;
+```
+
+No row → the request is locked by an approve, deny or a second janitor: roll back, count `busy`,
+continue (the next tick retries it). A row whose status is no longer open, or whose `expires_at >
+:now`, → commit nothing, continue. Otherwise the expiry operation with `source = 'janitor'`, then
+`COMMIT`. Everything else is §17.8 unchanged: `:now` once per pass, the `(expires_at, id)` keyset
+cursor (now over requests), `55P03` at E2/E3 → roll back that one, `busy`; any other database
+error → roll back that one, ERROR log (renamed `expiry_janitor.expiry_failed`, with the purchase
+request id and SQLSTATE only), `failed` (ADR-098); a non-database exception or a failed candidate
+read ends the pass; repeat while a batch returns 500 rows. The result type keeps `expired`,
+`busy`, `failed` counts.
+
+**Why the reservation-driven pass goes.** From M4 a `HELD` reservation always belongs to an open
+request with the same deadline (AP-9), so the request candidates cover every due reservation, and a
+separate reservation pass would either lock a reservation before its request (inverting ADR-050)
+or repeat this one. Reconciliation (c) reports any `HELD` reservation whose request is not open,
+which no path can then reach (it keeps counting against the budget: the conservative direction).
+M5 inherits the useful property that `AUTHORIZED`/`EXECUTING` requests are never candidates
+(DATA_MODEL DM-11 is narrowed to "grant issuance must move the request out of `APPROVED` under the
+request lock", §18.14).
+
+**Pre-M4 rows (OQ-M4-8).** The migration backfills `expires_at` (§18.3); it does not change any
+status. Every pre-M4 open request then has a deadline: its reservation's, or its `created_at` when
+it has none. Those already past it are the janitor's first candidates and leave through E1–E4 like
+any other (`source = 'janitor'`, actor `system`, audited); E2 finds an already-`EXPIRED`
+reservation or none and changes no counter. Until swept, A3 applies to them. There is no separate
+sweep job and no business logic in the migration.
+
+### 18.10 Reconciliation additions (`infrastructure/db/reconciliation.py`, M4-12)
+
+Read-only, no locks, an empty result is the pass, run by tests after every M4 concurrency and
+property test (as §17.9).
+
+```sql
+-- (c) Request vs reservation (AP-7, AP-9). :now = the test's clock.
+SELECT pr.tenant_id, pr.id, pr.status, pr.expires_at, r.id AS reservation_id,
+       r.status AS reservation_status, r.expires_at AS reservation_expires_at
+  FROM agentpay.purchase_requests pr
+  LEFT JOIN agentpay.spending_reservations r ON r.purchase_request_id = pr.id
+ WHERE (r.status = 'HELD' AND pr.status NOT IN ('PENDING_APPROVAL', 'APPROVED'))
+    OR (pr.status IN ('PENDING_APPROVAL', 'APPROVED') AND pr.expires_at > :now
+        AND (r.id IS NULL OR r.status <> 'HELD'))
+    OR (r.id IS NOT NULL AND pr.expires_at IS DISTINCT FROM r.expires_at);
+
+-- (d) Approval vs request (AP-11), and a request that left PENDING_APPROVAL by a human with no
+--     approval row.
+SELECT pr.tenant_id, pr.id, pr.status, pr.decision, a.id AS approval_id, a.outcome
+  FROM agentpay.purchase_requests pr
+  LEFT JOIN agentpay.approvals a ON a.purchase_request_id = pr.id
+ WHERE (a.outcome = 'APPROVED' AND pr.status NOT IN ('APPROVED', 'EXPIRED'))
+    OR (a.outcome = 'DENIED' AND pr.status <> 'DENIED')
+    OR (a.id IS NULL AND pr.decision = 'REQUIRE_HUMAN_APPROVAL' AND pr.status IN ('APPROVED', 'DENIED'));
+```
+
+Pre-M4 rows pass (c) after the backfill: their `expires_at` equals their reservation's or they have
+none, and the second clause only looks at unexpired open requests. M5 widens (c) and (d) with its
+states.
+
+### 18.11 Audit catalogue additions (M4)
+
+Resource for every M4 action is the purchase request (`resource_type = 'purchase_request'`,
+`resource_id` = its id), so the request's timeline holds its approval; `audit_events_resource_type_valid`
+does not change. Never the note, `purpose`, `description`, a key or a hash of the request.
+
+| Action | Actor | `metadata` keys |
+| --- | --- | --- |
+| `approval.approved` | human (approver) | `approval_id`, `action` (`APPROVE`), `outcome` (`APPROVED`), `reservation_id`, `reservation_status` (`HELD`), `revalidation_decision`, `revalidation_reason_codes`, `revalidation_policy_version_id` |
+| `approval.revalidation_denied` | human | As `approval.approved` with `outcome` `DENIED`, `reservation_status` `RELEASED`, and the denying codes |
+| `approval.denied` | human | `approval_id`, `action` (`DENY`), `outcome` (`DENIED`), `reservation_id`, `reservation_status` (`RELEASED`) |
+| `approval.idempotency_conflict` | human | `operation`, `idempotency_key_sha256` (hex, ADR-084). Resource: the purchase request of the stored record (via its approval) |
+| `purchase_request.expired` | `system` (ADR-096) | `from_status` (`PENDING_APPROVAL`/`APPROVED`), `expires_at`, `reservation_id` (or null), `reservation_status` (`EXPIRED`, or the status found when E2 did not move it, or null), `source` (`janitor` / `approval_call`) |
+| `reservation.expired` | `system` | §17.11, unchanged; now written by E4 |
+
+### 18.12 One global lock order (ADR-108; extends ADR-050, ADR-063, ADR-088)
+
+Within one transaction, rows are locked in this order, skipping what a use case does not need:
+
+1. `human_principals` → `tenant_memberships` (CLI only, §10)
+2. `agents` (`FOR UPDATE`: PATCH, rotate, revoke; `FOR SHARE`: create purchase, `PUT` policy, approve)
+3. `agent_credentials`
+4. `spending_policies` (`PUT` policy only)
+5. `idempotency_records` (claim by unique insert; agent scope or human scope)
+6. `purchase_requests` (`FOR UPDATE`; the janitor `FOR UPDATE SKIP LOCKED`)
+7. `authorization_grants`, then `execution_attempts` (M5)
+8. `spending_reservations`
+9. `budget_buckets` (at most one per transaction)
+
+| Use case | Locks, in order | Notes |
+| --- | --- | --- |
+| Create purchase (M2/M3) | agent (share) → claim (agent scope) → bucket | Inserts a new request and reservation (fresh keys nobody waits on) |
+| Settle (M3 operations; M5 callers) | [request] → reservation → bucket | M5 callers lock the request first |
+| Approve | agent (share) → claim (human scope) → request → reservation → bucket | Bucket only for B′ or a release |
+| Deny | claim (human scope) → request → reservation → bucket | |
+| Approve/deny past deadline (A3) | as above up to request → reservation → bucket | E2/E3 |
+| Expiry janitor | request (`SKIP LOCKED`) → reservation → bucket | One request per transaction |
+| `PUT` policy | agent (share) → `spending_policies` | Approve reads versions unlocked |
+| PATCH / rotate / revoke agent | agent → credential | |
+
+**Why no two paths deadlock.** Every path takes its locks in increasing position of the list above,
+and no path waits for a row at a lower position than one it already holds, so the waits-for graph
+has no cycle. The cases worth stating:
+
+- Approve vs create (same agent, same bucket): both hold the agent `FOR SHARE` (compatible); create
+  holds the bucket and then only inserts rows that nobody else can hold; approve holds request and
+  reservation and waits for the bucket. Create never waits for a request or reservation.
+- Approve vs revoke/suspend: approve takes the agent first; revoke takes the agent first. Whichever
+  is first, the other waits at position 2 holding nothing at a higher position.
+- Approve/deny vs janitor: both start at the request; the janitor skips a locked request instead of
+  waiting, so it never holds a reservation or bucket while waiting for a request.
+- Implicit FK locks (`FOR KEY SHARE` on the parent at insert): approval → purchase request (already
+  held `FOR UPDATE` by the same transaction), membership, policy version; claim → membership;
+  reservation → bucket. `FOR KEY SHARE` conflicts only with `FOR UPDATE` or key changes. The only
+  `FOR UPDATE` on those parents is the CLI's on a membership, which then waits for nothing an
+  approve holds; versions and buckets' keys are never updated.
+- Human scope vs agent scope claims are entries in different unique indexes (a human row has NULL
+  `agent_id`, so its entry in `idempotency_records_scope_key` never collides), so an approve and a
+  create never wait for each other's claim.
+
+Lock-timeout mapping (2 s, §18.13): step 2 → `409 idempotency_in_progress`; steps 1b, 3, 5, 6 and
+E2/E3 inside approve/deny → `503 purchase_request_busy`; in the janitor → `busy`, next tick.
+
+### 18.13 Constraint-to-error mapping (M4 additions to §12, §16.14, §17.13)
+
+| Constraint / condition | Raised by | Mapped to |
+| --- | --- | --- |
+| `55P03` at §18.8 step 2 | Approve, deny | `409 idempotency_in_progress`, `Retry-After: 1` |
+| `55P03` at steps 1b, 3, 5, 6, or E2/E3 | Approve, deny | `503 purchase_request_busy`, `Retry-After: 1`; nothing changed, key not consumed |
+| `approvals_purchase_key`, `idempotency_records_human_scope_key` | Only if the request lock or `ON CONFLICT` were bypassed | `500 internal_error`, ERROR log |
+| `purchase_requests_terminal`, `purchase_requests_transition`, `purchase_requests_created_status`, `purchase_requests_expiry_not_early`, any `approvals_*` `CHECK`, `idempotency_records_principal_shape` | Only if a conditional transition or the domain rule were bypassed | `500 internal_error`, ERROR log (a bug, never a business outcome) |
+| Deferred `idempotency_records_approval_fkey` at `COMMIT` | Bug in step order | `500`, ERROR log |
+| `InvariantViolationError` (A4, E2 `HELD`-not-due, a 1-row update that changed 0) | Approve, deny, janitor | `500` (approve/deny); `failed` (janitor, ADR-098) |
+
+### 18.14 Layer placement (M4; adds to §17.14)
+
+| Layer | M4 content |
+| --- | --- |
+| `agentpay.domain` | `purchase.py`: `PurchaseStatus.EXPIRED` reachable, M4 transition table (§18.4), `BORN_STATUSES`, `is_past_deadline(expires_at, now)` (`now >= expires_at`), `ReasonCode.AGENT_REVOKED` (after `AGENT_SUSPENDED`, in `HARD_REASON_CODES`). `approval.py` (new): `ApprovalAction`, `ApprovalOutcome`, `validate_note` (API_SPEC §16.3 rules, `InvalidNoteError`). `canonical.py`: `approval_request_hash(request_id, note)` (§18.3) |
+| `agentpay.policy` | `evaluate_policy` gains `agent_revoked: bool = False` (check 1; the approve path passes it; both flags true is refused) |
+| `agentpay.spending` | `still_fits(reserved=, committed=, limit=)` (B′) |
+| `agentpay.approvals` (new, pure; added to the purity contract) | `decide_approval(evaluation, budget_fits)` (A5–A14), `check_request(status=, expires_at=, now=)` (A2, A3), `decide_denial()`; `ApprovalDecision` (action, outcome, `Revalidation`, derived request status and reservation action) refuses what the `approvals` `CHECK`s refuse. Takes the evaluation by shape, because `agentpay.policy` is an independent sibling layer |
+| `agentpay.application` | `approve_purchase_request.py`, `deny_purchase_request.py` (shared steps in one private helper module), `expire_purchase_request.py` (the E1–E4 operation), `expire_purchase_requests.py` (janitor pass; replaces `expire_reservations.py`, which only re-exports it for the M3 test suites), `list_approval_queue.py`; repository protocols `ApprovalRepository` and additions to the purchase-request, idempotency and reservation repositories; `purchase_views.py` gains `expires_at` and `approval` |
+| `agentpay.infrastructure` | `db/tables.py`; repositories (§18.13 mapping); `db/reservation_janitor.py` becomes the request-driven janitor (same file); `db/reconciliation.py` (c), (d); `schema_revision` gains the M4 revision |
+| `apps/api` | `routers/approvals.py` (`GET /v1/approvals`), approve/deny routes in `routers/purchase_requests.py`, transport schema for `note`, problem codes `purchase_request_not_pending` (with `request_status`, ADR-112) and `purchase_request_busy` |
+| `apps/worker` | Janitor loop calls the request-driven expiry |
+
+### 18.15 Open items (M4)
+
+| # | Item | Handling |
+| --- | --- | --- |
+| DM-11 | (from §17.15) Expiry vs grant issuance / execution | Narrowed: the janitor only takes `PENDING_APPROVAL`/`APPROVED` requests under the request lock, so M5-01/M5-02 need only move the request `APPROVED → AUTHORIZED` under the same lock before the deadline (and decide whether an issued grant's request may still expire) |
+| DM-13 | AP-9 and AP-11 are cross-table | Same-transaction writes; reconciliation (c), (d) after every M4 concurrency/property test |
+| DM-14 | No human role revocation exists (M1 CLI only grants, ADR-059 (2)), so approve does not re-check the membership inside its transaction | If a role-removal command is added, it must lock the membership `FOR UPDATE`, and approve/deny must then re-read it `FOR SHARE` at position 1 of §18.12 (identity first); an ADR at that time |
+| DM-15 | Index builds in the M4 revision are plain `CREATE INDEX` (inside Alembic's transaction), which blocks writes to `purchase_requests` while it runs | Acceptable for this portfolio's data size; a hosted deployment with real volume would split them into a `CONCURRENTLY` revision (M9 deploy rules) |

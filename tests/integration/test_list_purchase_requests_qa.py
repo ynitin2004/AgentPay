@@ -309,15 +309,26 @@ def test_order_uses_request_id_when_created_at_ties(env: Env, migrator: psycopg.
         create(env, secret=env.secret if n % 2 else other_secret)["request_id"] for n in range(7)
     ]
     tie = datetime(2026, 12, 1, 9, 0, 0, 123456, tzinfo=UTC)
-    # Five requests share one instant; the remaining two keep their real, later times.
-    migrator.execute(
-        "UPDATE agentpay.purchase_requests SET created_at = %s WHERE id = ANY(%s)",
-        (tie, [uuid.UUID(i) for i in ids[:5]]),
-    )
+    # Five more requests, copies of the first five under new ids, share one earlier instant; the
+    # seven created ones keep their real, later times. From M4 the reopen trigger refuses any
+    # UPDATE of a DENIED row (DATA_MODEL §18.4), so the tie is inserted, not written over.
+    tied = [str(uuid.uuid4()) for _ in range(5)]
+    for source, copy in zip(ids[:5], tied, strict=True):
+        migrator.execute(
+            "INSERT INTO agentpay.purchase_requests (id, tenant_id, agent_id, merchant_id,"
+            " amount_minor, currency, purpose, description, status, decision, reason_codes,"
+            " policy_version_id, policy_snapshot, request_hash, created_at, updated_at,"
+            " expires_at)"
+            " SELECT %s, tenant_id, agent_id, merchant_id, amount_minor, currency, purpose,"
+            " description, status, decision, reason_codes, policy_version_id, policy_snapshot,"
+            " request_hash, %s, %s, expires_at FROM agentpay.purchase_requests WHERE id = %s",
+            (uuid.UUID(copy), tie, tie, uuid.UUID(source)),
+        )
     rows = stored(env)
+    assert len(rows) == 12
     assert sum(1 for r in rows if r["created_at"] == tie) == 5
     expected = documented_order(rows)
-    assert expected[2:] == sorted(ids[:5], key=uuid.UUID, reverse=True)
+    assert expected[7:] == sorted(tied, key=uuid.UUID, reverse=True)
     admin = env.human(env.admin)
     for limit in (1, 2, 3, 100):
         assert walk(env, admin, limit=limit) == expected

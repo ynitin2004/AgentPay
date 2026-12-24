@@ -5,6 +5,11 @@ Independent of the developer's suite. Every test first drains every row due at `
 pass counts it asserts are exact; rows a test must not expire have ``expires_at > NOW``, and
 the only clocks later than ``NOW`` are used on rows the same test created. After every pass the
 §17.9 reconciliation runs unscoped over the whole database and must be clean.
+
+Adapted for M4-05 (ADR-109, DATA_MODEL §18.9): the pass now starts from open, due purchase
+requests and expires each request with its hold, so counts are per request; a request whose hold
+was settled directly still expires as a request with no counter change, and a losing concurrent
+pass may count ``busy`` (SKIP LOCKED) instead of ``skipped``.
 """
 
 from __future__ import annotations
@@ -85,8 +90,10 @@ def run_pass(
 
 @pytest.fixture
 def drained(store: SqlReservationExpiryStore, engine: sa.Engine) -> None:
-    """Expire every row already due at NOW, so this test's counts are its own."""
-    run_pass(store, correlation_id="qa-drain")
+    """Expire every row already due at NOW + 1 µs, the latest instant this file's passes use, so
+    a test's counts are its own. Other files share this fixed clock and can leave a hold due at
+    exactly NOW + 1 µs, which a drain at NOW would leave for a later pass to count."""
+    run_pass(store, NOW + timedelta(microseconds=1), correlation_id="qa-drain")
     assert_reconciled(engine, since=SINCE)
 
 
@@ -97,6 +104,29 @@ def audit_rows(conn: psycopg.Connection, resource_ids: Sequence[uuid.UUID]) -> l
         " WHERE resource_id = ANY(%s) ORDER BY resource_id",
         (list(resource_ids),),
     ).fetchall()
+
+
+def request_expiries(
+    conn: psycopg.Connection, request_ids: Sequence[uuid.UUID]
+) -> dict[uuid.UUID, list[dict[str, Any]]]:
+    """``purchase_request.expired`` metadata per request (M4, DATA_MODEL §18.11): a list, so a
+    second row for one request is visible."""
+    found: dict[uuid.UUID, list[dict[str, Any]]] = {}
+    for resource_id, metadata in conn.execute(
+        "SELECT resource_id, metadata FROM agentpay.audit_events"
+        " WHERE action = 'purchase_request.expired' AND resource_id = ANY(%s)",
+        (list(request_ids),),
+    ).fetchall():
+        found.setdefault(resource_id, []).append(metadata)
+    return found
+
+
+def request_statuses(conn: psycopg.Connection, ids: Sequence[uuid.UUID]) -> set[str]:
+    rows = conn.execute(
+        "SELECT status FROM agentpay.purchase_requests WHERE id = ANY(%s)", (list(ids),)
+    ).fetchall()
+    assert len(rows) == len(set(ids))
+    return {row[0] for row in rows}
 
 
 def check_invariants(app: psycopg.Connection, engine: sa.Engine) -> None:
@@ -152,6 +182,10 @@ def test_many_due_reservations_move_only_their_own_buckets_reserved_counter(
     agents = [make_agent(app, EARLIEST) for _ in range(3)]
     due: list[Reservation] = []
     kept: list[Reservation] = []
+    # Seeded COMMITTED (no M4 path commits; M5's settle will). Their requests are still
+    # APPROVED and due, so the request-driven pass (ADR-109) expires the request and leaves the
+    # settled hold and both counters alone (§18.9 E2: NOT_HELD changes no counter).
+    settled: list[Reservation] = []
     expected: dict[tuple[uuid.UUID, str, Any], tuple[int, int]] = {}
     amount = 100
     for agent in agents:
@@ -180,12 +214,14 @@ def test_many_due_reservations_move_only_their_own_buckets_reserved_counter(
                         amounts[3], currency=currency, created_at=created, expires_at=NOT_DUE
                     )
                 )
-                agent.reservation(
-                    committed_amount,
-                    currency=currency,
-                    created_at=created,
-                    expires_at=created + timedelta(minutes=30),
-                    status="COMMITTED",
+                settled.append(
+                    agent.reservation(
+                        committed_amount,
+                        currency=currency,
+                        created_at=created,
+                        expires_at=created + timedelta(minutes=30),
+                        status="COMMITTED",
+                    )
                 )
                 expected[(agent.agent_id, currency, created.date())] = (
                     amounts[3],
@@ -195,11 +231,21 @@ def test_many_due_reservations_move_only_their_own_buckets_reserved_counter(
     # A small batch makes the pass walk the keyset cursor over many batches.
     result = run_pass(store, batch_size=7, correlation_id="qa-many")
 
-    assert (result.expired, result.skipped, result.busy) == (len(due), 0, 0)
-    assert result.batches == len(due) // 7 + 1
+    candidates = len(due) + len(settled)
+    assert (result.expired, result.skipped, result.busy, result.failed) == (candidates, 0, 0, 0)
+    assert result.batches == candidates // 7 + 1
     assert not result.stopped_early
     assert set(statuses(app, [r.id for r in due]).values()) == {"EXPIRED"}
     assert set(statuses(app, [r.id for r in kept]).values()) == {"HELD"}
+    assert set(statuses(app, [r.id for r in settled]).values()) == {"COMMITTED"}
+    assert request_statuses(app, [r.purchase_request_id for r in due + settled]) == {"EXPIRED"}
+    assert request_statuses(app, [r.purchase_request_id for r in kept]) == {"APPROVED"}
+    expiries = request_expiries(app, [r.purchase_request_id for r in due + settled + kept])
+    seen = {rid: [m["reservation_status"] for m in rows] for rid, rows in expiries.items()}
+    # Exactly one row per expired request, none for a kept (not due) one.
+    assert seen == {r.purchase_request_id: ["EXPIRED"] for r in due} | {
+        r.purchase_request_id: ["COMMITTED"] for r in settled
+    }
     for agent in agents:
         for currency in ("INR", "USD"):
             for created in (YESTERDAY_CREATED, TODAY_CREATED):
@@ -209,6 +255,7 @@ def test_many_due_reservations_move_only_their_own_buckets_reserved_counter(
                 )
     rows = audit_rows(app, [r.id for r in due])
     assert sorted(row[5] for row in rows) == sorted(r.id for r in due)
+    assert audit_rows(app, [r.id for r in settled + kept]) == []
     check_invariants(app, engine)
 
     again = run_pass(store, batch_size=7)
@@ -336,12 +383,18 @@ def test_two_concurrent_passes_never_release_a_reservation_twice(
 
     assert len(results) == 2
     assert sum(r.expired for r in results) == len(due)
-    # Both read every candidate, so each reservation was won by one pass and skipped by the other.
-    assert sum(r.skipped for r in results) == len(due)
-    assert sum(r.busy for r in results) == 0
+    # Both read every candidate, so each request was won by one pass and lost by the other. From
+    # M4 (ADR-109) the loser either finds the request locked (SKIP LOCKED: busy) or, once the
+    # winner committed, no longer open (skipped); every loss is one or the other, never both,
+    # never a failure.
+    assert sum(r.skipped + r.busy for r in results) == len(due)
+    assert sum(r.failed for r in results) == 0
     assert set(statuses(app, [r.id for r in due]).values()) == {"EXPIRED"}
+    assert request_statuses(app, [r.purchase_request_id for r in due]) == {"EXPIRED"}
     rows = audit_rows(app, [r.id for r in due])
     assert sorted(row[5] for row in rows) == sorted(r.id for r in due)  # one row each
+    expiries = request_expiries(app, [r.purchase_request_id for r in due])
+    assert {rid: len(m) for rid, m in expiries.items()} == {r.purchase_request_id: 1 for r in due}
     for agent in agents:
         for currency in ("INR", "USD"):
             assert agent.counters(currency=currency, period=TODAY_CREATED.date()) == (0, 0)
@@ -420,13 +473,23 @@ def test_settles_racing_expiry_each_reservation_ends_in_exactly_one_terminal_sta
     # Exactly one winner per reservation: the settler's wins are exactly the non-EXPIRED rows.
     assert {rid: s for rid, s in final.items() if s != "EXPIRED"} == settled
     (result,) = janitor_result
-    assert result.expired == len(expired)
-    assert result.expired + result.skipped == len(due)
-    assert result.busy == 0
-    assert result.expired > 0 and settled, "the race never overlapped; the test proved nothing"
+    # From M4 the pass is request-driven (ADR-109) and this settler, like M5's settle primitive
+    # run without the request lock, never touches the request: every request is still open and
+    # due, so every one expires as a request; only the holds the settler had not closed expire
+    # as holds (§18.9 E2: a NOT_HELD hold changes no counter). Kept as a direct settle, not an
+    # approve/deny: commit has no M4 path, and deny racing the janitor is in
+    # tests/concurrency/test_approval_races.py.
+    assert (result.expired, result.skipped, result.busy, result.failed) == (len(due), 0, 0, 0)
+    assert request_statuses(app, [r.purchase_request_id for r in due]) == {"EXPIRED"}
+    assert expired and settled, "the race never overlapped; the test proved nothing"
     committed = sum(r.amount_minor for r in due if final[r.id] == "COMMITTED")
     assert agent.counters(period=TODAY_CREATED.date()) == (0, committed)
     assert sorted(row[5] for row in audit_rows(app, [r.id for r in due])) == sorted(expired)
+    # Each request's expiry row records the hold as the janitor found it under its lock.
+    expiries = request_expiries(app, [r.purchase_request_id for r in due])
+    assert {rid: [m["reservation_status"] for m in rows] for rid, rows in expiries.items()} == {
+        r.purchase_request_id: [final[r.id]] for r in due
+    }
     check_invariants(app, engine)
 
 

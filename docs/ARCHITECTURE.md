@@ -362,34 +362,39 @@ sequenceDiagram
   R->>R: verify human token; agent credential rejected; tenant + approver role
   R->>UC: human principal + command
   UC->>DB: BEGIN
-  UC->>DB: idempotency check for the approval
-  UC->>DB: SELECT purchase_request FOR UPDATE WHERE id AND tenant_id
-  UC->>DB: SELECT reservation FOR UPDATE
-  UC->>UC: state must be PENDING_APPROVAL and reservation HELD, request not expired
-  UC->>DB: load current policy version
-  UC->>UC: re-evaluate (M4-02 decision table)
-  alt approve and still eligible
-    UC->>DB: INSERT approval, purchase -> APPROVED, audit, outbox
-  else deny, or policy now denies, or expired
-    UC->>DB: INSERT approval/decision, purchase -> DENIED or EXPIRED
-    UC->>DB: reservation HELD -> RELEASED (conditional)
-    UC->>DB: SELECT bucket FOR UPDATE, reserved_minor -= amount
-    UC->>DB: audit, outbox
-  else approval requirements changed
-    UC->>DB: keep PENDING_APPROVAL, record that a fresh approval is required, audit
+  UC->>DB: read request's agent_id (no lock); approve only: SELECT agent FOR SHARE
+  UC->>DB: claim idempotency record (human scope); replay or 409 conflict here
+  UC->>DB: SELECT purchase_request FOR UPDATE WHERE id AND tenant_id (404 / 409 not pending)
+  alt past expires_at
+    UC->>DB: request -> EXPIRED, reservation HELD -> EXPIRED, bucket reserved -= amount, audit (system)
+    UC->>DB: delete own claim; COMMIT; 409 purchase_request_not_pending (EXPIRED)
   end
-  UC->>DB: COMMIT
+  UC->>DB: SELECT reservation FOR UPDATE (must be HELD, else 500)
+  UC->>DB: approve only: load current policy version (no lock)
+  UC->>UC: approve only: re-evaluate (DATA_MODEL §18.7 decision table)
+  UC->>DB: approve only, no hard code: SELECT bucket FOR UPDATE; budget re-check B'
+  alt approve and still eligible
+    UC->>DB: purchase -> APPROVED (reservation stays HELD), INSERT approval, audit
+  else deny, or re-evaluation denies
+    UC->>DB: reservation HELD -> RELEASED (conditional), bucket reserved_minor -= amount
+    UC->>DB: purchase -> DENIED, INSERT approval, audit
+  end
+  UC->>DB: store 200 response on the idempotency record; COMMIT
   UC-->>R: result
   R-->>H: response per docs/API_SPEC.md
 ```
 
-- The approval is bound to the purchase request, its amount, currency, merchant, and the policy
-  version it was judged against (ADR-027).
+- The approval is bound to the purchase request (whose merchant, amount and currency are
+  immutable) and records the policy version it was re-evaluated against (ADR-027, ADR-105).
+- No outcome leaves the request pending: the human's action is evaluated against the version
+  current when it is recorded, which is the plan's "fresh approval" (A14; ADR-108). Re-evaluation
+  after approval is M5's (grant issuance, execution).
 - Concurrent approve/approve or approve/deny serialize on the purchase-request row lock. The
   loser sees a non-pending state and gets a conflict; the reservation is released at most once
   because the release is `UPDATE ... WHERE status = 'HELD'` (concurrency test 5).
-- Request expiry while pending is the same release branch, run by the janitor (M4-05), and
-  takes locks in the same order (§10).
+- Request expiry (`PENDING_APPROVAL` or `APPROVED` past `expires_at`) is one shared operation, run
+  by the janitor (M4-05) or inline by an approve/deny past the deadline, and takes locks in the
+  same order (§10). Outbox rows are added to these transactions in M6 (M6-02).
 
 ---
 
@@ -505,10 +510,11 @@ locks rows in primary-key order with `SKIP LOCKED`.
 
 | Use case | Locks, in order | Built in |
 | --- | --- | --- |
-| Create purchase request | idempotency key → bucket (the request and reservation rows are new inserts) | M2, M3 |
-| Approve / deny | idempotency key → purchase request → reservation → bucket (deny only) | M4 |
-| Expire pending request (janitor) | purchase request (`SKIP LOCKED`) → reservation → bucket | M4 |
-| Expire reservation (janitor) | reservation → bucket in M3 (the application role cannot lock `purchase_requests` before M4 grants it `UPDATE`); from M4, purchase request → reservation → bucket ([DATA_MODEL §17.7, §17.8](DATA_MODEL.md)) | M3, M4 |
+| Create purchase request | agent (share) → idempotency key → bucket (the request and reservation rows are new inserts) | M2, M3 |
+| Approve | agent (share) → idempotency key (human scope) → purchase request → reservation → bucket (for the budget re-check or a release) | M4 |
+| Deny | idempotency key (human scope) → purchase request → reservation → bucket | M4 |
+| Expire request (janitor, or approve/deny past the deadline) | purchase request (janitor: `SKIP LOCKED`) → reservation → bucket | M4 |
+| Expire reservation (janitor) | reservation → bucket in M3 only (the application role could not lock `purchase_requests` before M4). From M4 replaced by "expire request" ([DATA_MODEL §18.9](DATA_MODEL.md), ADR-109) | M3 |
 | Issue grant | purchase request | M5 |
 | Execute claim | idempotency key → purchase request → grant | M5 |
 | Revoke grant | purchase request → grant (→ reservation → bucket if revocation releases; M5-02) | M5 |
@@ -531,6 +537,12 @@ alone and never waits on an agent row. Detail: `docs/DATA_MODEL.md` §10.
 | Authenticate agent (success, at most once per 60 s) | credential | M1 |
 | CLI `grant-role` | human principal → membership | M1 |
 | CLI `set-platform-admin` | human principal | M1 |
+
+**One global order (from M4, ADR-108).** Identity rows and ADR-050 rows form one list:
+human principal → membership → agent → credential → spending policy → idempotency record →
+purchase request → grant → execution attempt → reservation → bucket (one). Every use case takes
+a subsequence of it; the full table and the no-deadlock argument are in
+[DATA_MODEL §18.12](DATA_MODEL.md).
 
 ---
 
