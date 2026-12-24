@@ -218,7 +218,7 @@ def test_late_revoke_racing_the_janitor_ends_expired_either_way(world: World) ->
         passes.append(run_janitor(engine, world.clock, [world.tenant_id], on_read=start_together))
 
     try:
-        world.clock.freeze(max(last, world.clock.now()))
+        world.clock.freeze_at_least(last)
         run_threads([revoker, janitor])
         (janitor_pass,) = passes
         assert janitor_pass.failed == 0

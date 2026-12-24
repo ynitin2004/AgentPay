@@ -7,3 +7,5 @@ a949bd7ae9b97f7838f580442118457950237211:tests/unit/test_logging.py:generic-api-
 a949bd7ae9b97f7838f580442118457950237211:tests/unit/test_logging.py:generic-api-key:299
 9c5d5f89b4ea107186105eaf9a2f0a07e4b45824:tests/unit/test_logging.py:generic-api-key:287
 9c5d5f89b4ea107186105eaf9a2f0a07e4b45824:tests/unit/test_logging.py:generic-api-key:299
+429211ac66fcec35d98d93976941b2c24fec093d:tests/security/test_grant_safety.py:generic-api-key:189
+429211ac66fcec35d98d93976941b2c24fec093d:tests/security/test_grant_safety.py:generic-api-key:587

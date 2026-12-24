@@ -637,7 +637,7 @@ def test_the_claim_refuses_a_grant_at_its_expiry_instant(world: World) -> None:
         world.clock.freeze(inside_row["expires_at"] - timedelta(microseconds=1))
         assert world.execute(inside, key=_key()).status_code == 202
 
-        world.clock.freeze(max(expiry_row["expires_at"], world.clock.now()))
+        world.clock.freeze_at_least(expiry_row["expires_at"])
         state = _grant_state(world, at_expiry)
         body = problem(world.execute(at_expiry, key=_key()), 409, "grant_not_usable")
         assert body["grant_status"] == "EXPIRED"

@@ -723,7 +723,7 @@ def test_the_retry_schedule_survives_a_worker_restart(
     grant, execution_id = _claimed(world)
     simulator.set_scenario(world.merchant, "TRANSIENT", times=1)
     try:
-        world.clock.freeze(world.clock.now())
+        world.clock.freeze_at_least(world.clock.now())
         workers().tick()
         row = _row(world, execution_id)
         assert (row["attempt_count"], row["lease_expires_at"]) == (1, None), row

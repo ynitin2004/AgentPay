@@ -322,7 +322,7 @@ class RequestGuard:
 
 
 async def _validation_error(_: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, RequestValidationError)  # noqa: S101 -- registered for this type
+    assert isinstance(exc, RequestValidationError)  # noqa: S101 -- registered for this type  # nosec B101
     errors = [
         {
             "location": [str(part) for part in item.get("loc", ())],
@@ -340,7 +340,7 @@ async def _validation_error(_: Request, exc: Exception) -> JSONResponse:
 
 
 async def _http_error(_: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, StarletteHTTPException)  # noqa: S101 -- registered for this type
+    assert isinstance(exc, StarletteHTTPException)  # noqa: S101 -- registered for this type  # nosec B101
     if exc.status_code == 404:
         return problem_response(404, "not_found", "No such resource.")
     if exc.status_code == 405:
@@ -389,7 +389,7 @@ def create_app(settings: SimulatorSettings, store: Store) -> FastAPI:
                 "The simulated merchant is temporarily unavailable.",
                 headers={"Retry-After": "1"},
             )
-        assert isinstance(result, Answered)  # noqa: S101 -- CallResult is a closed union
+        assert isinstance(result, Answered)  # noqa: S101 -- CallResult is a closed union  # nosec B101
         if result.delay_ms is not None:
             # The outcome is already committed: this is the lost-response case (ADR-052).
             await asyncio.sleep(result.delay_ms / 1000)

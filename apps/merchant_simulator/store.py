@@ -135,7 +135,7 @@ class Store:
             ).fetchone()
             first_call = inserted is not None
             row = connection.execute(
-                f"SELECT {_RECORD_COLUMNS} FROM simulator.executions"  # noqa: S608 -- constant columns
+                f"SELECT {_RECORD_COLUMNS} FROM simulator.executions"  # noqa: S608 -- constant columns  # nosec B608
                 " WHERE execution_id = %s FOR UPDATE",
                 (execution_id,),
             ).fetchone()
@@ -147,11 +147,11 @@ class Store:
                 return BindingMismatch()
             if not first_call:
                 row = connection.execute(
-                    "UPDATE simulator.executions SET request_count = request_count + 1"  # noqa: S608 -- constant columns
+                    "UPDATE simulator.executions SET request_count = request_count + 1"  # noqa: S608 -- constant columns  # nosec B608
                     f" WHERE execution_id = %s RETURNING {_RECORD_COLUMNS}",
                     (execution_id,),
                 ).fetchone()
-                assert row is not None  # noqa: S101 -- locked above, cannot disappear
+                assert row is not None  # noqa: S101 -- locked above, cannot disappear  # nosec B101
                 record = _record(row)
             if record.outcome is not None:
                 return Answered(record=record, replayed=True)
@@ -162,7 +162,7 @@ class Store:
     ) -> CallResult:
         merchant_id = record.binding.merchant_id
         row = connection.execute(
-            f"SELECT {_SCENARIO_COLUMNS} FROM simulator.scenarios"  # noqa: S608 -- constant columns
+            f"SELECT {_SCENARIO_COLUMNS} FROM simulator.scenarios"  # noqa: S608 -- constant columns  # nosec B608
             " WHERE merchant_id = %s FOR UPDATE",
             (merchant_id,),
         ).fetchone()
@@ -187,7 +187,7 @@ class Store:
         else:
             outcome, reference, decline = Outcome.SUCCEEDED, f"sim_{uuid.uuid4()}", None
         row = connection.execute(
-            "UPDATE simulator.executions SET outcome = %s, simulator_reference = %s,"  # noqa: S608 -- constant columns
+            "UPDATE simulator.executions SET outcome = %s, simulator_reference = %s,"  # noqa: S608 -- constant columns  # nosec B608
             " decline_code = %s, effect_count = %s, recorded_at = now()"
             f" WHERE execution_id = %s RETURNING {_RECORD_COLUMNS}",
             (
@@ -198,17 +198,17 @@ class Store:
                 record.execution_id,
             ),
         ).fetchone()
-        assert row is not None  # noqa: S101 -- locked by record_call
+        assert row is not None  # noqa: S101 -- locked by record_call  # nosec B101
         delay = None
         if decided is ScenarioOutcome.TIMEOUT:
-            assert scenario is not None  # noqa: S101 -- TIMEOUT only comes from a stored row
+            assert scenario is not None  # noqa: S101 -- TIMEOUT only comes from a stored row  # nosec B101
             delay = scenario.delay_ms
         return Answered(record=_record(row), replayed=False, delay_ms=delay)
 
     def get_execution(self, execution_id: uuid.UUID) -> ExecutionRecord | None:
         with self._database.connect() as connection:
             row = connection.execute(
-                f"SELECT {_RECORD_COLUMNS} FROM simulator.executions"  # noqa: S608 -- constant columns
+                f"SELECT {_RECORD_COLUMNS} FROM simulator.executions"  # noqa: S608 -- constant columns  # nosec B608
                 " WHERE execution_id = %s",
                 (execution_id,),
             ).fetchone()
@@ -223,20 +223,20 @@ class Store:
     ) -> Scenario:
         with self._database.connect() as connection:
             row = connection.execute(
-                "INSERT INTO simulator.scenarios (merchant_id, outcome, remaining_calls,"  # noqa: S608 -- constant columns
+                "INSERT INTO simulator.scenarios (merchant_id, outcome, remaining_calls,"  # noqa: S608 -- constant columns  # nosec B608
                 " delay_ms, updated_at) VALUES (%s, %s, %s, %s, now())"
                 " ON CONFLICT (merchant_id) DO UPDATE SET outcome = EXCLUDED.outcome,"
                 " remaining_calls = EXCLUDED.remaining_calls, delay_ms = EXCLUDED.delay_ms,"
                 f" updated_at = EXCLUDED.updated_at RETURNING {_SCENARIO_COLUMNS}",
                 (merchant_id, outcome.value, remaining_calls, delay_ms),
             ).fetchone()
-        assert row is not None  # noqa: S101 -- INSERT ... RETURNING always returns the row
+        assert row is not None  # noqa: S101 -- INSERT ... RETURNING always returns the row  # nosec B101
         return _scenario(row)
 
     def list_scenarios(self) -> list[Scenario]:
         with self._database.connect() as connection:
             rows = connection.execute(
-                f"SELECT {_SCENARIO_COLUMNS} FROM simulator.scenarios"  # noqa: S608 -- constant columns
+                f"SELECT {_SCENARIO_COLUMNS} FROM simulator.scenarios"  # noqa: S608 -- constant columns  # nosec B608
                 " ORDER BY merchant_id"
             ).fetchall()
         return [_scenario(row) for row in rows]

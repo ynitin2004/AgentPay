@@ -130,6 +130,14 @@ class FakeClock:
         with self._lock:
             self._frozen = at
 
+    def freeze_at_least(self, instant: datetime) -> datetime:
+        """Freeze at ``max(instant, now())``, read under the lock. ``freeze(max(x, now()))``
+        reads the flowing clock twice and can lose a few microseconds between the reads."""
+        with self._lock:
+            current = self._frozen if self._frozen is not None else datetime.now(UTC) + self._offset
+            self._frozen = max(instant, current)
+            return self._frozen
+
     def thaw(self) -> None:
         """Resume flowing from the frozen instant."""
         with self._lock:
