@@ -569,3 +569,99 @@ does not affect the drain figures. Each figure comes from a single run, so no va
 
 Raw output: the k6 summaries are in `load/results/m6/` (git-ignored; this run overwrote run 3's
 files there). The full console log was not kept in the repo.
+
+## Rate limiter under concurrency (post-F1)
+
+The security review found finding F1: with Redis healthy, ADR-162's first version (a pool of 4
+workers) let concurrent requests get past the limit. The revised ADR-162 fixes it with 64
+workers and a wait bounded by a deadline. This run checks that the ADR-145 limits hold exactly
+under concurrency with the fix in place.
+
+Run on 2026-12-24 with:
+
+```text
+uv run python scripts/bench_m6.py --rate-limit --vus 10,50 --duration 30s --grant-calls 80
+```
+
+**Setup**
+
+- **Code:** commit `cac0090e1af4ec69ffc755f0e3cb2afd508e2f48` plus the uncommitted `--rate-limit`
+  option of `scripts/bench_m6.py` and the new `load/rate_limit.js`. No application code differed
+  from the commit.
+- **Stack:** the same as run 3 (limits, PostgreSQL defaults, Redpanda), except that
+  `AGENTPAY_RATE_LIMIT_BACKEND=redis`, read back from the API container.
+- **Timing:** stack up 13:10:11Z, teardown 13:13:02Z.
+- **Other load:** 2 containers of another Compose project were running on the host.
+
+**Method**
+
+- The limiter counts in fixed UTC-minute windows. `setup()` therefore waits until 1.5 s after a
+  minute boundary, and each run ends inside that one window.
+- Everything uses the one bench agent:
+  - Reads and creations ran concurrently, at 10 VUs each and then at 50 VUs each, 30 s per level.
+  - Then 80 VUs each issued one `POST /v1/purchase-requests/{id}/authorization` against a single
+    purchase (authority_grant class).
+- k6 counts every response by category. The script reads the API's `/metrics` before and after
+  each run.
+
+**Results**
+
+| Run (window) | Route | Admitted (2xx) | 429 `rate_limited` | 503 `rate_limit_unavailable` | other | `agentpay_rate_limited_total` change | p50 / p95 / p99 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 10 VUs (13:11:01.5Z–13:11:31.5Z) | `GET /v1/agents/me` | **600** | 4622 | 0 | 0 | read: 4622 | 57.53 / 84.22 / 101.88 ms |
+| 10 VUs | `POST /v1/purchase-requests` | **60** | 4772 | 0 | 0 | purchase_create: 4772 | 58.86 / 88.26 / 318.42 ms |
+| 50 VUs (13:12:01.5Z–13:12:31.7Z) | `GET /v1/agents/me` | **600** | 3968 | 0 | 0 | read: 3968 | 303.36 / 529.46 / 599.17 ms |
+| 50 VUs | `POST /v1/purchase-requests` | **60** | 5039 | 0 | 0 | purchase_create: 5039 | 289.71 / 359.48 / 784.59 ms |
+| 80 concurrent (13:13:01.5Z–13:13:02.2Z) | `POST .../authorization` | **60** | 20 | 0 | 0 | authority_grant: 20 | 443.97 / 633.53 / 652.35 ms |
+
+**Outcome**
+
+- Every window admitted exactly the ADR-145 limit and refused the rest with 429 `rate_limited`.
+- No response was 503 `rate_limit_unavailable`, and `agentpay_rate_limit_unavailable_total` did
+  not change.
+- Each change in `agentpay_rate_limited_total` equals k6's 429 count for that class.
+- k6 counted the grant burst's one setup creation in `http_reqs` (81) and not in the 80
+  categorized responses.
+
+**Caveats**
+
+- Each run was done once.
+- k6 runs on the same host as the stack.
+- Most of the latencies above are for 429 responses, so they are not hot-path latencies.
+- k6's `vus` gauge peaked at 17 for the grant burst. That gauge is sampled, so it does not show
+  how many of the 80 requests overlapped. The 80 requests completed within 0.7 s.
+
+Raw output (k6 end-of-test summaries, verbatim excerpts). The full files are in
+`load/results/m6/rate-limit-*.txt` (git-ignored).
+
+```text
+# rate-limit-vus10
+      { endpoint:agents_me,category:admitted }...............: 600    13.172658/s
+      { endpoint:agents_me,category:other }..................: 0      0/s
+      { endpoint:agents_me,category:rate_limited }...........: 4622   101.473376/s
+      { endpoint:agents_me,category:unavailable }............: 0      0/s
+      { endpoint:purchase_requests,category:admitted }.......: 60     1.317266/s
+      { endpoint:purchase_requests,category:other }..........: 0      0/s
+      { endpoint:purchase_requests,category:rate_limited }...: 4772   104.766541/s
+      { endpoint:purchase_requests,category:unavailable }....: 0      0/s
+    http_reqs................................................: 10054  220.72984/s
+limiter counter changes for rate-limit-vus10: {"agentpay_rate_limited_total{class=\"purchase_create\",principal_type=\"agent\"}": 4772.0, "agentpay_rate_limited_total{class=\"read\",principal_type=\"agent\"}": 4622.0}
+# rate-limit-vus50
+      { endpoint:agents_me,category:admitted }...............: 600    10.202202/s
+      { endpoint:agents_me,category:other }..................: 0      0/s
+      { endpoint:agents_me,category:rate_limited }...........: 3968   67.470565/s
+      { endpoint:agents_me,category:unavailable }............: 0      0/s
+      { endpoint:purchase_requests,category:admitted }.......: 60     1.02022/s
+      { endpoint:purchase_requests,category:other }..........: 0      0/s
+      { endpoint:purchase_requests,category:rate_limited }...: 5039   85.681496/s
+      { endpoint:purchase_requests,category:unavailable }....: 0      0/s
+    http_reqs................................................: 9667   164.374484/s
+limiter counter changes for rate-limit-vus50: {"agentpay_rate_limited_total{class=\"purchase_create\",principal_type=\"agent\"}": 5039.0, "agentpay_rate_limited_total{class=\"read\",principal_type=\"agent\"}": 3968.0}
+# rate-limit-grant80
+      { endpoint:grant_issue,category:admitted }.......: 60     2.063642/s
+      { endpoint:grant_issue,category:other }..........: 0      0/s
+      { endpoint:grant_issue,category:rate_limited }...: 20     0.687881/s
+      { endpoint:grant_issue,category:unavailable }....: 0      0/s
+    http_reqs..........................................: 81     2.785917/s
+limiter counter changes for rate-limit-grant80: {"agentpay_rate_limited_total{class=\"authority_grant\",principal_type=\"agent\"}": 20.0}
+```

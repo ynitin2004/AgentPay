@@ -2,7 +2,7 @@
 contention and outbox drain (task M6-10; docs/BENCHMARK.md run 3).
 
     uv run python scripts/bench_m6.py [--vus 10,25,50] [--duration 30s] [--fill 2000]
-        [--wait-for-backlog-alert SECONDS] [--keep-stack]
+        [--wait-for-backlog-alert SECONDS] [--keep-stack] [--rate-limit [--grant-calls N]]
 
 Starts every service of ``compose.yaml`` plus Prometheus as Compose project ``agentpay-bench-m6``
 (``compose.yaml`` + ``load/compose.bench.yaml``, image ``agentpay-api:bench``) on its own host
@@ -22,6 +22,10 @@ ports, with ``AGENTPAY_RATE_LIMIT_BACKEND=disabled``: ADR-145 allows one agent 6
    wait), stops the publisher, starts Redpanda, starts the publisher and times the drain from the
    rows' ``published_at``;
 6. ``down -v`` and removes the image, unless ``--keep-stack``.
+
+``--rate-limit`` replaces steps 3-5: limiter backend ``redis``, ``load/rate_limit.js`` at each
+``--vus`` level (reads and creations, each inside one minute window), then ``--grant-calls``
+concurrent grant issues on one purchase, each with the change in the API's limiter counters.
 
 Raw k6 output and summaries go to ``load/results/m6/`` (git-ignored). LOCAL DEVELOPMENT ONLY:
 the passwords, pepper and keys below are the fixed local-only literals of ``compose.yaml`` and
@@ -309,6 +313,48 @@ def environment() -> None:
     say(compose("exec", "-T", "redpanda", "rpk", "topic", "list", capture=True))
 
 
+RATE_LIMIT_FAMILIES = ("agentpay_rate_limited_total", "agentpay_rate_limit_unavailable_total")
+
+
+def rate_limit_counters() -> dict[str, float]:
+    """The API process's limiter counters by label set, read from its ``/metrics``."""
+    url = f"http://127.0.0.1:{PORTS['API_PUBLISHED_PORT']}/metrics"
+    with urllib.request.urlopen(url, timeout=5) as response:  # nosec B310 -- fixed local URL
+        text = response.read().decode("utf-8")
+    counters: dict[str, float] = {}
+    for line in text.splitlines():
+        if line.startswith(RATE_LIMIT_FAMILIES):
+            series, value = line.rsplit(" ", 1)
+            counters[series] = float(value)
+    return counters
+
+
+def rate_limit_run(script_vars: dict[str, str], label: str) -> None:
+    """One ``load/rate_limit.js`` run, then the change in the limiter counters it caused."""
+    before = rate_limit_counters()
+    k6("rate_limit.js", label, **script_vars)
+    after = rate_limit_counters()
+    deltas = {s: after[s] - before.get(s, 0.0) for s in after if after[s] != before.get(s, 0.0)}
+    say(f"limiter counter changes for {label}: {json.dumps(deltas) if deltas else 'none'}")
+
+
+def rate_limit_suite(vus_levels: list[str], duration: str, grant_calls: int) -> None:
+    """ADR-145 limits under concurrency, limiter backend ``redis`` (``--rate-limit``)."""
+    for vus in vus_levels:
+        rate_limit_run(
+            {
+                "AGENTPAY_BENCH_RL_MODE": "hot",
+                "AGENTPAY_BENCH_VUS": vus,
+                "AGENTPAY_BENCH_DURATION": duration,
+            },
+            f"rate-limit-vus{vus}",
+        )
+    rate_limit_run(
+        {"AGENTPAY_BENCH_RL_MODE": "grant", "AGENTPAY_BENCH_GRANT_CALLS": str(grant_calls)},
+        f"rate-limit-grant{grant_calls}",
+    )
+
+
 def contention() -> None:
     counts = (
         "SELECT (SELECT count(*) FROM agentpay.purchase_requests),"
@@ -382,7 +428,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fill", type=int, default=2000)
     parser.add_argument("--wait-for-backlog-alert", type=float, default=0.0)
     parser.add_argument("--keep-stack", action="store_true")
+    parser.add_argument(
+        "--rate-limit",
+        action="store_true",
+        help="limiter backend redis; run only load/rate_limit.js at each --vus level and a "
+        "concurrent grant-issue burst (--grant-calls)",
+    )
+    parser.add_argument("--grant-calls", type=int, default=80)
     arguments = parser.parse_args(argv)
+    if arguments.rate_limit:
+        ENV["AGENTPAY_RATE_LIMIT_BACKEND"] = "redis"
     RAW.mkdir(parents=True, exist_ok=True)
     if not JWT_KEY.exists():
         run(
@@ -406,6 +461,9 @@ def main(argv: list[str] | None = None) -> int:
                 str(RESULTS / "bench.env"),
             ]
         )
+        if arguments.rate_limit:
+            rate_limit_suite(arguments.vus.split(","), arguments.duration, arguments.grant_calls)
+            return 0
         seconds = float(arguments.duration.rstrip("s"))
         for vus in arguments.vus.split(","):
             sampler = sample_stats(f"vus{vus}", [seconds / 2, seconds + 5 + seconds / 2])
