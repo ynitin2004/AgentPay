@@ -500,8 +500,10 @@ are rejected. Scopes are case-sensitive.
 - **No M1 endpoint requires an agent scope.** `GET /v1/agents/me` requires only a valid agent credential.
 - M1 accepts `purchase:create` and `purchase:read` at issue so agents registered in M1 are usable
   in M2 without rotation. The M5 scopes are accepted at issue and rotation from the M5 release
-  on; before it they were rejected. Scopes change only by rotation (§6.6), so an existing agent
-  gains them by rotating its credential.
+  on; before it they were rejected. Scopes change only by rotation (§6.6), with one exception:
+  the M5 migration adds `execution:create` and `execution:read` to every credential that is
+  active at upgrade and holds `purchase:create` (ADR-133, DATA_MODEL §19.3). Any other existing
+  credential (expired, or without `purchase:create`) gains them by rotation.
 - Grant issuance and revocation use `execution:create` (§17.3, §17.6; Q3, pending OQ-M5-1).
   Merchant listing (Q10, M8) has no scope yet.
 - No agent scope can ever grant approval, policy administration, credential administration,
@@ -692,7 +694,7 @@ Request:
 | Field | Type | Required | Limits |
 | --- | --- | --- | --- |
 | `replaces_credential_id` | UUID string | yes | The credential this rotation retires |
-| `scopes` | array of string | no | As in §6.4. Omitted → the new credential carries the old credential's scopes. Scope changes happen only through rotation, so widening scopes always retires the old secret. |
+| `scopes` | array of string | no | As in §6.4. Omitted → the new credential carries the old credential's scopes. Scope changes happen only through rotation, so widening scopes always retires the old secret (sole exception: the one-off M5 scope backfill, ADR-133, §4.1). |
 | `credential_expires_in_days` | integer | no | 1–365, default 90 |
 
 Response `201`, `Cache-Control: no-store`: the Agent representation (§6.7) whose `credential`
@@ -1957,15 +1959,17 @@ Errors: `401`, `403`, `404`, `422` (unknown query parameters), `503`.
 | Request | No body (as §6.9). |
 | Idempotency | `Idempotency-Key` not accepted (`400 idempotency_not_supported`). Naturally idempotent: revoking a `REVOKED` grant returns `200` with the current representation and writes no audit row. |
 | Checks, one transaction | Unlocked read of the grant's (immutable) request ID; purchase-request row `FOR UPDATE`; grant `FOR UPDATE`; state; reservation; bucket (ADR-050). Lock wait over the timeout → `503 purchase_request_busy`. |
-| State effect | Grant stored `ISSUED` (usable, or past its own `expires_at` but not yet expired by the job) `→ REVOKED`; purchase `AUTHORIZED → CANCELLED` (terminal; first trigger of `CANCELLED`, revisiting ADR-103 as it asked); reservation `HELD → RELEASED`, bucket reserved total down by the amount, exactly once; audit `grant.revoked` (actor = the caller, agent or human). A revoked grant can never be re-issued and the purchase can never execute; a new purchase request is needed. |
-| Refused | Grant `CLAIMED` or `CONSUMED` (execution started: it cannot be stopped in M5) or stored `EXPIRED` → `409 grant_not_revocable` with `grant_status`. Nothing changes. |
+| Late revoke (ADR-134) | Evaluated with `now` taken after the purchase-request and grant locks (ADR-123). Grant stored `ISSUED`, purchase `AUTHORIZED` and `now >= request.expires_at` (deadline passed, expiry job not yet run): the call applies the request expiry instead of revoking — grant `ISSUED → EXPIRED`, purchase `AUTHORIZED → EXPIRED`, reservation `HELD → EXPIRED` (bucket reserved total down once), audit `grant.expired`, `purchase_request.expired` (`source: revoke_call`), `reservation.expired`, actor `system`, no `grant.revoked`. Committed, and answered `409 grant_not_revocable` with `grant_status: "EXPIRED"`, `request_status: "EXPIRED"`: the same answer the call gets when the expiry job ran first, so the outcome does not depend on which locked first. A retry finds stored `EXPIRED` and gets the same `409`, writing nothing. |
+| State effect | Before the request deadline: grant stored `ISSUED` (usable, or past its own shorter `expires_at`) `→ REVOKED`; purchase `AUTHORIZED → CANCELLED` (terminal; first trigger of `CANCELLED`, revisiting ADR-103 as it asked); reservation `HELD → RELEASED`, bucket reserved total down by the amount, exactly once; audit `grant.revoked` (actor = the caller, agent or human). A revoked grant can never be re-issued and the purchase can never execute; a new purchase request is needed. |
+| Refused | Grant `CLAIMED` or `CONSUMED` (execution started: it cannot be stopped in M5) or stored `EXPIRED` → `409 grant_not_revocable` with `grant_status` and `request_status`. Nothing changes. (The late-revoke `409` above is the one case where the call itself committed a change.) |
 | Response `200` | Grant representation (no `grant_token`) with `status: "REVOKED"`. |
 
 Races (F-12), all serialised on the purchase-request row: revoke first → execute gets `409
 grant_not_usable`, `grant_status: "REVOKED"`; execute first → revoke gets `409
-grant_not_revocable`, `grant_status: "CLAIMED"`. Revoke and the expiry job: whichever locks first
-wins (`CANCELLED`+`RELEASED`, or `EXPIRED`+`EXPIRED`); the other finds the request terminal and
-changes nothing (revoke answers `409 grant_not_revocable`, `grant_status: "EXPIRED"`).
+grant_not_revocable`, `grant_status: "CLAIMED"`. Revoke and the expiry job (which acts only at or
+past the request deadline): either order ends grant, purchase and reservation `EXPIRED`, the hold
+expired once, and the revoke answers `409 grant_not_revocable`, `grant_status: "EXPIRED"`
+(ADR-134); the job finds nothing left to do when the revoke went first.
 
 Errors: `400 idempotency_not_supported`, `401`, `403`, `404`, `409 grant_not_revocable`, `413`,
 `415`, `422`, `503`.
@@ -2024,9 +2028,10 @@ bound, backoff base and jitter are M5-02 settings (ADR-032).
 | `200`, `outcome: SUCCEEDED` (first or replayed) | `SUCCEEDED`, `result` set | `EXECUTING → SUCCEEDED` | `CLAIMED → CONSUMED` | `HELD → COMMITTED`; reserved −amount, committed +amount | `execution.succeeded` |
 | `200`, `outcome: DECLINED` (definitive permanent) | `FAILED`, `MERCHANT_DECLINED` | `EXECUTING → FAILED` | `CLAIMED → CONSUMED` (pending OQ-M5-7) | `HELD → RELEASED`; reserved −amount | `execution.failed` |
 | `503 temporarily_unavailable` (definitive "not executed now") | stays `PENDING`; retry later, same `execution_id`, backoff with jitter | `EXECUTING` | `CLAIMED` | stays `HELD` (ADR-032) | none per retry |
-| `503` again at the retry bound | `FAILED`, `MERCHANT_UNAVAILABLE` | `EXECUTING → FAILED` | `CLAIMED → CONSUMED` | `HELD → RELEASED` | `execution.failed` |
-| Timeout, no response, unparseable body, or any other status | stays `PENDING`; retry, same `execution_id` | `EXECUTING` | `CLAIMED` | stays `HELD` | none per retry |
-| The same at the retry bound | `RECONCILIATION_REQUIRED` | stays `EXECUTING` | stays `CLAIMED` | stays `HELD`, indefinitely in M5 (ADR-052) | `execution.reconciliation_required`, plus an alert log/metric |
+| No connection established: refused, DNS failure, connect or pool timeout (definitive "not delivered": no request byte was sent; ADR-135) | stays `PENDING`; retry as for `503` | `EXECUTING` | `CLAIMED` | stays `HELD` | none per retry |
+| `503` or no connection, in any mix, again at the retry bound, and no answer was ever ambiguous | `FAILED`, `MERCHANT_UNAVAILABLE` | `EXECUTING → FAILED` | `CLAIMED → CONSUMED` | `HELD → RELEASED` | `execution.failed` |
+| Timeout or connection loss after the connection exists, unparseable body, `401`/`403` (ADR-135; also logged at ERROR), or any other status | stays `PENDING`; retry, same `execution_id` | `EXECUTING` | `CLAIMED` | stays `HELD` | none per retry |
+| Any such ambiguous answer at any attempt, then the retry bound reached without a definitive outcome | `RECONCILIATION_REQUIRED` | stays `EXECUTING` | stays `CLAIMED` | stays `HELD`, indefinitely in M5 (ADR-052) | `execution.reconciliation_required`, plus an alert log/metric |
 
 Each settlement is one transaction (ADR-051 fence on attempt state and `attempt_count`): a stale
 worker updates 0 rows and writes nothing (F-20); a repeat of a settled execution does nothing
@@ -2048,8 +2053,8 @@ purchase-request row lock, and the reservation and grant move in the same transa
 | `APPROVED` | `EXPIRED` | Expiry job, or issue past the deadline (L-2) | `HELD → EXPIRED` | none | — |
 | `AUTHORIZED` | `EXECUTING` | Execute claim (§17.4) | stays `HELD` | `ISSUED → CLAIMED` | `— → PENDING` |
 | `AUTHORIZED` | `DENIED` | Execute, re-evaluation `DENY` | `HELD → RELEASED` | `ISSUED → REVOKED` | — |
-| `AUTHORIZED` | `CANCELLED` | Revoke (§17.6); or execute, approval required and none exists | `HELD → RELEASED` | `ISSUED → REVOKED` | — |
-| `AUTHORIZED` | `EXPIRED` | Expiry job at the request deadline (grant unclaimed) | `HELD → EXPIRED` | `ISSUED → EXPIRED` | — |
+| `AUTHORIZED` | `CANCELLED` | Revoke before the request deadline (§17.6); or execute, approval required and none exists | `HELD → RELEASED` | `ISSUED → REVOKED` | — |
+| `AUTHORIZED` | `EXPIRED` | Expiry job at the request deadline (grant unclaimed), or a revoke at or past it (ADR-134) | `HELD → EXPIRED` | `ISSUED → EXPIRED` | — |
 | `EXECUTING` | `SUCCEEDED` | Worker: simulator success | `HELD → COMMITTED` | `CLAIMED → CONSUMED` | `PENDING → SUCCEEDED` |
 | `EXECUTING` | `FAILED` | Worker: definitive failure | `HELD → RELEASED` | `CLAIMED → CONSUMED` | `PENDING → FAILED` |
 | `EXECUTING` | (stays) | Worker: ambiguous outcome at the bound | stays `HELD` | stays `CLAIMED` | `PENDING → RECONCILIATION_REQUIRED` |
@@ -2068,7 +2073,7 @@ purchase-request row lock, and the reservation and grant move in the same transa
 | `ISSUED` | `ISSUED` (new token) | Re-issue (§17.3.1); binding and `expires_at` unchanged |
 | `ISSUED` | `CLAIMED` | Execute claim, only while usable |
 | `ISSUED` | `REVOKED` (terminal) | Revoke (§17.6); execute whose re-evaluation denies or needs an approval that does not exist (§17.7) |
-| `ISSUED` | `EXPIRED` (terminal) | Expiry job at the request deadline (§17.2). Reported `EXPIRED` from `grant.expires_at` on |
+| `ISSUED` | `EXPIRED` (terminal) | Expiry job at the request deadline (§17.2), or a revoke at or past it (§17.6, ADR-134). Reported `EXPIRED` from `grant.expires_at` on |
 | `CLAIMED` | `CONSUMED` (terminal) | Settlement, success or definitive failure (§17.9) |
 
 `CLAIMED` stays `CLAIMED` through retries and `RECONCILIATION_REQUIRED`. Revocation of a
@@ -2213,7 +2218,7 @@ outcomes; agents cannot reach the simulator at all.
 | `approval_required` | 409 | Issue or execute whose re-evaluation requires an approval the request does not have; cancellation and release committed (§17.7) | `request_status` (`"CANCELLED"`) |
 | `grant_not_usable` | 409 | Execute (or re-issue) on a grant that is not usable: already claimed or consumed (another key), revoked, or expired | `grant_status` |
 | `grant_binding_mismatch` | 409 | Execute body's `merchant_id`, `amount_minor` or `currency` differs from the binding; nothing claimed | — (asserted values are not echoed) |
-| `grant_not_revocable` | 409 | Revoke on a `CLAIMED`, `CONSUMED` or stored-`EXPIRED` grant | `grant_status` |
+| `grant_not_revocable` | 409 | Revoke on a `CLAIMED`, `CONSUMED` or stored-`EXPIRED` grant (nothing changes), or on an `ISSUED` grant whose request deadline has passed, in which case the expiry is applied and committed first (§17.6, ADR-134) | `grant_status`, `request_status` |
 | `invalid_grant` | 403 | Execute whose `grant_token` does not match the grant's hash; nothing claimed; audited | — |
 
 Reused: `idempotency_key_required`, `invalid_idempotency_key`, `idempotency_key_conflict`,
@@ -2242,7 +2247,7 @@ note or description:
 | `grant.issued`, `grant.reissued` | agent | §17.3, §17.3.1 |
 | `grant.revoked` | agent or human | §17.6 (first revocation only) |
 | `grant.rejected` | agent | §17.4 `invalid_grant`, `grant_binding_mismatch`; own transaction |
-| `grant.expired` | `system` | Expiry job (§17.2), beside `purchase_request.expired` and `reservation.expired` |
+| `grant.expired` | `system` | Expiry job (§17.2) or a late revoke (§17.6, ADR-134), beside `purchase_request.expired` and `reservation.expired` |
 | `purchase_request.revalidation_denied` | agent | §17.7 `DENY` at issue or execute |
 | `purchase_request.cancelled` | agent | §17.7 approval required (revocation records `grant.revoked`, which names the cancellation) |
 | `execution.requested` | agent | §17.4 claim |
@@ -2259,6 +2264,10 @@ rows that change an accepted ADR's wording are marked "needs ADR".
 **All sixteen answered 2026-12-24, each as recommended** (OQ-M5-1, 5, 6, 12 by the user; the rest
 by the coordinator under delegation): ADR-113 to ADR-123. Every "pending OQ-M5-n" above now reads
 as decided. Storage, locking, retry values and recovery: DATA_MODEL §19 (ADR-124 to ADR-132).
+Three follow-up answers by the user (2026-12-24) amend this section: scope backfill at upgrade
+(ADR-133, §4.1), revoke at or past the request deadline expires instead of cancelling (ADR-134,
+§17.6), and simulator `401`/`403` ambiguous while a connection that was never established is a
+definitive non-delivery (ADR-135, §17.9).
 
 | ID | Question | Recommendation (as specified) |
 | --- | --- | --- |

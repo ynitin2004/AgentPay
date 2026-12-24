@@ -2806,7 +2806,8 @@ Sources: plan §2 A16–A19, §4 "Grant and execution path", §6 (`authorization
 `execution_attempts`, one-time grant, state machines), §10 (concurrency test 4, failure
 injection, INV-4, INV-5); API_SPEC §17 (OQ-M5-1 to OQ-M5-16, accepted as ADR-113 to ADR-123);
 ADR-027, 029–032, 035, 050–052, 057, 060, 069, 072, 084, 089, 090, 094, 103, 107–109; this
-section's own decisions are ADR-124 to ADR-132. Skill applied: `supabase-postgres-best-practices`
+section's own decisions are ADR-124 to ADR-132; the user's answers to its three follow-up questions
+are ADR-133 (scope backfill), ADR-134 (late revoke) and ADR-135 (simulator transport errors). Skill applied: `supabase-postgres-best-practices`
 (explicit constraint names; FK columns indexed or the exception stated; one partial index per hot
 predicate; short transactions with no network call; one lock order; `SKIP LOCKED` for the work
 queue; least-privilege column grants; no rewrite of existing rows).
@@ -2850,7 +2851,8 @@ M5-03 (ADR-132). Statement order in `upgrade()`:
 1. `purchase_requests`: replaced `purchase_requests_status_valid` and
    `purchase_requests_decision_status`; `purchase_requests_grant_target_key`; the janitor index
    `purchase_requests_open_expiry_idx` dropped and re-created with `AUTHORIZED`.
-2. `agent_credentials_scopes_valid` widened with the two M5 scopes.
+2. `agent_credentials_scopes_valid` widened with the two M5 scopes; then the scope backfill
+   (ADR-133, needs the widened `CHECK`; below).
 3. `CREATE TABLE authorization_grants` (needs 1).
 4. `CREATE TABLE execution_attempts` (needs 3).
 5. `idempotency_records` `CHECK`s (operation, principal shape, response status, key format).
@@ -2861,11 +2863,19 @@ M5-03 (ADR-132). Statement order in `upgrade()`:
 8. Privileges (§19.5).
 
 Every `ADD CONSTRAINT` validates existing rows: a stored value containing `grt_` (step 6) stops
-the upgrade loudly; nothing is rewritten (ADR-089 precedent). `downgrade()` first **stops**
+the upgrade loudly; nothing is rewritten (ADR-089 precedent). The only row update in the revision
+is the step 2 scope backfill (ADR-133). `downgrade()` first **stops**
 (raises, nothing changed) if any grant, execution, `execution.create` idempotency record, request
 in `AUTHORIZED`/`EXECUTING`/`SUCCEEDED`/`FAILED`/`CANCELLED`, or credential holding an M5 scope
 exists; otherwise it reverses 8 → 1 and restores the M4 definitions (the `grt_` clauses are
 dropped). `KNOWN_SCHEMA_REVISIONS` gains the revision (ADR-071).
+
+The downgrade does **not** undo the scope backfill (ADR-133): once M5 code runs it issues the same
+scopes at registration and rotation, and no stored fact tells a backfilled scope from a chosen one
+(recording it would need a table or column used only by the downgrade). The credential clause of
+the refusal therefore stays, and after the upgrade has backfilled any credential the downgrade
+always refuses; the way back from such a database is a restore. The downgrade can run on a
+database that had no active `purchase:create` credential at upgrade and gained no M5 scope since.
 
 #### `purchase_requests` (changes)
 
@@ -2897,11 +2907,32 @@ reservation key cannot serve because the reservation carries no `merchant_id`. E
 already satisfy it (the PK is inside it). `purchase_requests_expiry_not_early` and every other M4
 `CHECK` are unchanged.
 
-#### `agent_credentials` (one `CHECK` widened)
+#### `agent_credentials` (one `CHECK` widened; scope backfill)
 
 `agent_credentials_scopes_valid`: the allowed list becomes `ARRAY['purchase:create',
-'purchase:read', 'execution:create', 'execution:read']` (API_SPEC §4.1); nothing else changes.
-Existing credentials gain a scope only by rotation (API_SPEC §6.6).
+'purchase:read', 'execution:create', 'execution:read']` (API_SPEC §4.1); its other clauses are unchanged.
+
+**Scope backfill** (ADR-133; the one exception to API_SPEC §6.6 "scope changes only through
+rotation"), in the same transaction, right after the widened `CHECK`:
+
+```sql
+-- Active at upgrade = what authentication accepts (§5.3): not revoked, not expired.
+-- The arrays hold no M5 scope yet (the old CHECK forbade them), so no de-duplication is needed.
+-- COLLATE "C" = code-point order, the order the domain stores (§3.3 "sorted").
+UPDATE agentpay.agent_credentials
+   SET scopes = ARRAY(SELECT s FROM unnest(scopes || ARRAY['execution:create', 'execution:read']::text[]) AS u(s)
+                       ORDER BY s COLLATE "C")
+ WHERE revoked_at IS NULL
+   AND expires_at > now()
+   AND 'purchase:create' = ANY (scopes);
+```
+
+The migration prints the row count. It retires no secret, changes no `last_used_at`, and writes no
+audit row (a deploy step, not a business action; residual risk in §19.21 DM-20). The identity
+trigger (§3.8) guards only revocation columns, and only non-revoked rows are touched. Revoked,
+expired and `purchase:read`-only credentials are unchanged; an expired credential gains the scopes
+only by a rotation that names them (API_SPEC §6.6; an omitted `scopes` copies the old ones). Credentials issued after the upgrade
+get scopes from the request as before.
 
 #### `authorization_grants` (new)
 
@@ -3022,7 +3053,8 @@ CREATE TABLE agentpay.execution_attempts (
   CONSTRAINT execution_attempts_finished_dispatched CHECK (
       status = 'PENDING' OR attempt_count >= 1),
   CONSTRAINT execution_attempts_last_error_code_valid CHECK (last_error_code IN (
-      'TEMPORARILY_UNAVAILABLE', 'TIMEOUT', 'CONNECTION_ERROR', 'UNPARSEABLE_RESPONSE',
+      'TEMPORARILY_UNAVAILABLE', 'CONNECT_FAILED',                                     -- definitive (ADR-135)
+      'TIMEOUT', 'CONNECTION_ERROR', 'UNPARSEABLE_RESPONSE', 'AUTH_REJECTED',
       'UNEXPECTED_STATUS', 'LEASE_EXPIRED')),                                          -- NULL passes
   CONSTRAINT execution_attempts_failure_code_iff CHECK (
       (status = 'FAILED') = (failure_code IS NOT NULL)
@@ -3334,14 +3366,17 @@ anything by it.
 | --- | --- | --- |
 | 0 | `BEGIN; SET LOCAL lock_timeout = '2s'` | |
 | 1 | `SELECT purchase_request_id FROM authorization_grants WHERE tenant_id = :t AND id = :g [AND agent_id = :a for agents]` | No row → `404` (R17) |
-| 2 | Request `FOR UPDATE`; grant `FOR UPDATE`; `now := Clock.now()` | |
-| 3 | Grant `REVOKED` → `COMMIT` nothing, `200` with the current representation, no audit. Stored `CLAIMED`, `CONSUMED` or `EXPIRED` → rollback, `409 grant_not_revocable` (`grant_status`). Stored `ISSUED` (usable or past its own `expires_at`) with request `AUTHORIZED` → continue | `ISSUED` under a non-`AUTHORIZED` request → `500` |
+| 2 | Request `FOR UPDATE` (`status`, `expires_at`); grant `FOR UPDATE`; `now := Clock.now()` | |
+| 3 | Grant `REVOKED` → `COMMIT` nothing, `200` with the current representation, no audit. Stored `CLAIMED`, `CONSUMED` or `EXPIRED` → rollback, `409 grant_not_revocable` (`grant_status`, `request_status`). Stored `ISSUED` (usable or past its own `expires_at`) with request `AUTHORIZED` → continue | `ISSUED` under a non-`AUTHORIZED` request → `500` |
+| 3a | **Late revoke** (ADR-134): `now >= request.expires_at` → the expiry operation (§18.9 E1–E4 with step G1, §19.12; `from_status = 'AUTHORIZED'`, `source = 'revoke_call'`): grant `ISSUED → EXPIRED`, request `AUTHORIZED → EXPIRED`, reservation `HELD → EXPIRED` and bucket decrement once, audit `grant.expired`, `purchase_request.expired`, `reservation.expired` (actor `system`; no `grant.revoked`); `COMMIT`; `409 grant_not_revocable`, `grant_status: "EXPIRED"`, `request_status: "EXPIRED"` | Committed although the answer is `409` (§17.7 precedent); a retry finds stored `EXPIRED` and gets the same `409` from step 3 with nothing written |
 | 4 | Reservation `FOR UPDATE`, must be `HELD` | Else `500` |
-| 5 | `UPDATE authorization_grants SET status = 'REVOKED', closed_at = :now, ... WHERE ... AND status = 'ISSUED'` (1 row); `UPDATE purchase_requests SET status = 'CANCELLED' ... WHERE ... AND status = 'AUTHORIZED'` (1 row); `release_reservation` (`TRANSITIONED`); audit `grant.revoked` (actor: the caller); `COMMIT`; `200` | |
+| 5 | `UPDATE authorization_grants SET status = 'REVOKED', closed_at = :now, ... WHERE ... AND status = 'ISSUED'` (1 row); `UPDATE purchase_requests SET status = 'CANCELLED' ... WHERE ... AND status = 'AUTHORIZED' AND expires_at > :now` (1 row); `release_reservation` (`TRANSITIONED`); audit `grant.revoked` (actor: the caller); `COMMIT`; `200` | |
 
-A revoke after the request deadline but before the janitor still cancels (the owner's explicit
-action; the reservation `CHECK`s constrain only `EXPIRED`). Lock timeout → `503
-purchase_request_busy`.
+Step 3a makes the outcome at and after the request deadline independent of lock order: janitor
+first → the revoke finds stored `EXPIRED` (step 3); revoke first → step 3a applies the same
+expiry. Before the deadline, a grant past its own shorter `expires_at` (TTL elapsed, request still
+open) is still revoked and the request `CANCELLED` (ADR-115): the hold is freed at once instead of
+at the deadline. Lock timeout → `503 purchase_request_busy`.
 
 #### 19.9.4 Reads
 
@@ -3425,21 +3460,36 @@ is reported by reconciliation (e); money stays held (fail closed).
 | `200`, schema valid, `outcome: SUCCEEDED`, echoed binding equal to ours | `SUCCEEDED(reference, recorded_at)` | yes | — |
 | `200`, schema valid, `outcome: DECLINED`, binding equal | `DECLINED` | yes (permanent) | — |
 | `503` problem `temporarily_unavailable` | `UNAVAILABLE` | yes ("not executed now") | `TEMPORARILY_UNAVAILABLE` |
-| Timeout | `AMBIGUOUS` | no | `TIMEOUT` |
-| Connection refused/reset, DNS failure | `AMBIGUOUS` | no | `CONNECTION_ERROR` |
+| **No connection established** (ADR-135): connection refused, DNS failure, connect timeout, connection-pool timeout (httpx `ConnectError`, `ConnectTimeout`, `PoolTimeout`) | `NOT_DELIVERED` | yes ("not executed by this call": no request byte was sent) | `CONNECT_FAILED` |
+| Read, write or other timeout after the connection exists (`ReadTimeout`, `WriteTimeout`) | `AMBIGUOUS` | no | `TIMEOUT` |
+| Connection reset, broken pipe or server disconnect after the connection exists, including on a reused pooled connection (`ReadError`, `WriteError`, `RemoteProtocolError`) | `AMBIGUOUS` | no | `CONNECTION_ERROR` |
 | `200` that fails the schema or echoes a different binding | `AMBIGUOUS` | no | `UNPARSEABLE_RESPONSE` |
-| Any other status (`401`, `403`, `409 execution_binding_mismatch`, other `4xx`/`5xx`) | `AMBIGUOUS` | no | `UNEXPECTED_STATUS` |
+| `401` or `403` (ADR-135) | `AMBIGUOUS` | no | `AUTH_REJECTED`; ERROR log `execution.simulator_auth_rejected` (execution ID, status; never the token) per answer |
+| Any other status (`409 execution_binding_mismatch`, other `4xx`/`5xx`) | `AMBIGUOUS` | no | `UNEXPECTED_STATUS` |
 | (finalize scan: no call made) | `NO_ANSWER` | no | `LEASE_EXPIRED` if the row was leased, else unchanged |
+
+`NOT_DELIVERED` rests on two client settings `simulator_client.py` must keep: `trust_env=False`
+(no environment proxy, which could accept the connection and lose the request upstream) and no
+transport-level retry of its own (httpx `retries=0`; the worker's schedule is the only retry). Any
+transport exception not listed above is `AMBIGUOUS` `CONNECTION_ERROR` (fail closed). Why `401`/
+`403` are ambiguous although the simulator checks the token before executing: the worker cannot
+prove the simulator's own code produced the answer, and releasing budget for a purchase that may
+have run is the one error ADR-052 forbids. A wrong `SIMULATOR_SERVICE_TOKEN` therefore drives
+executions to `RECONCILIATION_REQUIRED` at the bound; the per-answer ERROR log is what makes that
+visible first (DM-21).
 
 `decide_attempt(answer, attempt_count=n, max_attempts, outcome_uncertain) → Settle(SUCCEEDED |
 FAILED(code)) | Reconcile | Retry(delay)`:
 
 1. `SUCCEEDED` → `Settle(SUCCEEDED)`. `DECLINED` → `Settle(FAILED, MERCHANT_DECLINED)` (definitive
    for this `execution_id`, also after an earlier ambiguity: the simulator answers from its record).
-2. `n < max` and `UNAVAILABLE` or `AMBIGUOUS` → `Retry(delay)`; `AMBIGUOUS` sets `outcome_uncertain`.
+2. `n < max` and `UNAVAILABLE`, `NOT_DELIVERED` or `AMBIGUOUS` → `Retry(delay)`; only `AMBIGUOUS`
+   sets `outcome_uncertain`.
 3. At the bound (`n >= max`, or `NO_ANSWER`): if `outcome_uncertain` (including this answer) →
-   `Reconcile`; otherwise (every answer was `UNAVAILABLE`) → `Settle(FAILED,
-   MERCHANT_UNAVAILABLE)`. The `CHECK`s of EX-4 refuse any other combination.
+   `Reconcile`; otherwise (every answer was `UNAVAILABLE` or `NOT_DELIVERED`, in any mix) →
+   `Settle(FAILED, MERCHANT_UNAVAILABLE)`. The `CHECK`s of EX-4 refuse any other combination.
+   `outcome_uncertain` is never cleared, so one ambiguous answer at any attempt (or one expired
+   lease) still ends in `Reconcile` even if every later call is refused.
 
 **Backoff** (ADR-032, ADR-130): full jitter, `delay = random.uniform(0, min(EXECUTION_RETRY_MAX_SECONDS,
 EXECUTION_RETRY_BASE_SECONDS × 2^(n−1)))`, then at least the simulator's `Retry-After` when present
@@ -3473,12 +3523,15 @@ a candidate. The per-request transaction is §18.9's, and the expiry operation g
 | E1 | Unchanged (`status = :from AND expires_at <= :now`) | 1 row |
 | G1 | `AUTHORIZED` only: `UPDATE authorization_grants SET status = 'EXPIRED', closed_at = :now, updated_at = GREATEST(updated_at, :now) WHERE tenant_id = :t AND purchase_request_id = :p AND status = 'ISSUED'` | Must update 1 row, else `InvariantViolationError` (an `AUTHORIZED` request always has an `ISSUED` grant). `authorization_grants_expiry_not_early` holds because `now ≥ request.expires_at ≥ grant.expires_at` |
 | E2–E3 | Unchanged | |
-| E4 | Unchanged, plus `grant.expired` when G1 ran | `purchase_request.expired` metadata gains `grant_id` (or null); `source` gains `issue_call` |
+| E4 | Unchanged, plus `grant.expired` when G1 ran | `purchase_request.expired` metadata gains `grant_id` (or null); `source` gains `issue_call` and `revoke_call` (ADR-134) |
 
-Lock order inside: request (held) → grant → reservation → bucket. Races: expiry vs execute claim —
-both start at the request row; the claim's step 7 sees `EXPIRED` and refuses, or the janitor's
-`SKIP LOCKED` skips the row and next tick sees `EXECUTING` (no longer a candidate). Expiry vs revoke —
-whichever locks first wins (API_SPEC §17.6).
+Callers from M5: the janitor (`source = 'janitor'`), issue on an `APPROVED` request past its
+deadline (`issue_call`, §19.9.1 step 5) and revoke on an `AUTHORIZED` request past its deadline
+(`revoke_call`, §19.9.3 step 3a). Lock order inside: request (held) → grant → reservation → bucket.
+Races: expiry vs execute claim — both start at the request row; the claim's step 7 sees `EXPIRED`
+and refuses, or the janitor's `SKIP LOCKED` skips the row and next tick sees `EXECUTING` (no longer
+a candidate). Expiry vs revoke at or past the deadline — either order ends `EXPIRED` with the hold
+expired once, and the revoke answers `409 grant_not_revocable` (`EXPIRED`) (ADR-134, API_SPEC §17.6).
 
 ### 19.13 Reconciliation additions (`infrastructure/db/reconciliation.py`, M5-12)
 
@@ -3652,7 +3705,7 @@ Never the token, hash, key ID, idempotency key or simulator text.
 | `grant.reissued` | agent | as `grant.issued` |
 | `grant.revoked` | agent or human | `grant_id`, `reservation_id`, `reservation_status` (`RELEASED`), `request_status` (`CANCELLED`) |
 | `grant.rejected` | agent | `grant_id`, `reason` (`token_mismatch` \| `binding_mismatch`), `fields` (binding mismatch only: subset of `merchant_id`, `amount_minor`, `currency`) |
-| `grant.expired` | `system` | `grant_id`, `expires_at` |
+| `grant.expired` | `system` | `grant_id`, `expires_at`; written by the janitor or by a late revoke (§19.9.3 step 3a, with `purchase_request.expired` `source: revoke_call`) |
 | `purchase_request.revalidation_denied` | agent | `boundary` (`issue` \| `execute`), `grant_id` (or null), `reservation_id`, `policy_version_id`, `decision`, `reason_codes` |
 | `purchase_request.cancelled` | agent | `boundary`, `reason` (`approval_required`), `grant_id` (or null), `reservation_id` |
 | `execution.requested` | agent | `execution_id`, `grant_id`, `revalidation_decision`, `revalidation_reason_codes`, `revalidation_policy_version_id` |
@@ -3678,7 +3731,7 @@ Never the token, hash, key ID, idempotency key or simulator text.
 | --- | --- | --- |
 | Issue / re-issue | agent (share) → request → [grant: re-issue] → reservation → bucket | Bucket for B′ or a release; the new grant is a fresh row |
 | Execute claim | agent (share) → claim (agent scope) → request → grant → reservation → bucket | The execution row is a fresh insert after the bucket; nobody can hold or wait for it |
-| Revoke | request → grant → reservation → bucket | |
+| Revoke | request → grant → reservation → bucket | A late revoke (step 3a) takes the same locks through the expiry operation |
 | Worker TX-A, TX-R | execution only (TX-A `SKIP LOCKED`) | Single statement; waits for nothing it does not already hold |
 | Worker TX-B | request → grant → execution → reservation → bucket | |
 | Expiry janitor | request (`SKIP LOCKED`) → grant (`AUTHORIZED`) → reservation → bucket | |
@@ -3743,3 +3796,5 @@ Values are recorded as ADR-130 so they are not re-argued; none is a performance 
 | DM-17 | `RECONCILIATION_REQUIRED` has no exit; its hold stays `HELD` indefinitely | M6 recovery (OQ-M5-8): reads the simulator record, then settles through a new trigger body |
 | DM-18 | A `REQUIRE_HUMAN_APPROVAL` request whose approval was recorded `AUTHORIZE`-covered (A14) is treated as covered at the boundaries by its `APPROVED` approval row | Intended (ADR-117); no extra column |
 | DM-19 | The finalize scan and TX-A use the worker's clock; a worker whose clock runs fast expires leases early | Only costs an extra attempt (the simulator dedupes); hosts run NTP, as §17.10 |
+| DM-20 | The scope backfill (ADR-133) widens live credentials without retiring their secrets and without audit rows, so a credential leaked before M5 gains grant use for its agent's approved requests; and the downgrade refuses once any credential was backfilled | Accepted by the user (ADR-133). Mitigation available: rotate any credential suspected of exposure; the migration's printed count is the deploy record. Downgrade path is a restore |
+| DM-21 | `401`/`403` are ambiguous (ADR-135), so a wrong `SIMULATOR_SERVICE_TOKEN` drives every dispatched execution to `RECONCILIATION_REQUIRED`, which has no exit in M5 (DM-17) | ERROR log `execution.simulator_auth_rejected` on the first answer; M5-10's `make demo` exercises the real token; M6 recovery resolves the rows from the simulator record |
