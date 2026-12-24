@@ -4080,7 +4080,7 @@ lower-case hyphenated UUID strings; instants use the envelope format; `null` whe
 | `execution.requested` | `purchase_request` | `execution_id`, `grant_id`, `merchant_id`, `amount_minor`, `currency` |
 | `execution.succeeded` | `purchase_request` | `execution_id`, `grant_id`, `attempt_count`, `simulator_reference`, `reservation_id`, `reservation_status` (`COMMITTED`), `settled_by` (`worker` \| `operator`) |
 | `execution.failed` | `purchase_request` | `execution_id`, `grant_id`, `attempt_count`, `failure_code`, `reservation_id`, `reservation_status` (`RELEASED`), `settled_by` |
-| `execution.reconciliation_required` | `purchase_request` | `execution_id`, `grant_id`, `attempt_count`, `last_error_code` |
+| `execution.reconciliation_required` | `purchase_request` | `execution_id`, `grant_id`, `attempt_count`, `last_error_code` (an `AttemptErrorCode` value, or null when the execution row stores none: ADR-157, an event's shape never blocks TX-B from recording an uncertain outcome) |
 
 Builders refuse any member not listed for the type, any `float`, and any string containing
 `agp_`/`grt_` (ADR-090 folding), raising before the insert; the database `CHECK` is the backstop

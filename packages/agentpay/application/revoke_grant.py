@@ -9,7 +9,8 @@ transaction, locks in the global order (§19.17): request -> grant -> reservatio
 - ``CLAIMED``, ``CONSUMED`` or stored ``EXPIRED``: ``409 grant_not_revocable``, nothing written.
 - ``ISSUED`` under ``AUTHORIZED``, before the request deadline (also past the grant's own shorter
   ``expires_at``): grant ``REVOKED``, request ``CANCELLED``, hold ``RELEASED`` once, audit
-  ``grant.revoked`` (actor the caller).
+  ``grant.revoked`` (actor the caller), event ``purchase_request.cancelled`` (``grant_revoke``,
+  DATA_MODEL §20.5).
 - ``ISSUED`` under ``AUTHORIZED`` at or past the request deadline (late revoke, ADR-134): the
   request expiry with step G1 (``source: revoke_call``) is applied and committed, and the answer
   is ``409 grant_not_revocable`` with both statuses ``EXPIRED`` — the same outcome as when the
@@ -22,7 +23,7 @@ import dataclasses
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Literal
 
 from agentpay.application.context import AgentContext
 from agentpay.application.errors import (
@@ -34,14 +35,17 @@ from agentpay.application.errors import (
 )
 from agentpay.application.expire_purchase_request import ExpirySource, expire_purchase_request
 from agentpay.application.issue_grant import GrantView
+from agentpay.application.outbox import record_event
 from agentpay.application.ports import Clock, IdGenerator
 from agentpay.application.settle_reservation import release_reservation
 from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.audit.actions import AuditAction, ResourceType
 from agentpay.audit.records import Actor, AuditRecord
 from agentpay.domain.grant import GrantStatus
+from agentpay.domain.principals import ActorType
 from agentpay.domain.purchase import PurchaseStatus, is_past_deadline
 from agentpay.domain.reservation import ReservationStatus, SettleOutcome
+from agentpay.events import payloads
 from agentpay.identity.principals import HumanPrincipal, Role
 
 logger = logging.getLogger(__name__)
@@ -51,6 +55,11 @@ LOCK_TIMEOUT_MILLISECONDS: Final = 2000
 
 _NOT_REVOCABLE: Final = frozenset({GrantStatus.CLAIMED, GrantStatus.CONSUMED, GrantStatus.EXPIRED})
 _REVOKER_ROLES: Final = frozenset({Role.TENANT_ADMIN, Role.APPROVER})
+# ``revoked_by`` of purchase_request.cancelled (DATA_MODEL §20.4).
+_REVOKED_BY: Final[dict[ActorType, Literal["agent", "human"]]] = {
+    ActorType.AGENT: "agent",
+    ActorType.HUMAN: "human",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,12 +109,16 @@ class RevokeGrant:
             raise TypeError("revoke takes a RevokerContext")
         if not isinstance(grant_id, uuid.UUID):
             raise TypeError("grant_id must be a UUID (the API answers a non-UUID path 404)")
+        # Before BEGIN (§20.1): the ID of the cancellation's outbox row.
+        event_id = self._ids.new_id()
         try:
-            return self._transact(context, grant_id)
+            return self._transact(context, grant_id, event_id)
         except BudgetBusyError as busy:
             raise PurchaseRequestBusyError() from busy
 
-    def _transact(self, context: RevokerContext, grant_id: uuid.UUID) -> GrantView:
+    def _transact(
+        self, context: RevokerContext, grant_id: uuid.UUID, event_id: uuid.UUID
+    ) -> GrantView:
         tenant_id, agent_id = context.tenant_id, context.agent_id
         with self._uow_factory() as uow:
             uow.set_lock_timeout(LOCK_TIMEOUT_MILLISECONDS)
@@ -182,6 +195,26 @@ class RevokeGrant:
                         "request_status": PurchaseStatus.CANCELLED.value,
                     },
                 )
+            )
+            # §20.5 step 5: the principal kind only, never its identity.
+            revoked_by = _REVOKED_BY.get(context.actor.actor_type)
+            if revoked_by is None:
+                raise InvariantViolationError("a revoker is an agent or a human")
+            record_event(
+                uow,
+                payloads.purchase_request_cancelled(
+                    tenant_id=tenant_id,
+                    purchase_request_id=request.id,
+                    agent_id=request.agent_id,
+                    from_status=PurchaseStatus.AUTHORIZED,
+                    source="grant_revoke",
+                    revoked_by=revoked_by,
+                    grant_id=grant.id,
+                    reservation_id=reservation.id,
+                ),
+                event_id=event_id,
+                now=now,
+                correlation_id=context.correlation_id,
             )
             uow.commit()
         revoked = dataclasses.replace(

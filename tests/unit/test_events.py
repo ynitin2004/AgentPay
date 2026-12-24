@@ -50,6 +50,7 @@ from agentpay.events.payloads import (
     EventDraft,
     InvalidPayload,
     draft_event,
+    validate_payload,
 )
 
 TENANT = UUID("01941a2b-7c3d-7e4f-8a5b-6c7d8e9f0a10")
@@ -412,7 +413,8 @@ def test_a_builder_refuses_a_secret_shaped_merchant_id() -> None:
         (EventType.PURCHASE_REQUEST_CANCELLED, "revoked_by", "operator"),
         (EventType.PURCHASE_REQUEST_EXPIRED, "reservation_id", None),  # status still set
         (EventType.POLICY_VERSION_CREATED, "version", 0),
-        (EventType.EXECUTION_RECONCILIATION_REQUIRED, "last_error_code", None),
+        # Null is allowed (ADR-157); a string outside AttemptErrorCode is not.
+        (EventType.EXECUTION_RECONCILIATION_REQUIRED, "last_error_code", "NOT_A_CODE"),
     ],
 )
 def test_a_member_of_the_wrong_type_or_value_is_refused(
@@ -422,6 +424,22 @@ def test_a_member_of_the_wrong_type_or_value_is_refused(
     payload[member] = value  # type: ignore[assignment]
     with pytest.raises(InvalidPayload):
         draft_event(event_type, tenant_id=TENANT, aggregate_id=REQUEST, payload=payload)
+
+
+def test_reconciliation_required_accepts_a_null_code_and_refuses_an_unknown_one() -> None:
+    """ADR-157: ``last_error_code`` is nullable, at build and at decode; still enum-only."""
+    draft = payloads.execution_reconciliation_required(
+        **{
+            **EXAMPLE_ARGUMENTS[EventType.EXECUTION_RECONCILIATION_REQUIRED],
+            "last_error_code": None,
+        }
+    )
+    assert draft.payload["last_error_code"] is None
+    validate_payload(EventType.EXECUTION_RECONCILIATION_REQUIRED, draft.payload)
+    payload = dict(draft.payload)
+    payload["last_error_code"] = "timeout"  # not an AttemptErrorCode value
+    with pytest.raises(InvalidPayload):
+        validate_payload(EventType.EXECUTION_RECONCILIATION_REQUIRED, payload)
 
 
 def test_null_members_where_stated_are_accepted() -> None:
@@ -602,7 +620,7 @@ DRAFTS: dict[EventType, st.SearchStrategy[EventDraft]] = {
     EventType.EXECUTION_RECONCILIATION_REQUIRED: st.builds(
         payloads.execution_reconciliation_required,
         **common, execution_id=uuids, grant_id=uuids, attempt_count=counts,
-        last_error_code=st.sampled_from(list(AttemptErrorCode)),
+        last_error_code=st.one_of(st.none(), st.sampled_from(list(AttemptErrorCode))),
     ),
 }  # fmt: skip
 

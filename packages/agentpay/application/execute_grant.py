@@ -9,7 +9,8 @@ dispatches (ADR-051). **No simulator or network call happens here** (ADR-031).
 One transaction, locks in the global order (§19.17): agent ``FOR SHARE`` -> agent-scope
 idempotency claim -> request -> grant -> reservation -> bucket. Before ``BEGIN``: the key and the
 body are validated, the execution request hash computed (never over the token, §17.8), and the
-claim, execution and audit IDs generated.
+claim, execution, audit and event IDs generated. The claim (or a boundary refusal) writes one outbox
+row beside its audit row (DATA_MODEL §20.5); a replay, conflict or rejection writes none.
 
 Decisions:
 
@@ -68,6 +69,7 @@ from agentpay.application.errors import (
     PurchaseRequestBusyError,
 )
 from agentpay.application.get_execution import ExecutionView
+from agentpay.application.outbox import record_event
 from agentpay.application.ports import Clock, GrantKeyring, IdGenerator
 from agentpay.application.repositories import ExecutionRow, IdempotencyRecordRow
 from agentpay.application.unit_of_work import UnitOfWork, UnitOfWorkFactory
@@ -81,10 +83,11 @@ from agentpay.authorization.tokens import (
 from agentpay.domain.canonical import execution_request_hash
 from agentpay.domain.execution import INITIAL_STATUS as INITIAL_EXECUTION_STATUS
 from agentpay.domain.grant import effective_status, is_usable
-from agentpay.domain.money import MAX_WIRE_AMOUNT_MINOR
+from agentpay.domain.money import MAX_WIRE_AMOUNT_MINOR, PurchaseAmount
 from agentpay.domain.purchase import PurchaseStatus
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.domain.secret import Secret
+from agentpay.events import payloads
 from agentpay.policy.document import PolicyError, check_merchant_id
 
 logger = logging.getLogger(__name__)
@@ -185,6 +188,8 @@ class _Call:
     record_time: datetime
     claim_id: uuid.UUID
     execution_id: uuid.UUID
+    event_id: uuid.UUID
+    """The outbox row of whichever transition commits: the claim or a boundary refusal."""
 
 
 class _GrantRejected(Exception):
@@ -250,6 +255,7 @@ class ExecuteGrant:
             record_time=self._clock.now(),
             claim_id=self._ids.new_id(),
             execution_id=self._ids.new_id(),
+            event_id=self._ids.new_id(),
         )
         try:
             return self._transact(call)
@@ -350,6 +356,7 @@ class ExecuteGrant:
                 grant=grant,
                 now=now,
                 ids=self._ids,
+                event_id=call.event_id,
             )
             if outcome.refusal is not None:
                 # The committed 409 is never stored: the claim goes first (key not consumed).
@@ -410,6 +417,22 @@ class ExecuteGrant:
                         **revalidation_metadata(outcome.proceed),
                     },
                 )
+            )
+            # §20.5: beside the audit row, before the stored response. Never the token.
+            record_event(
+                uow,
+                payloads.execution_requested(
+                    tenant_id=tenant_id,
+                    purchase_request_id=execution.purchase_request_id,
+                    agent_id=execution.agent_id,
+                    execution_id=execution.id,
+                    grant_id=execution.grant_id,
+                    merchant_id=execution.merchant_id,
+                    amount=PurchaseAmount(execution.amount_minor, execution.currency),
+                ),
+                event_id=call.event_id,
+                now=now,
+                correlation_id=context.correlation_id,
             )
             # Step 11.
             body = self._render(ExecutionView.of(execution))
