@@ -1,9 +1,13 @@
 # Prometheus for the local stack (M6-07, docs/OBSERVABILITY.md). Scrapes the API's GET /metrics
-# and the two workers' metrics ports over the Compose network; nothing here is published beyond
+# and the three workers' metrics ports over the Compose network; nothing here is published beyond
 # 127.0.0.1. Short interval and retention: this is a development view, not a monitoring system.
 global:
   scrape_interval: 5s
   evaluation_interval: 15s
+
+# M6-12 alert rules; unit tests in alerts.test.yml (promtool test rules).
+rule_files:
+  - alerts.yml
 
 scrape_configs:
   - job_name: agentpay-api
@@ -18,3 +22,7 @@ scrape_configs:
   - job_name: agentpay-janitor
     static_configs:
       - targets: ["worker:9100"]
+
+  - job_name: agentpay-outbox-publisher
+    static_configs:
+      - targets: ["outbox-publisher:9100"]

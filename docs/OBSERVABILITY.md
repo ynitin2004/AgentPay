@@ -33,7 +33,7 @@ stack is unchanged: no exporter, no extra memory. The workers still open their m
 the Compose network (no host port).
 
 Memory limits of the profile: prometheus 256 MiB, jaeger 256 MiB, grafana 256 MiB (768 MiB;
-4.75 GiB for the whole stack with it). Prometheus keeps 1 day / 200 MB; Jaeger keeps at most
+5 GiB for the whole stack with it, M6-15). Prometheus keeps 1 day / 200 MB; Jaeger keeps at most
 5000 traces in memory and loses them on restart.
 
 ## 2. Configuration
@@ -95,11 +95,22 @@ The janitor exposes the purchase-path counters only (expiries).
 `prometheus_client` also exports a `*_created` timestamp series per counter series; it carries
 no extra labels.
 
+### M6 delivery and reconciliation metrics
+
+Defined in DATA_MODEL §20.14. Prometheus scrapes the outbox publisher as job
+`agentpay-outbox-publisher` (`outbox-publisher:9100`, M6-15).
+
+| Metric | Process | Alert (§6) |
+| --- | --- | --- |
+| `agentpay_outbox_unpublished_events`, `agentpay_outbox_oldest_unpublished_age_seconds` | outbox publisher (refreshed while the broker is down) | backlog count, backlog age |
+| `agentpay_outbox_published_total{topic}`, `agentpay_outbox_publish_failures_total{cause}` | outbox publisher | |
+| `agentpay_consumer_events_total`, `agentpay_consumer_lag_messages`, `agentpay_dlq_events_total` | execution worker, once its `execution-dispatch` consumer runs (M6-05) | DLQ |
+| `agentpay_executions_awaiting_reconciliation` | execution worker (ADR-144 (5)) | awaiting reconciliation |
+| `agentpay_reconciliation_discrepancies{check}` | janitor, every `RECONCILIATION_INTERVAL_SECONDS` and on its first tick | discrepancies |
+
 ### Plan §11 items not yet measured
 
-Outbox backlog and age, publisher failures, consumer lag, retries and DLQ count arrive with the
-outbox and consumers (M6-02 to M6-04) and their alert rules (M6-12). Rate-limit responses arrive
-with M6-06. Approval queue size and approval latency, policy evaluation latency by stage, and
+Rate-limit responses arrive with M6-06. Approval queue size and approval latency, policy evaluation latency by stage, and
 budget-busy conflict counts are not instrumented yet: they need either a gauge read from
 PostgreSQL or a timer inside a use case, neither of which this task added.
 
@@ -158,3 +169,54 @@ The live check of 2026-12-24 (deployment, M6-07) ran exactly this under its own 
 and ports and saw the worker → simulator trace with all four spans, the API spans, every
 counter above at the expected value for one approved purchase, and no `agp_`, `grt_`, `Bearer`
 or local password in the exported spans.
+
+## 6. Alert rules (M6-12)
+
+`infra/observability/alerts.yml`, loaded by Prometheus through `rule_files` in
+`prometheus.yml`. There is no Alertmanager locally, so no alert is sent anywhere. Firing alerts
+show at http://127.0.0.1:9390/alerts and `/api/v1/alerts`. Thresholds are operational signals,
+not performance targets (plan §11).
+
+| Alert | Expression | For | Severity | Source |
+| --- | --- | --- | --- | --- |
+| `AgentPayOutboxBacklogOldestAge` | `max(agentpay_outbox_oldest_unpublished_age_seconds) > 300` | 1m | warning | A20, ADR-141; 300 s = `reconcile.py` (g) default |
+| `AgentPayOutboxBacklogCount` | `max(agentpay_outbox_unpublished_events) > 1000` | 5m | warning | A20, ADR-141; 10 claim batches |
+| `AgentPayDeadLetteredEvents` | `sum by (consumer, reason) (increase(agentpay_dlq_events_total[1h])) > 0` | none | warning | ADR-142 |
+| `AgentPayExecutionsAwaitingReconciliation` | `max(agentpay_executions_awaiting_reconciliation) > 0` | 5m | critical | ADR-144 (5), ADR-150 |
+| `AgentPayReconciliationDiscrepancies` | `max by (check) (agentpay_reconciliation_discrepancies) > 0` | none | critical | ADR-146, G13 |
+
+The DLQ alert covers new dead letters from the last hour. The counter is per process, so this
+alert cannot show how many records sit in the DLQ topic. `scripts/replay_dlq.py list` shows that.
+
+### How each rule was proven to fire
+
+**Unit tests (all five).** `infra/observability/alerts.test.yml` feeds input series and checks
+that each rule fires on its condition, and does not fire before its threshold or its `for`
+duration. It also checks the labels and the rendered annotations. CI job "Alert rules" runs them:
+
+```sh
+cd infra/observability
+docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint promtool prom/prometheus:v2.54.1 check config prometheus.yml
+docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint promtool prom/prometheus:v2.54.1 test rules alerts.test.yml
+```
+
+**Live drills (two of five), 2026-12-24.** These ran on a separate Compose project
+(`agentpay-m615`) with the observability profile's Prometheus.
+
+- Discrepancy: as the local superuser,
+  `UPDATE agentpay.budget_buckets SET committed_minor = committed_minor - 1 WHERE committed_minor > 0`
+  on a throwaway volume, then `docker compose restart worker` (the janitor checks on its first
+  tick). The janitor logged `janitor.reconciliation_completed` with `counts.a = 1`, the gauge
+  showed `check="a"` = 1, and `AgentPayReconciliationDiscrepancies{check="a"}` was `firing` in
+  `/api/v1/alerts` 20 s later. `scripts/reconcile.py` then exited 1 and named the tenant and agent.
+- Backlog age: `docker compose stop redpanda` with 6 unpublished outbox rows. The publisher kept
+  refreshing the age gauge. The alert went `pending` at an age of 313 s and `firing` at 368 s.
+
+Not drilled live yet:
+- The backlog count: it needs more than 1000 rows.
+- The DLQ alert and the awaiting-reconciliation alert: this build does not export their
+  series. The execution worker exports neither `agentpay_dlq_events_total` nor
+  `agentpay_executions_awaiting_reconciliation` until the consumer (M6-05) and the
+  ADR-144 (5) gauge refresh are wired in.
+
+Repeat these drills when that lands.

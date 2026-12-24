@@ -1,0 +1,88 @@
+# AgentPay Gateway alert rules (task M6-12; docs/OBSERVABILITY.md §6). Loaded by the local
+# Prometheus (rule_files in prometheus.yml). There is no Alertmanager locally: firing alerts are
+# visible at http://127.0.0.1:9390/alerts and /api/v1/alerts only.
+#
+# Sources: ADR-033 / A20 and ADR-141 (outbox backlog gauges), ADR-142 (DLQ counter), ADR-144 (5)
+# and ADR-150 (reconciliation-required gauge), ADR-146 (discrepancy gauge); gap G13.
+#
+# Thresholds are operational signals, not performance targets (plan §11: no target before a
+# baseline). Each gauge is read with max() because every publisher, janitor or worker replica
+# reads the same PostgreSQL rows, so replicas report the same number.
+#
+# Check: promtool check rules alerts.yml; promtool test rules alerts.test.yml.
+
+groups:
+  - name: agentpay-delivery
+    rules:
+      - alert: AgentPayOutboxBacklogOldestAge
+        # 300 s is the same staleness bound as scripts/reconcile.py check (g) (ADR-146). A
+        # backlog is not an error (the publisher never gives up, ADR-141), but rows this old
+        # mean the broker or the publisher has been unavailable for minutes.
+        expr: max(agentpay_outbox_oldest_unpublished_age_seconds) > 300
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: Outbox events have waited more than 5 minutes to be published
+          description: >-
+            The oldest unpublished outbox row is {{ $value | humanizeDuration }} old. Check that
+            Redpanda is healthy and the outbox-publisher is running (docker compose ps,
+            docker compose logs outbox-publisher). Rows are kept in PostgreSQL and published once
+            the broker is back (A20); nothing is lost.
+
+      - alert: AgentPayOutboxBacklogCount
+        # 1000 rows is ten publisher claim batches (ADR-141 batch size 100). A sustained count
+        # this high means the publisher is not keeping up or not publishing at all.
+        expr: max(agentpay_outbox_unpublished_events) > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: More than 1000 outbox events are waiting to be published
+          description: >-
+            {{ $value }} outbox rows are unpublished. Check Redpanda and the outbox-publisher;
+            agentpay_outbox_publish_failures_total{cause} shows why deliveries fail.
+
+      - alert: AgentPayDeadLetteredEvents
+        # The counter is per process; increase() over one hour keeps the alert up for an hour
+        # after the last dead letter even across a consumer restart. The DLQ topic itself is
+        # the durable record (retention INBOX_RETENTION_DAYS); replay with scripts/replay_dlq.py.
+        expr: sum by (consumer, reason) (increase(agentpay_dlq_events_total[1h])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer {{ $labels.consumer }} sent events to the DLQ ({{ $labels.reason }})"
+          description: >-
+            Events were dead-lettered to agentpay.dlq.v1 in the last hour. Read them with
+            rpk topic consume agentpay.dlq.v1, fix the cause, then replay with
+            scripts/replay_dlq.py.
+
+  - name: agentpay-reconciliation
+    rules:
+      - alert: AgentPayExecutionsAwaitingReconciliation
+        # ADR-144 (5): an execution the simulator gave no definitive answer for keeps its budget
+        # HELD until an operator resolves it.
+        expr: max(agentpay_executions_awaiting_reconciliation) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value }} execution(s) need operator reconciliation"
+          description: >-
+            Executions are in RECONCILIATION_REQUIRED and keep their reservation HELD. List them
+            with scripts/reconcile.py (check f), then resolve each with
+            scripts/agentpay_admin.py resolve-execution EXECUTION_ID.
+
+      - alert: AgentPayReconciliationDiscrepancies
+        # ADR-146: any row found by an invariant check is a bug to investigate, never to
+        # auto-correct. The janitor refreshes the gauge every RECONCILIATION_INTERVAL_SECONDS,
+        # so there is no `for`: one run is the evidence.
+        expr: max by (check) (agentpay_reconciliation_discrepancies) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "Reconciliation check {{ $labels.check }} found {{ $value }} row(s)"
+          description: >-
+            An invariant check (DATA_MODEL §20.11) found rows that violate it. Run
+            scripts/reconcile.py for the (tenant_id, id) pairs. Do not correct data by hand
+            before the cause is known.

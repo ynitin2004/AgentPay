@@ -68,6 +68,8 @@ Start every investigation by getting the `correlation_id` and reading `audit_eve
 **Outbox backlog growing**
 1. `outbox_events` where `published_at IS NULL`: count, oldest `created_at`, `last_error`.
 2. Is Redpanda reachable from the publisher container? Is the publisher process running?
+   (`docker compose ps outbox-publisher redpanda`, `docker compose logs outbox-publisher`; the
+   `AgentPayOutboxBacklogOldestAge` / `...Count` alerts, docs/OBSERVABILITY.md §6.)
 3. If rows have high `attempt_count` and the same error, it is a poison event — fix the cause; do not delete the row.
 4. Business state is safe while the backlog exists; say so in the incident note.
 
@@ -97,7 +99,7 @@ Treat as a release blocker. Find the query that lacks tenant scope; add the nega
 
 | Command (planned) | Does |
 | --- | --- |
-| `make up` / `make down` | Start/stop PostgreSQL, Redis, Redpanda, API, workers, simulator. `up` runs the one-shot `migrate` service (`alembic upgrade head` as the migration role) after PostgreSQL is healthy and starts the API and both workers only once it exits 0 (ADR-148), so a fresh volume comes up migrated. If `migrate` fails, `up` fails: read `docker compose logs migrate` |
+| `make up` / `make down` | Start/stop PostgreSQL, Redis, Redpanda, API, workers (janitor, execution worker, outbox publisher), simulator. `up` runs the one-shot `migrate` service (`alembic upgrade head` as the migration role) after PostgreSQL is healthy and starts the API and the workers only once it exits 0 (ADR-148), so a fresh volume comes up migrated. If `migrate` fails, `up` fails: read `docker compose logs migrate`. A second one-shot, `redpanda-config`, turns broker topic auto-creation off (ADR-139) before the publisher and the execution worker start; both one-shots show `Exited (0)` in `docker compose ps -a`. Memory limits: 4.25 GiB running, 5 GiB with `make obs-up` (comment at the top of `compose.yaml`) |
 | `make migrate` | `alembic upgrade head` from the host (still works; `make up` already migrates) |
 | `make seed` | `scripts/seed_demo.py` — synthetic tenant, agent, policy, credential |
 | `make logs` | Follow structured logs |
