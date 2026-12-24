@@ -5,8 +5,11 @@ separate process (Compose service ``execution-worker``).
 Connects as ``agentpay_app`` and, every ``AGENTPAY_JANITOR_INTERVAL_SECONDS``, runs one
 idempotency purge pass and then one expiry pass over due open purchase requests and their
 holds. Each batch or request is its own short transaction and no network call happens inside
-one. SIGTERM and SIGINT stop the loop after the current batch or request. The expiry pass keeps
-its M3 log names (``reservation_janitor.pass_*``).
+one. From M6 each tick also runs the outbox and inbox retention (DATA_MODEL §20.10) and, every
+``AGENTPAY_RECONCILIATION_INTERVAL_SECONDS``, the reconciliation checks that set
+``agentpay_reconciliation_discrepancies{check}`` (ADR-146). SIGTERM and SIGINT stop the loop
+after the current batch or request. The expiry pass keeps its M3 log names
+(``reservation_janitor.pass_*``). The outbox publisher is ``apps/worker/publisher.py``.
 """
 
 from __future__ import annotations
@@ -17,11 +20,18 @@ import signal
 import threading
 import time
 from collections.abc import Callable
+from datetime import UTC, datetime
 from types import FrameType
+from typing import Final, Protocol
 
 from prometheus_client import CollectorRegistry
 from sqlalchemy.exc import DBAPIError
 
+from agentpay.application.check_reconciliation import (
+    DEFAULT_STALE,
+    CheckReconciliation,
+    ReconciliationReport,
+)
 from agentpay.application.dispatch_executions import (
     DispatchOutcome,
     DispatchPolicy,
@@ -31,6 +41,10 @@ from agentpay.application.expire_purchase_requests import (
     ExpiryResult,
     expire_purchase_requests,
 )
+from agentpay.application.purge_delivery_records import (
+    DeliveryPurgeResult,
+    purge_delivery_records,
+)
 from agentpay.application.purge_idempotency_records import (
     PurgeResult,
     purge_idempotency_records,
@@ -38,6 +52,7 @@ from agentpay.application.purge_idempotency_records import (
 from agentpay.execution.backoff import RetryPolicy
 from agentpay.execution.outcome import AnswerKind
 from agentpay.infrastructure.clock import SystemClock
+from agentpay.infrastructure.db.delivery_retention import SqlDeliveryRecordRetention
 from agentpay.infrastructure.db.engine import create_app_engine
 from agentpay.infrastructure.db.execution_dispatch import SqlExecutionDispatchStore
 from agentpay.infrastructure.db.idempotency_janitor import SqlExpiredIdempotencyRecords
@@ -45,6 +60,7 @@ from agentpay.infrastructure.db.observed_unit_of_work import (
     ObservedSqlUnitOfWork,
     business_metric_catalogue,
 )
+from agentpay.infrastructure.db.reconciliation import read_only_reconciliation
 from agentpay.infrastructure.db.reservation_janitor import SqlPurchaseRequestExpiryStore
 from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.infrastructure.settings import Settings
@@ -54,6 +70,7 @@ from agentpay.observability.logging import configure_logging
 from agentpay.observability.metrics import (
     BusinessMetrics,
     ExecutionWorkerMetrics,
+    ReconciliationDiscrepancyMetrics,
     ReconciliationRequiredMetrics,
     serve_metrics,
 )
@@ -75,21 +92,89 @@ ExpiryPass = Callable[[Callable[[], bool]], ExpiryResult]
 """One request expiry pass, given the stop check it consults between requests."""
 
 
+DeliveryPurgePass = Callable[[Callable[[], bool]], DeliveryPurgeResult]
+"""One outbox/inbox retention pass (DATA_MODEL §20.10), given the stop check."""
+
+ReconciliationPass = Callable[[], ReconciliationReport]
+"""One reconciliation run that also sets the discrepancy gauge (ADR-146)."""
+
+
 def run_janitor(
     purge: PurgePass,
     interval_seconds: float,
     stop: threading.Event,
     *,
     expire: ExpiryPass | None = None,
+    purge_delivery: DeliveryPurgePass | None = None,
+    reconcile: ReconciliationPass | None = None,
+    reconciliation_interval_seconds: float = 900,
+    monotonic: Callable[[], float] = time.monotonic,
 ) -> None:
-    """Run ticks until ``stop`` is set; each tick runs the purge, then the expiry.
+    """Run ticks until ``stop`` is set; each tick runs the purge, then the expiry, then (M6)
+    the outbox/inbox retention, and the reconciliation check when it is due.
 
-    A database error ends only that job's current pass: neither job is relied on for
-    correctness (API_SPEC §5.2; DATA_MODEL §17.8), so the next tick simply tries again, and a
-    failing purge never holds back budget release or the reverse. Any other exception is a bug
-    and ends the process.
+    A database error ends only that job's current pass: no job is relied on for correctness
+    (API_SPEC §5.2; DATA_MODEL §17.8, §20.10; reconciliation only reports), so the next tick
+    simply tries again, and a failing job never holds back another. The reconciliation runs on
+    the first tick and then on the first tick at least ``reconciliation_interval_seconds``
+    after the previous run started, so its period is that interval rounded up to a tick. Any
+    other exception is a bug and ends the process.
     """
+    next_reconciliation_at: float | None = None
     while not stop.is_set():
+        _janitor_tick(purge, stop, expire, purge_delivery)
+        if reconcile is not None and not stop.is_set():
+            now = monotonic()
+            if next_reconciliation_at is None or now >= next_reconciliation_at:
+                next_reconciliation_at = now + reconciliation_interval_seconds
+                _reconciliation_pass(reconcile)
+        stop.wait(interval_seconds)
+
+
+RECONCILIATION_SINCE: Final = datetime(1970, 1, 1, tzinfo=UTC)
+"""Query (b)'s cutoff for the periodic check: the ``scripts/reconcile.py`` default (ADR-155),
+so the gauge and the operator command count the same rows."""
+
+
+class DiscrepancyGauge(Protocol):
+    def set(self, check: str, count: int) -> None: ...
+
+
+def reconciliation_gauge_pass(
+    check: CheckReconciliation, gauge: DiscrepancyGauge
+) -> ReconciliationPass:
+    """One ADR-146 run with the command's defaults; sets the five invariant gauge values. The
+    reports (f) and (g) are logged with the counts, not exported (the gauge's label set is the
+    invariants only; the backlog gauges cover (g))."""
+
+    def run() -> ReconciliationReport:
+        report = check(since=RECONCILIATION_SINCE, stale=DEFAULT_STALE)
+        for name, count in report.invariant_counts().items():
+            gauge.set(name, count)
+        return report
+
+    return run
+
+
+def _reconciliation_pass(reconcile: ReconciliationPass) -> None:
+    try:
+        report = reconcile()
+    except DBAPIError:
+        logger.exception("janitor.reconciliation_failed")
+        return
+    logger.info(
+        "janitor.reconciliation_completed",
+        extra={"outcome": report.outcome.value, "counts": report.counts()},
+    )
+
+
+def _janitor_tick(
+    purge: PurgePass,
+    stop: threading.Event,
+    expire: ExpiryPass | None,
+    purge_delivery: DeliveryPurgePass | None,
+) -> None:
+    if not stop.is_set():
         try:
             purged = purge(stop.is_set)
         except DBAPIError:
@@ -120,7 +205,21 @@ def run_janitor(
                         "stopped_early": expired.stopped_early,
                     },
                 )
-        stop.wait(interval_seconds)
+        if purge_delivery is not None and not stop.is_set():
+            try:
+                delivered = purge_delivery(stop.is_set)
+            except DBAPIError:
+                logger.exception("delivery_retention.pass_failed")
+            else:
+                logger.info(
+                    "delivery_retention.pass_completed",
+                    extra={
+                        "outbox_deleted": delivered.outbox_deleted,
+                        "inbox_deleted": delivered.inbox_deleted,
+                        "batches": delivered.batches,
+                        "stopped_early": delivered.stopped_early,
+                    },
+                )
 
 
 def main() -> None:
@@ -138,6 +237,8 @@ def main() -> None:
     requests = SqlPurchaseRequestExpiryStore(
         engine, unit_of_work=lambda bound: ObservedSqlUnitOfWork(bound, business)
     )
+    delivery_records = SqlDeliveryRecordRetention(engine)
+    discrepancies = ReconciliationDiscrepancyMetrics(registry)
     _start_metrics(registry, settings, logger)
     clock = SystemClock()
     ids = UuidV7Generator()
@@ -163,9 +264,30 @@ def main() -> None:
             should_stop=should_stop,
         )
 
+    def purge_delivery(should_stop: Callable[[], bool]) -> DeliveryPurgeResult:
+        return purge_delivery_records(
+            delivery_records,
+            clock,
+            outbox_retention_days=settings.outbox_retention_days,
+            inbox_retention_days=settings.inbox_retention_days,
+            should_stop=should_stop,
+        )
+
+    reconcile = reconciliation_gauge_pass(
+        CheckReconciliation(lambda: read_only_reconciliation(engine), clock), discrepancies
+    )
+
     logger.info("janitor.started", extra={"interval_seconds": settings.janitor_interval_seconds})
     try:
-        run_janitor(purge, settings.janitor_interval_seconds, stop, expire=expire)
+        run_janitor(
+            purge,
+            settings.janitor_interval_seconds,
+            stop,
+            expire=expire,
+            purge_delivery=purge_delivery,
+            reconcile=reconcile,
+            reconciliation_interval_seconds=settings.reconciliation_interval_seconds,
+        )
     finally:
         engine.dispose()
         logger.info("janitor.stopped")

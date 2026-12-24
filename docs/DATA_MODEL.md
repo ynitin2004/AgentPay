@@ -4267,13 +4267,17 @@ DELETE FROM agentpay.outbox_events WHERE event_id IN (
   SELECT event_id FROM agentpay.outbox_events
    WHERE published_at IS NOT NULL AND published_at <= :now - make_interval(days => :outbox_days)
    ORDER BY event_id LIMIT 500 FOR UPDATE SKIP LOCKED);
+-- ADR-159: no row-locking clause (FOR UPDATE needs UPDATE privilege, which the app role does
+-- not hold on consumer_inbox; nothing ever updates an inbox row, so concurrent purges deleting
+-- the same row is harmless: the second waits, then deletes nothing).
 DELETE FROM agentpay.consumer_inbox WHERE (consumer_name, event_id) IN (
   SELECT consumer_name, event_id FROM agentpay.consumer_inbox
    WHERE processed_at <= :now - make_interval(days => :inbox_days)
-   ORDER BY consumer_name, event_id LIMIT 500 FOR UPDATE SKIP LOCKED);
+   ORDER BY consumer_name, event_id LIMIT 500);
 ```
 
-Repeated until a batch deletes fewer than 500, or the stop check fires. A crash mid-pass loses
+Repeated until a batch deletes fewer than 500, or the stop check fires. A purge that races
+another on the inbox may meet a short batch and end its pass early; the next pass continues. A crash mid-pass loses
 nothing (each batch commits alone; the next pass continues).
 
 ### 20.11 Reconciliation (g) and the operator command (ADR-146)
@@ -4307,7 +4311,10 @@ database error prints its class only, on stderr, and exits 2.
 ### 20.12 Lock order from M6 (extends §19.17)
 
 `consumer_inbox` takes position 5a (after `idempotency_records`, before `purchase_requests`): it is
-locked only by its own unique insert and is always the first row of a consumer transaction.
+locked only by its own unique insert and is always the first row of a consumer transaction. The
+retention purge's `DELETE` (§20.10, ADR-159) also locks the rows it deletes, which are at least
+`INBOX_RETENTION_DAYS` old, for one short batch transaction; it locks nothing else, so a
+consumer insert of the same key at worst waits for that batch, then conflicts or inserts.
 `outbox_events` rows are fresh inserts in business transactions (never waited on there) and are
 locked only by the publisher's P1 (`SKIP LOCKED`) and the purge (`SKIP LOCKED`), which lock
 nothing else.
