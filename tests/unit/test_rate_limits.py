@@ -9,6 +9,8 @@ fail-closed rule with a counter that reports the limiter unavailable. Real Redis
 from __future__ import annotations
 
 import logging
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -404,6 +406,130 @@ def test_an_answer_slower_than_the_timeout_is_unavailable() -> None:
     assert _redis_counter(client).increment("read", "agent", AGENT) is None
     client.delay = 0.19
     assert _redis_counter(client).increment("read", "agent", AGENT) == WindowCount(1, 40)
+
+
+# ---- the deadline covers time the socket timeouts do not (M6 drill D-1) ---------------------
+
+TIMEOUT = 0.2
+MARGIN = 0.3
+"""Scheduling slack on a loaded CI runner; the stuck call below lasts 2 s, ten times more."""
+STUCK_SECONDS = 2.0
+
+
+class StuckRedis:
+    """A client whose transaction blocks, as ``getaddrinfo`` did for about 3.8 s while
+    Docker DNS had dropped the ``redis`` name: no socket timeout applies to it."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.started = 0
+        self._lock = threading.Lock()
+
+    def pipeline(self, transaction: bool = True) -> StuckPipeline:
+        return StuckPipeline(self)
+
+
+class StuckPipeline:
+    def __init__(self, client: StuckRedis) -> None:
+        self._client = client
+
+    def incr(self, key: str) -> None:
+        return None
+
+    def expire(self, key: str, seconds: int, nx: bool = False) -> None:
+        return None
+
+    def execute(self) -> list[Any]:
+        with self._client._lock:
+            self._client.started += 1
+        self._client.release.wait(STUCK_SECONDS)
+        return [1, True]
+
+
+def _stuck_counter(client: StuckRedis, max_in_flight: int = 4) -> RedisWindowCounter:
+    return RedisWindowCounter(
+        client,  # type: ignore[arg-type]
+        TIMEOUT,
+        Clock(T0),
+        max_in_flight=max_in_flight,
+    )
+
+
+def _timed(call: Callable[[], Any]) -> tuple[Any, float]:
+    started = time.monotonic()
+    result = call()
+    return result, time.monotonic() - started
+
+
+def test_a_redis_step_stuck_outside_the_socket_timeouts_is_unavailable_within_the_bound() -> None:
+    client = StuckRedis()
+    try:
+        counted, elapsed = _timed(lambda: _stuck_counter(client).increment("read", "agent", AGENT))
+        assert counted is None
+        assert elapsed < TIMEOUT + MARGIN
+        assert client.started == 1
+    finally:
+        client.release.set()
+
+
+def test_a_stuck_redis_fails_closed_and_open_within_the_bound_with_the_unavailable_metric() -> None:
+    client = StuckRedis()
+    limiter_metrics, registry = metrics()
+    limiter = RateLimiter(_stuck_counter(client), limiter_metrics)
+    try:
+        started = time.monotonic()
+        with pytest.raises(ProblemError) as refused:
+            limiter.check("POST", "/v1/tenants", human(), ORIGIN)
+        assert time.monotonic() - started < TIMEOUT + MARGIN
+        body, headers = _problem(refused)
+        assert body["status"] == 503
+        assert body["code"] == "rate_limit_unavailable"
+        assert headers["Retry-After"] == "1"
+        started = time.monotonic()
+        with pytest.raises(ProblemError):
+            limiter.check("POST", "/v1/agents", human(), ORIGIN)
+        assert time.monotonic() - started < TIMEOUT + MARGIN
+        _, elapsed = _timed(lambda: limiter.check("GET", "/v1/approvals", human(), ORIGIN))
+        assert elapsed < TIMEOUT + MARGIN
+        assert unavailable(registry, "authority_grant", "refused") == 2.0
+        assert unavailable(registry, "read", "allowed") == 1.0
+    finally:
+        client.release.set()
+
+
+def test_stuck_calls_hold_at_most_max_in_flight_threads_and_the_rest_do_not_wait() -> None:
+    client = StuckRedis()
+    before = set(threading.enumerate())
+    counter = _stuck_counter(client, max_in_flight=2)
+    try:
+        for _ in range(2):
+            counted, elapsed = _timed(lambda: counter.increment("read", "agent", AGENT))
+            assert counted is None
+            assert elapsed < TIMEOUT + MARGIN
+        for _ in range(20):
+            counted, elapsed = _timed(lambda: counter.increment("read", "agent", AGENT))
+            assert counted is None
+            assert elapsed < TIMEOUT / 2
+        assert client.started == 2
+        # Other tests' counters may still have stuck workers of their own: count new ones.
+        workers = set(threading.enumerate()) - before
+        assert len([t for t in workers if t.name.startswith("agentpay-rate-limit")]) <= 2
+    finally:
+        client.release.set()
+    # Once the stuck calls finish their workers are free again, so Redis answering is seen
+    # on the next call (API_SPEC §18.5: limiting resumes).
+    deadline = time.monotonic() + STUCK_SECONDS
+    while time.monotonic() < deadline:
+        if counter.increment("read", "agent", AGENT) == WindowCount(1, 40):
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("the workers were not freed after the stuck calls finished")
+
+
+def test_max_in_flight_must_be_positive() -> None:
+    with pytest.raises(ValueError):
+        _stuck_counter(StuckRedis(), max_in_flight=0)
 
 
 # ---- backends by environment (API_SPEC §18.6, F-110) ----------------------------------------
