@@ -55,6 +55,7 @@ from agentpay.application.repositories import (
     IdempotencyRecordRow,
     LockedGrant,
     LockedPurchaseRequest,
+    OutboxEventRow,
     PolicyLimitRow,
     PolicyVersionRow,
     PurchaseRequestRow,
@@ -90,6 +91,7 @@ from agentpay.infrastructure.db.tables import (
     execution_attempts,
     human_principals,
     idempotency_records,
+    outbox_events,
     policy_limits,
     policy_versions,
     purchase_requests,
@@ -99,6 +101,7 @@ from agentpay.infrastructure.db.tables import (
     tenant_memberships,
     tenants,
 )
+from agentpay.observability.tracing import outgoing_trace_headers
 
 logger = logging.getLogger(__name__)
 
@@ -2266,6 +2269,93 @@ class SqlExecutionAttemptRepository:
             if row.last_error_code is None
             else AttemptErrorCode(row.last_error_code),
         )
+
+    # M6-02c (DATA_MODEL §20.9; ADR-144)
+    def get_for_operator(self, execution_id: uuid.UUID) -> ExecutionRow | None:
+        # Primary key only, any tenant: the platform operator's command (§20.9 step 1).
+        row = (
+            self._connection.execute(sa.select(execution_attempts).where(_ea.id == execution_id))
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _execution_row(row)
+
+    def resolve_reconciliation(
+        self,
+        tenant_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        *,
+        now: datetime,
+        to_status: ExecutionStatus,
+        failure_code: FailureCode | None,
+        simulator_reference: str | None,
+        result_recorded_at: datetime | None,
+    ) -> SettledExecution | None:
+        if to_status not in (ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED):
+            raise ValueError("a resolution ends in SUCCEEDED or FAILED")
+        # Only the columns §20.9 step 6 names: forbid_execution_reopen's exit refuses a change
+        # to attempt_count, next_attempt_at, the lease, outcome_uncertain or last_error_code.
+        row = self._connection.execute(
+            sa.update(execution_attempts)
+            .where(
+                _ea.tenant_id == tenant_id,
+                _ea.id == execution_id,
+                _ea.status == ExecutionStatus.RECONCILIATION_REQUIRED.value,
+            )
+            .values(
+                status=to_status.value,
+                failure_code=None if failure_code is None else failure_code.value,
+                simulator_reference=simulator_reference,
+                result_recorded_at=result_recorded_at,
+                completed_at=now,
+                updated_at=sa.func.greatest(_ea.updated_at, sa.literal(now, _ea.updated_at.type)),
+            )
+            .returning(_ea.id, _ea.grant_id, _ea.status, _ea.attempt_count, _ea.last_error_code)
+        ).one_or_none()
+        if row is None:
+            return None
+        return SettledExecution(
+            id=row.id,
+            grant_id=row.grant_id,
+            status=ExecutionStatus(row.status),
+            attempt_count=row.attempt_count,
+            last_error_code=None
+            if row.last_error_code is None
+            else AttemptErrorCode(row.last_error_code),
+        )
+
+
+class SqlOutboxEventRepository:
+    """Implements ``agentpay.application.repositories.OutboxEventRepository`` (DATA_MODEL
+    §20.5). Insert only from a business transaction; the publisher and the purge have their own
+    stores (M6-03). ``forbid_outbox_rewrite`` and the table's ``CHECK``s refuse a row that is not
+    born unpublished or carries a secret-shaped value; the violation propagates."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, event: OutboxEventRow) -> None:
+        self._connection.execute(
+            sa.insert(outbox_events).values(
+                event_id=event.event_id,
+                tenant_id=event.tenant_id,
+                aggregate_type=event.aggregate_type.value,
+                aggregate_id=event.aggregate_id,
+                event_type=event.event_type.value,
+                schema_version=event.schema_version,
+                topic=event.topic.value,
+                correlation_id=event.correlation_id,
+                trace_context=event.trace_context,
+                payload=dict(event.payload),
+                created_at=event.created_at,
+                next_attempt_at=event.next_attempt_at,
+                attempt_count=event.attempt_count,
+            )
+        )
+
+    def current_trace_context(self) -> str | None:
+        # Empty when tracing is off (the no-op provider records nothing to propagate).
+        return outgoing_trace_headers().get("traceparent")
 
 
 class SqlAuditEventRepository:

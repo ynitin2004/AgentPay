@@ -4092,9 +4092,14 @@ listed above, so adding a member, optional or not, needs a new `schema_version` 
 
 ### 20.5 Outbox writes per use case (M6-02)
 
-Inserted by `application/outbox.py` `record_event(uow, event)` (the builder output plus
-`event_id`, `correlation_id`, `trace_context`, `created_at = next_attempt_at = now`,
-`attempt_count = 0`). The step column names where the insert goes, beside the audit row.
+Inserted by `application/outbox.py` `record_event(uow, draft, *, event_id, now,
+correlation_id)` (the builder output plus `event_id`, `correlation_id`, `trace_context`,
+`created_at = next_attempt_at = now`, `attempt_count = 0`). The draft is re-checked as an
+`Envelope` before the insert (`InvalidEnvelope` otherwise). `trace_context` is
+`uow.outbox_events.current_trace_context()`, which the infrastructure answers from the current
+OpenTelemetry span (the application layer may not import OpenTelemetry); a value that is not a
+valid W3C version-00 `traceparent` (including all-zero IDs) is stored as `NULL` rather than
+failing the transaction. The step column names where the insert goes, beside the audit row.
 
 | Use case (file) | Outcome that writes | Event | Step |
 | --- | --- | --- | --- |
@@ -4240,8 +4245,10 @@ EXECUTION_ID [--send-if-unknown]` as `agentpay_app`, with `SIMULATOR_BASE_URL`,
 Lock order = TX-B (§20.12). Crash between step 2/3 and step 8 → nothing in the core changed; the
 simulator record (if step 3 sent) is now definitive, so a re-run takes step 2's path. Two
 resolvers: the second blocks at step 4, then step 6 matches 0 rows. Repository methods needed
-(added by M6-02c): `ExecutionAttemptRepository.get_for_operator(execution_id)` and
-`.resolve_reconciliation(...)`. Gauge: the execution worker sets
+(added by M6-02c): `ExecutionAttemptRepository.get_for_operator(execution_id) -> ExecutionRow |
+None` (step 1, any tenant) and `.resolve_reconciliation(tenant_id, execution_id, *, now,
+to_status, failure_code, simulator_reference, result_recorded_at) -> SettledExecution | None`
+(step 6; `None` is the 0-row case; `ValueError` unless `to_status` is `SUCCEEDED` or `FAILED`). Gauge: the execution worker sets
 `agentpay_executions_awaiting_reconciliation` (ADR-150) from `SELECT count(*) FROM
 agentpay.execution_attempts WHERE status = 'RECONCILIATION_REQUIRED'` (over the §20.3 partial
 index) at most every 30 s.
