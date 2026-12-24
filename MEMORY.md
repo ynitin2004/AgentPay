@@ -57,6 +57,11 @@ Date every environment fact. Delete entries that stop being true; do not append 
   worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB: about 4 GiB in total (M5).
 - Host ports, all on 127.0.0.1: **API 8080**, Postgres 5432, **Redis 6380**, Redpanda 9092,
   **merchant simulator 8090** (`SIMULATOR_PUBLISHED_PORT` overrides).
+- `make up` migrates (ADR-148, 2026-12-24): a one-shot `migrate` service runs
+  `alembic upgrade head` as `agentpay_migrator`; `api`, `worker`, `execution-worker` wait for it to
+  exit 0. In `docker compose ps -a` it shows `Exited (0)`, which is expected. The simulator still
+  migrates its own schema in its own command. Checked on a fresh volume (project `agentpay-m600a`):
+  no `42P01`, `/readyz` 200.
 - A Postgres volume created before M5 never ran the simulator's init script (its own database in
   the same Postgres, ADR-116, ADR-131): run `make bootstrap-simulator` once (idempotent; restarts the
   simulator).

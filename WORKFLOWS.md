@@ -86,8 +86,8 @@ Treat as a release blocker. Find the query that lacks tenant scope; add the nega
 
 | Command (planned) | Does |
 | --- | --- |
-| `make up` / `make down` | Start/stop PostgreSQL, Redis, Redpanda, API, workers, simulator |
-| `make migrate` | `alembic upgrade head` |
+| `make up` / `make down` | Start/stop PostgreSQL, Redis, Redpanda, API, workers, simulator. `up` runs the one-shot `migrate` service (`alembic upgrade head` as the migration role) after PostgreSQL is healthy and starts the API and both workers only once it exits 0 (ADR-148), so a fresh volume comes up migrated. If `migrate` fails, `up` fails: read `docker compose logs migrate` |
+| `make migrate` | `alembic upgrade head` from the host (still works; `make up` already migrates) |
 | `make seed` | `scripts/seed_demo.py` — synthetic tenant, agent, policy, credential |
 | `make logs` | Follow structured logs |
 | `make demo` | One synthetic purchase end to end against the running stack (`make up` first): create, approve, issue a grant, execute, poll until `SUCCEEDED`, then check the simulator recorded exactly one effect. Recreates the API with local human tokens (`infra/compose.demo.yaml`), migrates, and creates a new synthetic tenant each run; prints no secrets. The M8 LLM agent demo is separate |
