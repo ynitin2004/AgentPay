@@ -1,6 +1,6 @@
 """The SQLAlchemy tables name the same tables, columns, constraints, and indexes as the M1
-identity migration, the M2 migration (f4472ce48603), the M3 migration (f86fd9327d90) and the
-M4 migration (69a91957fb9a), without a database.
+identity migration, the M2 migration (f4472ce48603), the M3 migration (f86fd9327d90), the
+M4 migration (69a91957fb9a) and the M5 migration (3ce4f2d51d45), without a database.
 
 This is the fast drift check. The authoritative one builds a database from the metadata and
 compares its catalog with the migrated database
@@ -53,6 +53,11 @@ M4 = MIGRATION.with_name("20261218_69a91957fb9a_m4_approvals.py")
 M4_TABLE_DDL = ("APPROVALS",)
 # The M4 statements that change tables created earlier (DATA_MODEL §18.3).
 M4_ALTERATIONS = ("MEMBERSHIP_KEY", "REQUEST_EXPIRES_AT", "REQUEST_CHECKS", "IDEMPOTENCY_CHANGES")
+M5 = MIGRATION.with_name("20261224_3ce4f2d51d45_m5_grants_executions.py")
+M5_TABLE_DDL = ("AUTHORIZATION_GRANTS", "EXECUTION_ATTEMPTS")
+# The one M5 statement that adds a constraint name to a table created earlier (DATA_MODEL
+# §19.3); every other M5 change to an earlier table drops and re-adds under the same name.
+M5_ALTERATIONS = ("REQUEST_CHANGES",)
 
 _CREATE_TABLE = re.compile(r"CREATE TABLE agentpay\.(\w+) \(")
 _COLUMN = re.compile(
@@ -107,10 +112,17 @@ def m4() -> ModuleType:
     return _load("m4_approvals_migration", M4)
 
 
-def _m4_alterations(m4: ModuleType) -> list[tuple[str, str]]:
-    """(table, statement) for each M4 ALTER TABLE on a table created earlier."""
+@pytest.fixture(scope="module")
+def m5() -> ModuleType:
+    return _load("m5_grants_executions_migration", M5)
+
+
+def _m4_alterations(
+    m4: ModuleType, names: tuple[str, ...] = M4_ALTERATIONS
+) -> list[tuple[str, str]]:
+    """(table, statement) for each ALTER TABLE ``names`` of ``m4`` on a table created earlier."""
     altered = []
-    for name in M4_ALTERATIONS:
+    for name in names:
         statement = getattr(m4, name)
         match = _ALTERED_TABLE.search(statement)
         assert match is not None, name
@@ -133,13 +145,14 @@ def _migration_tables(migration: ModuleType) -> dict[str, str]:
 
 
 def _all_tables(
-    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType
+    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType, m5: ModuleType
 ) -> dict[str, str]:
     return (
         _migration_tables(migration)
         | _tables_in(m2, M2_TABLE_DDL)
         | _tables_in(m3, M3_TABLE_DDL)
         | _tables_in(m4, M4_TABLE_DDL)
+        | _tables_in(m5, M5_TABLE_DDL)
     )
 
 
@@ -159,17 +172,17 @@ def _type_name(column: sa.Column[Any]) -> str:
 
 
 def test_the_metadata_has_exactly_the_migrations_tables(
-    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType
+    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType, m5: ModuleType
 ) -> None:
     assert set(tables.metadata.tables) == {
-        f"agentpay.{name}" for name in _all_tables(migration, m2, m3, m4)
+        f"agentpay.{name}" for name in _all_tables(migration, m2, m3, m4, m5)
     }
 
 
 def test_columns_types_and_nullability_match(
-    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType
+    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType, m5: ModuleType
 ) -> None:
-    for name, ddl in _all_tables(migration, m2, m3, m4).items():
+    for name, ddl in _all_tables(migration, m2, m3, m4, m5).items():
         expected = [(c, t, n == "NULL") for c, t, n in _COLUMN.findall(ddl)]
         # M4 appends nullable columns and drops one NOT NULL on earlier tables.
         for table_name, statement in _m4_alterations(m4):
@@ -189,14 +202,16 @@ def test_constraint_names_match(
     m2: ModuleType,
     m3: ModuleType,
     m4: ModuleType,
+    m5: ModuleType,
 ) -> None:
-    for name, ddl in _all_tables(migration, m2, m3, m4).items():
+    alterations = _m4_alterations(m4) + _m4_alterations(m5, M5_ALTERATIONS)
+    for name, ddl in _all_tables(migration, m2, m3, m4, m5).items():
         table = tables.metadata.tables[f"agentpay.{name}"]
         actual = {str(c.name) for c in table.constraints}
         expected = set(_CONSTRAINT.findall(ddl))
         expected |= {constraint for t, constraint, _ in path_and_reason.ADDED if t == name}
         expected |= {constraint for t, constraint in _later_added_constraints(m2, m3) if t == name}
-        for table_name, statement in _m4_alterations(m4):
+        for table_name, statement in alterations:
             if table_name == name:
                 expected -= set(_DROP_CONSTRAINT_CLAUSE.findall(statement))
                 expected |= set(_ADD_CONSTRAINT_CLAUSE.findall(statement))
@@ -204,9 +219,18 @@ def test_constraint_names_match(
 
 
 def test_index_names_match(
-    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType
+    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType, m5: ModuleType
 ) -> None:
-    statements = "\n".join((*migration.INDEXES, *m2.INDEXES, *m3.INDEXES, *m4.REQUEST_INDEXES))
+    statements = "\n".join(
+        (
+            *migration.INDEXES,
+            *m2.INDEXES,
+            *m3.INDEXES,
+            *m4.REQUEST_INDEXES,
+            m5.OPEN_EXPIRY_INDEX_M5,
+            m5.EXECUTION_DISPATCH_INDEX,
+        )
+    )
     expected = {(index, table) for index, table in _INDEX.findall(statements)}
     actual = {
         (str(index.name), table.name)
@@ -273,6 +297,7 @@ def test_the_metadata_checks_are_the_latest_definitions(
     m2: ModuleType,
     m3: ModuleType,
     m4: ModuleType,
+    m5: ModuleType,
 ) -> None:
     checks = _check_texts()
     latest = {constraint: after for _t, constraint, _b, after in hardening.CHANGES}
@@ -287,6 +312,17 @@ def test_the_metadata_checks_are_the_latest_definitions(
     latest["purchase_requests_status_valid"] = m4.STATUS_AFTER
     latest["idempotency_records_operation_valid"] = m4.OPERATION_AFTER
     latest["idempotency_records_response_status_valid"] = m4.RESPONSE_STATUS_AFTER
+    # M5 (DATA_MODEL §19.3) replaces those three, the scopes list, the idempotency principal
+    # shape and key format, the decision/status rule, and every agp_ backstop (grt_ added).
+    latest["purchase_requests_status_valid"] = m5.STATUS_M5
+    latest["purchase_requests_decision_status"] = m5.DECISION_STATUS_M5
+    latest["agent_credentials_scopes_valid"] = m5.SCOPES_M5
+    latest["idempotency_records_operation_valid"] = m5.OPERATION_M5
+    latest["idempotency_records_principal_shape"] = m5.PRINCIPAL_SHAPE_M5
+    latest["idempotency_records_response_status_valid"] = m5.RESPONSE_STATUS_M5
+    latest["idempotency_records_key_format"] = m5.KEY_FORMAT_M5
+    for _table, backstops in m5.BACKSTOPS:
+        latest |= {constraint: after for constraint, _before, after in backstops}
     for constraint, definition in latest.items():
         assert checks[constraint] == definition, constraint
     assert "purchase_requests_decision_status_m2" not in checks
@@ -296,7 +332,6 @@ def test_the_m4_revision_restores_the_m2_definitions_and_follows_m3(
     m2: ModuleType, m3: ModuleType, m4: ModuleType
 ) -> None:
     assert m4.down_revision == m3.revision
-    assert m4.revision == EXPECTED_SCHEMA_REVISION
 
     def squeezed(text: str) -> str:
         return "".join(text.split())
@@ -316,17 +351,62 @@ def test_the_m4_revision_restores_the_m2_definitions_and_follows_m3(
         assert squeezed(f"CONSTRAINT {constraint} CHECK ({before})") in squeezed(
             m4.REQUEST_RESTORE + m4.IDEMPOTENCY_RESTORE
         ), constraint
-    assert tables.PURCHASE_STATUSES == ("DENIED", "PENDING_APPROVAL", "APPROVED", "EXPIRED")
-    status_after = "status IN (" + ", ".join(f"'{s}'" for s in tables.PURCHASE_STATUSES) + ")"
-    assert status_after == m4.STATUS_AFTER
-    operations = ", ".join(f"'{op}'" for op in tables.IDEMPOTENCY_OPERATIONS)
-    assert f"operation IN ({operations})" == m4.OPERATION_AFTER
     # The approve-time catalogue: the purchase catalogue with AGENT_REVOKED after
     # AGENT_SUSPENDED (OQ-M4-9), as the approvals CHECK lists it.
     approval_codes = tables.APPROVAL_REASON_CODES
     assert approval_codes == ("AGENT_SUSPENDED", "AGENT_REVOKED", *tables.PURCHASE_REASON_CODES[1:])
     listed = m4.APPROVALS.split("revalidation_reason_codes <@ ARRAY[", 1)[1].split("]", 1)[0]
     assert tuple(re.findall(r"'(\w+)'", listed)) == tables.APPROVAL_REASON_CODES
+
+
+def test_the_m5_revision_restores_the_earlier_definitions_and_follows_m4(
+    hardening: ModuleType,
+    path_and_reason: ModuleType,
+    m2: ModuleType,
+    m4: ModuleType,
+    m5: ModuleType,
+) -> None:
+    assert m5.down_revision == m4.revision
+    assert m5.revision == EXPECTED_SCHEMA_REVISION
+
+    def squeezed(text: str) -> str:
+        return "".join(text.split())
+
+    # The downgrade restores what the revisions before it defined, verbatim.
+    assert m5.STATUS_M4 == m4.STATUS_AFTER
+    assert m5.OPERATION_M4 == m4.OPERATION_AFTER
+    assert m5.RESPONSE_STATUS_M4 == m4.RESPONSE_STATUS_AFTER
+    assert squeezed(m5.DECISION_STATUS_M4) in squeezed(m4.REQUEST_CHECKS)
+    assert squeezed(m5.PRINCIPAL_SHAPE_M4) in squeezed(m4.IDEMPOTENCY_CHANGES)
+    assert squeezed(f"idempotency_records_key_format CHECK ({m5.KEY_FORMAT_M4})") in squeezed(
+        m2.IDEMPOTENCY_RECORDS
+    )
+    scopes = {constraint: after for _t, constraint, _b, after in path_and_reason.CHANGES}
+    assert scopes["agent_credentials_scopes_valid"] == m5.SCOPES_M4
+    assert squeezed(m5.OPEN_EXPIRY_INDEX_M4) == squeezed(m4.REQUEST_INDEXES[1])
+    previous = {constraint: after for _t, constraint, _b, after in hardening.CHANGES}
+    previous |= {constraint: definition for _t, constraint, definition in path_and_reason.ADDED}
+    previous |= {constraint: m2.NAME_CHECK for _t, constraint in m2.NAME_CHECKS}
+    created = squeezed(m2.PURCHASE_REQUESTS + m4.APPROVALS)
+    for _table, backstops in m5.BACKSTOPS:
+        for constraint, before, after in backstops:
+            if constraint in previous:
+                assert before == previous[constraint], constraint
+            else:
+                assert squeezed(f"{constraint} CHECK ({before})") in created, constraint
+            # The upgrade only adds grt_ refusals to the M4 rule.
+            assert "grt_" not in before, constraint
+            assert after.startswith(before.rstrip(")")), constraint
+            assert after.count("grt_") == before.count("agp_") == 1, constraint
+    # Every CHECK that refused agp_ before M5 now refuses grt_ too (ADR-120).
+    for constraint, definition in _check_texts().items():
+        if "agp_" in definition:
+            assert definition.count("grt_") == definition.count("agp_"), constraint
+    # The metadata constants are the M5 lists.
+    status = "status IN (" + ", ".join(f"'{s}'" for s in tables.PURCHASE_STATUSES) + ")"
+    assert status == m5.STATUS_M5
+    operations = ", ".join(f"'{op}'" for op in tables.IDEMPOTENCY_OPERATIONS)
+    assert f"operation IN ({operations})" == m5.OPERATION_M5
 
 
 def test_the_m3_revision_restores_the_m2_definitions_and_follows_m2(

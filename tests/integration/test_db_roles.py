@@ -187,7 +187,9 @@ def test_application_role_may_delete_from_idempotency_records_and_no_other_schem
         (APP_ROLE, SCHEMA),
     ).fetchall()
 
-    assert len(rows) >= 15  # approvals from 69a91957fb9a (DATA_MODEL §18.5) included
+    # approvals (69a91957fb9a, DATA_MODEL §18.5), authorization_grants and execution_attempts
+    # (3ce4f2d51d45, §19.5) included.
+    assert len(rows) >= 17
     assert {str(name) for name, deletable in rows if deletable} == {"idempotency_records"}
 
 
@@ -216,6 +218,40 @@ def test_application_role_updates_requests_only_through_status_and_never_approva
         )
     }
     assert columns == {("purchase_requests", "status"), ("purchase_requests", "updated_at")}
+
+
+def test_application_role_updates_grants_and_executions_only_through_state_columns(
+    migrator: psycopg.Connection,
+) -> None:
+    # DATA_MODEL §19.5 (M5-03, extending M4-03): column UPDATE grants only, no DELETE; the
+    # binding, expires_at, created_at and keys stay immutable to the application.
+    columns = {
+        (str(table), str(column))
+        for table, column in migrator.execute(
+            "SELECT c.relname, a.attname FROM pg_catalog.pg_attribute a"
+            " JOIN pg_catalog.pg_class c ON c.oid = a.attrelid"
+            " WHERE c.oid IN ('agentpay.authorization_grants'::regclass,"
+            " 'agentpay.execution_attempts'::regclass) AND a.attnum > 0 AND NOT a.attisdropped"
+            " AND has_column_privilege(%s, a.attrelid, a.attnum, 'UPDATE')",
+            (APP_ROLE,),
+        )
+    }
+    assert columns == {
+        ("authorization_grants", c)
+        for c in ("grant_hash", "hash_key_id", "status", "claimed_at", "closed_at", "updated_at")
+    } | {
+        ("execution_attempts", c)
+        for c in ("status", "attempt_count", "next_attempt_at", "lease_expires_at",
+                  "outcome_uncertain", "last_error_code", "failure_code", "simulator_reference",
+                  "result_recorded_at", "updated_at", "completed_at")
+    }  # fmt: skip
+    for table in ("authorization_grants", "execution_attempts"):
+        row = migrator.execute(
+            "SELECT has_table_privilege(%(r)s, %(t)s, 'DELETE'),"
+            " has_table_privilege(%(r)s, %(t)s, 'UPDATE')",
+            {"r": APP_ROLE, "t": f"{SCHEMA}.{table}"},
+        ).fetchone()
+        assert row == (False, False), table
 
 
 # ---- application role on a migrator-owned table ----------------------------------------------

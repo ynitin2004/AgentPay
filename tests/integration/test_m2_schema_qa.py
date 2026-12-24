@@ -402,7 +402,8 @@ def test_no_post_creation_status_can_be_stored(world: World, status: str, decisi
     assert _constraint(caught) == "purchase_requests_created_status"
 
 
-def test_the_status_check_lists_exactly_the_m4_states(migrator: psycopg.Connection) -> None:
+def test_the_status_check_lists_exactly_the_plan_states(migrator: psycopg.Connection) -> None:
+    # The M4 list of four became all nine plan §6 states in 3ce4f2d51d45 (DATA_MODEL §19.3).
     (definition,) = migrator.execute(
         "SELECT pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint"
         " WHERE conname = 'purchase_requests_status_valid'"
@@ -412,6 +413,11 @@ def test_the_status_check_lists_exactly_the_m4_states(migrator: psycopg.Connecti
         "PENDING_APPROVAL",
         "APPROVED",
         "EXPIRED",
+        "AUTHORIZED",
+        "EXECUTING",
+        "SUCCEEDED",
+        "FAILED",
+        "CANCELLED",
     }
 
 
