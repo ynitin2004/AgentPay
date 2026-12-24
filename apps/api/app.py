@@ -6,6 +6,7 @@ entrypoint (ADR-049, contract 7). It builds the adapters and injects them into t
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Sequence
 
 from fastapi import FastAPI
@@ -55,6 +56,7 @@ from agentpay.identity.scopes import Scope
 from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.infrastructure.random_secrets import TokenSecretGenerator
+from agentpay.infrastructure.rate_limit import rate_limit_counter_from_settings
 from agentpay.infrastructure.readiness import (
     ReadinessCheck,
     ReadinessReport,
@@ -62,7 +64,12 @@ from agentpay.infrastructure.readiness import (
     dependency_readiness_checks,
 )
 from agentpay.infrastructure.settings import DEFAULT_RESERVATION_TTL_SECONDS, Settings
-from agentpay.observability.metrics import AuthenticationMetrics, HttpMetrics, render_metrics
+from agentpay.observability.metrics import (
+    AuthenticationMetrics,
+    HttpMetrics,
+    RateLimitMetrics,
+    render_metrics,
+)
 from agentpay.observability.tracing import HttpServerTracing
 from apps.api.auth import AgentAuthentication, AgentAuthServices, HumanAccess, ReaderAccess
 from apps.api.errors import install_error_handlers
@@ -70,6 +77,12 @@ from apps.api.grant_schemas import render_execution
 from apps.api.health import ReadinessProbe, health_router, metrics_router
 from apps.api.middleware import RequestContextMiddleware
 from apps.api.purchase_schemas import render_purchase_request
+from apps.api.rate_limits import (
+    PRINCIPAL_TYPES,
+    RateLimitClass,
+    RateLimiter,
+    check_route_classes,
+)
 from apps.api.request_size import RequestBodyLimitMiddleware
 from apps.api.routers.agents import agents_router
 from apps.api.routers.approvals import approvals_router
@@ -237,6 +250,20 @@ def grant_services(
     )
 
 
+def rate_limit_metrics(metrics: AuthenticationMetrics) -> RateLimitMetrics:
+    """The two ADR-145 counters on the process registry, with the closed label sets."""
+    return RateLimitMetrics(
+        metrics.registry, [limit_class.value for limit_class in RateLimitClass], PRINCIPAL_TYPES
+    )
+
+
+def rate_limiter(settings: Settings, metrics: AuthenticationMetrics) -> RateLimiter:
+    """The ADR-145 limiter with the configured backend (``disabled`` gives a limiter that
+    skips step 3a). A hosted environment with any backend but ``redis`` raises
+    ``RateLimitConfigurationError`` (F-110)."""
+    return RateLimiter(rate_limit_counter_from_settings(settings), rate_limit_metrics(metrics))
+
+
 def create_app(
     settings: Settings,
     readiness_checks: Sequence[ReadinessCheck] | None = None,
@@ -246,12 +273,17 @@ def create_app(
     purchases: PurchaseServices | None = None,
     grants: GrantServices | None = None,
     http_metrics: HttpMetrics | None = None,
+    limiter: RateLimiter | None = None,
 ) -> FastAPI:
     """Build the API. ``readiness_checks`` defaults to ``dependency_readiness_checks``.
 
     Every request gets a SERVER span (a no-op unless the process configured tracing). With
     ``http_metrics`` the request metrics are recorded and ``GET /metrics`` exposes
     ``http_metrics.registry`` (M6-07); the process entrypoint always passes it.
+
+    ``limiter`` is §1.6 step 3a (ADR-145), run after authentication on every ``/v1`` route;
+    none passed means none runs. The process entrypoint always passes one (``rate_limiter``).
+    Raises ``ValueError`` when a ``/v1`` route has no rate-limit class (API_SPEC §18.2).
 
     ``agent_auth`` is what every endpoint authenticates with; without it they answer
     ``503 authentication_unavailable`` (fail closed). The human-only endpoints also need
@@ -266,6 +298,8 @@ def create_app(
     checks = dependency_readiness_checks(settings) if readiness_checks is None else readiness_checks
     if not checks:
         raise ValueError("the API needs at least one readiness check")
+    if agent_auth is not None and limiter is not None:
+        agent_auth = dataclasses.replace(agent_auth, rate_limit=limiter)
     # FastAPI's native OpenTelemetry (on by default) records the raw path, exception messages
     # and stack traces: off. HttpServerTracing is the only instrumentation (M6-07).
     app = FastAPI(title="AgentPay Gateway API", version="0.0.0", telemetry=_NATIVE_TELEMETRY_OFF)
@@ -343,4 +377,5 @@ def create_app(
             grants,
         )
     )
+    check_route_classes(app.routes)
     return app

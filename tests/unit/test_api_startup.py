@@ -1,6 +1,7 @@
 """The API process refuses to start without safe credential peppers (QA-M1-04-1, ADR-060,
 FAILURE_MATRIX F-30), with unusable human-token settings (ADR-061, DATA_MODEL §6, F-32) or
-without a safe grant hash key (ADR-124, F-92), and runs uvicorn without proxy-header trust
+without a safe grant hash key (ADR-124, F-92), or hosted without the redis rate limiter
+(ADR-145 (5), F-110), and runs uvicorn without proxy-header trust
 (ADR-068)."""
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from agentpay.infrastructure.credential_keyring import (
     LOCAL_ONLY_PEPPER,
@@ -23,6 +25,7 @@ from agentpay.infrastructure.grant_keyring import (
     GrantKeyConfigurationError,
 )
 from agentpay.infrastructure.jwt_verifier import HumanJwtConfigurationError
+from agentpay.infrastructure.rate_limit import RateLimitConfigurationError
 from agentpay.infrastructure.settings import MissingDatabaseCredentialError, Settings
 from apps.api import main as api_main
 
@@ -65,6 +68,8 @@ def _no_identity_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "AGENTPAY_GRANT_HASH_KEY",
         "AGENTPAY_GRANT_HASH_KEY_ID",
         "AGENTPAY_GRANT_HASH_KEYS_PREVIOUS",
+        "AGENTPAY_RATE_LIMIT_BACKEND",
+        "AGENTPAY_RATE_LIMIT_REDIS_TIMEOUT_SECONDS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -213,6 +218,61 @@ def test_a_hosted_process_starts_with_its_own_strong_grant_key(tmp_path: Path) -
     app = api_main.build_app(_settings(**values))
     with TestClient(app) as client:
         assert client.get("/healthz").status_code == 200
+
+
+def _hosted(tmp_path: Path) -> dict[str, Any]:
+    return (
+        LOCAL
+        | HOSTED_HUMAN_KEY_SETTINGS
+        | {
+            "environment": "hosted",
+            "credential_pepper": HOSTED_PEPPER,
+            "human_jwt_public_key_file": _public_key_file(tmp_path),
+            "grant_hash_key": "hosted-startup-test-grant-key-" + "z" * 24,
+        }
+    )
+
+
+@pytest.mark.parametrize("backend", ["memory", "disabled"])
+def test_hosted_requires_the_redis_rate_limiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, backend: str
+) -> None:
+    """F-110, ADR-145 (5): a hosted process with any other backend never starts, whether the
+    value comes from an argument, the environment, or a settings object built unvalidated."""
+    with pytest.raises(ValidationError, match="rate_limit_backend must be redis"):
+        _settings(**_hosted(tmp_path), rate_limit_backend=backend)
+    monkeypatch.setenv("AGENTPAY_RATE_LIMIT_BACKEND", backend)
+    with pytest.raises(ValidationError, match="rate_limit_backend must be redis"):
+        _settings(**_hosted(tmp_path))
+    monkeypatch.delenv("AGENTPAY_RATE_LIMIT_BACKEND")
+    unvalidated = _settings(**_hosted(tmp_path)).model_copy(update={"rate_limit_backend": backend})
+    with pytest.raises(RateLimitConfigurationError):
+        api_main.build_app(unvalidated)
+
+
+def test_hosted_defaults_to_and_starts_with_the_redis_rate_limiter(tmp_path: Path) -> None:
+    settings = _settings(**_hosted(tmp_path))
+    assert settings.rate_limit_backend == "redis"
+    # Redis is not contacted at startup: no Redis runs here and the process still starts.
+    app = api_main.build_app(settings)
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+
+
+@pytest.mark.parametrize("backend", ["redis", "memory", "disabled"])
+def test_local_accepts_every_backend(backend: str) -> None:
+    app = api_main.build_app(_settings(**LOCAL, rate_limit_backend=backend))
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+
+
+def test_the_test_environment_defaults_to_disabled_and_says_so(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    settings = _settings(**(LOCAL | {"environment": "test"}))
+    assert settings.rate_limit_backend == "disabled"
+    api_main.build_app(settings)
+    assert "startup.rate_limiting_disabled" in capsys.readouterr().out
 
 
 def test_uvicorn_runs_without_proxy_header_trust(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,6 +1,8 @@
 """FastAPI dependencies that authenticate callers and check what they may call (API_SPEC §1.6
 steps 3 to 5, §3.5; DATA_MODEL §9.6, §9.8): agent endpoints and their scopes, and the
 human-only endpoints (``HumanAccess``), and reads open to both types (``ReaderAccess``).
+Every one of them runs the rate limit (step 3a, ``apps.api.rate_limits``) right after
+authentication succeeds.
 
 Every ``Authorization`` header value the request carried is passed on as received, so a
 second header (R2) cannot hide behind the first. The request columns of a rejection record are
@@ -42,6 +44,7 @@ from agentpay.identity.principals import AgentPrincipal, HumanPrincipal
 from agentpay.identity.scopes import Scope
 from agentpay.observability.correlation import current_correlation_id, new_correlation_id
 from apps.api.errors import ProblemError
+from apps.api.rate_limits import RateLimiter
 
 WWW_AUTHENTICATE = 'Bearer realm="agentpay"'
 """API_SPEC §2.1: no ``error_description``, so the header says nothing beyond ``code``."""
@@ -61,10 +64,14 @@ _AGENT_ONLY_DETAIL = "This endpoint is for agent principals only."
 
 @dataclass(frozen=True, slots=True)
 class AgentAuthServices:
-    """The use cases the agent and human dependencies call; built by the composition root."""
+    """The use cases the agent and human dependencies call; built by the composition root.
+
+    ``rate_limit`` is §1.6 step 3a (ADR-145), run on every authenticated ``/v1`` call right
+    after the principal is verified; ``None`` (an app built without one) skips it."""
 
     authenticate: AuthenticateAgentRequest
     record_rejection: RecordRejection
+    rate_limit: RateLimiter | None = None
 
 
 def request_origin(request: Request) -> RequestOrigin:
@@ -336,7 +343,18 @@ def _authenticate(
         raise _unavailable(origin) from None
     if isinstance(result, AuthenticationFailed):
         raise _unauthorized(result, origin)
+    if services.rate_limit is not None:
+        # Step 3a: before the type, role and scope checks, so forbidden calls count too, and
+        # before the use case opens a transaction (no network call inside one).
+        services.rate_limit.check(request.method, _route_template(request), result, origin)
     return result
+
+
+def _route_template(request: Request) -> str:
+    route = getattr(request.scope.get("route"), "path", None)
+    if not isinstance(route, str):
+        raise RuntimeError("an authenticated request always has a matched route")
+    return route
 
 
 def _principal_type_not_allowed(
