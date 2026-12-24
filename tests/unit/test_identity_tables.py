@@ -19,6 +19,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
+from agentpay.audit.actions import ResourceType
 from agentpay.infrastructure.db import tables
 from agentpay.infrastructure.db.schema_revision import EXPECTED_SCHEMA_REVISION
 
@@ -323,6 +324,8 @@ def test_the_metadata_checks_are_the_latest_definitions(
     latest["idempotency_records_key_format"] = m5.KEY_FORMAT_M5
     for _table, backstops in m5.BACKSTOPS:
         latest |= {constraint: after for constraint, _before, after in backstops}
+    # ADR-137: the grant and execution resource types.
+    latest["audit_events_resource_type_valid"] = m5._resource_type_check(m5.RESOURCE_TYPES_M5)
     for constraint, definition in latest.items():
         assert checks[constraint] == definition, constraint
     assert "purchase_requests_decision_status_m2" not in checks
@@ -363,11 +366,21 @@ def test_the_m5_revision_restores_the_earlier_definitions_and_follows_m4(
     hardening: ModuleType,
     path_and_reason: ModuleType,
     m2: ModuleType,
+    m3: ModuleType,
     m4: ModuleType,
     m5: ModuleType,
 ) -> None:
     assert m5.down_revision == m4.revision
     assert m5.revision == EXPECTED_SCHEMA_REVISION
+    # ADR-137: M4 left the resource types as M3 wrote them; M5 appends the two M5 kinds, and the
+    # domain enum is exactly the widened list.
+    assert m5.RESOURCE_TYPES_M4 == m3.RESOURCE_TYPES_AFTER
+    assert m5._resource_type_check(m5.RESOURCE_TYPES_M4) == m3._resource_type_check(
+        m3.RESOURCE_TYPES_AFTER
+    )
+    widened = (*m3.RESOURCE_TYPES_AFTER, "authorization_grant", "execution_attempt")
+    assert widened == m5.RESOURCE_TYPES_M5
+    assert tuple(member.value for member in ResourceType) == m5.RESOURCE_TYPES_M5
 
     def squeezed(text: str) -> str:
         return "".join(text.split())

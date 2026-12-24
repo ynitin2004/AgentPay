@@ -26,8 +26,10 @@ Date every environment fact. Delete entries that stop being true; do not append 
   M4 (human approvals) complete on branch `m4/approvals` (2026-12-18), all tasks ticked; not
   merged to `main` until the user merges the PR. Report: `docs/reports/M4.md`. Next: M5
   (grants and execution), deferred by the user until they ask for it.
-  Migrations head: `69a91957fb9a` (M4: approvals, request `expires_at`, human idempotency
-  records; M3 was `f86fd9327d90`, M2 `f4472ce48603`). A worker process
+  Migrations head: `3ce4f2d51d45` (M5: grants, executions, nine-state requests, scope
+  backfill, `grt_` backstops, audit resource types `authorization_grant`/`execution_attempt`;
+  on branch `m5/grants`, not on `main` yet). M4 was `69a91957fb9a` (approvals, request
+  `expires_at`, human idempotency records), M3 `f86fd9327d90`, M2 `f4472ce48603`. A worker process
   (`apps/worker`) runs in Compose: idempotency cleanup and reservation expiry.
 - **Exists:** governance files and five subagents; `docs/PRD.md`, `ARCHITECTURE.md`, `FAILURE_MATRIX.md`,
   `SECURITY.md`, `TESTING.md`; API skeleton (`/healthz`, `/readyz`, problem+json, JSON logs with
@@ -41,15 +43,21 @@ Date every environment fact. Delete entries that stop being true; do not append 
   pushing. CI failures are readable without sign-in as public annotations (ADR-078). The API process
   needs `AGENTPAY_CREDENTIAL_PEPPER`, `AGENTPAY_CREDENTIAL_PEPPER_ID`, the app-role
   password and, from M5, `AGENTPAY_GRANT_HASH_KEY` / `AGENTPAY_GRANT_HASH_KEY_ID` to start
-  (local literals in `compose.yaml`, `Makefile`, `.env.example`, CI env).
+  (local literals in `compose.yaml`, `Makefile`, `.env.example`, CI env). The execution worker
+  needs the same grant-hash settings as the API.
 - The repository on GitHub is public: never commit local paths, account details, or secrets.
 
 ## Local stack (checked 2026-12-17)
 
 - Compose project `agentpay` (`compose.yaml` at the root); volumes `agentpay_postgres-data`, `agentpay_redpanda-data`.
 - Images: `postgres:16.14-alpine`, `redis:7.4.12-alpine`, `redpandadata/redpanda:v26.3.2`, API on `python:3.12.16-slim`.
-- Memory limits: postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (`--memory=1G --smp=1`), api 512 MiB.
-- Host ports, all on 127.0.0.1: **API 8080**, Postgres 5432, **Redis 6380**, Redpanda 9092.
+- Memory limits: postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (`--memory=1G --smp=1`), api 512 MiB,
+  worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB: about 4 GiB in total (M5).
+- Host ports, all on 127.0.0.1: **API 8080**, Postgres 5432, **Redis 6380**, Redpanda 9092,
+  **merchant simulator 8090** (`SIMULATOR_PUBLISHED_PORT` overrides).
+- A Postgres volume created before M5 never ran the simulator's init script (its own database in
+  the same Postgres, ADR-116, ADR-131): run `make bootstrap-simulator` once (idempotent; restarts the
+  simulator).
   8000 and 6379 are taken on the development machine by other local projects (another
   uvicorn process and the LedgerGuard Redis). A host-run API pointed at 6379 would report ready falsely.
 - Other projects' containers (LedgerGuard, about 2.5 GiB) run on the same Docker host. Only touch `agentpay-*`.

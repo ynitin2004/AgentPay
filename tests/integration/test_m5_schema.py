@@ -643,6 +643,22 @@ def test_every_agp_backstop_also_refuses_grt_in_any_case(world: World) -> None:
     conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
 
 
+def test_audit_rows_may_name_a_grant_or_an_execution(world: World) -> None:
+    """ADR-137: an R17 record on a grant or execution path names the kind it did not find. The
+    log has no FK to the rows it describes, so an unknown ID is storable."""
+    conn = world.conn
+    audit: Row = {"id": _id(), "tenant_id": world.tenant_id, "created_at": NOW,
+                  "actor_type": "agent", "actor_id": world.agent_id,
+                  "action": "resource.not_found", "resource_type": "authorization_grant",
+                  "resource_id": _id(), "correlation_id": "corr-1",
+                  "metadata": Jsonb({"requested_id_valid": True})}  # fmt: skip
+    _insert(conn, "audit_events", audit)
+    _insert(conn, "audit_events", audit | {"id": _id(), "resource_type": "execution_attempt"})
+    for near_miss in ("execution", "authorization_grants", "grant", "Execution_attempt"):
+        _insert_rejected(conn, "audit_events", audit | {"id": _id(), "resource_type": near_miss},
+                         "audit_events_resource_type_valid")  # fmt: skip
+
+
 # ---- unique constraints ----------------------------------------------------------------------
 
 

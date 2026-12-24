@@ -21,6 +21,7 @@ from typing import Any
 import psycopg
 import pytest
 from psycopg import sql
+from psycopg.types.json import Jsonb
 
 from agentpay.infrastructure.settings import APP_ROLE, MIGRATION_ROLE
 
@@ -69,6 +70,8 @@ REPLACED = {
     "audit_events_correlation_id_format",
     "security_events_correlation_id_format",
     "security_events_path_no_credential",
+    # ADR-137.
+    "audit_events_resource_type_valid",
 }
 
 
@@ -104,9 +107,13 @@ def test_upgrade_downgrade_upgrade_changes_exactly_the_m5_objects(
                             "purchase_requests_decision_status",
                             "idempotency_records_operation_valid",
                             "idempotency_records_principal_shape",
-                            "idempotency_records_response_status_valid"}:  # fmt: skip
+                            "idempotency_records_response_status_valid",
+                            "audit_events_resource_type_valid"}:  # fmt: skip
         assert "grt_" in new[name] and "grt_" not in old[name], name
     assert "'execution:create'" in new["agent_credentials_scopes_valid"]
+    for kind in ("'authorization_grant'", "'execution_attempt'"):
+        assert kind in new["audit_events_resource_type_valid"], kind
+        assert kind not in old["audit_events_resource_type_valid"], kind
     assert "'CANCELLED'" in new["purchase_requests_status_valid"]
     assert "'execution.create'" in new["idempotency_records_operation_valid"]
     assert {r[1] for r in after["indexes"]} - {r[1] for r in before["indexes"]} == {
@@ -418,9 +425,24 @@ def _a_credential_with_an_m5_scope(seed: Seed) -> None:
                 expires=now + timedelta(days=89), revoked=True)  # fmt: skip
 
 
+def _an_audit_row_naming(resource_type: str) -> Any:
+    # An R17 record for an unknown grant or execution: no grant or execution row exists.
+    def history(seed: Seed) -> None:
+        _insert(seed.conn, "audit_events", {
+            "id": _id(), "tenant_id": seed.tenant_id, "created_at": NOW,
+            "actor_type": "agent", "actor_id": seed.agent_id, "action": "resource.not_found",
+            "resource_type": resource_type, "resource_id": _id(), "correlation_id": "corr-1",
+            "metadata": Jsonb({"requested_id_valid": True})})  # fmt: skip
+
+    history.__name__ = f"_an_audit_row_naming_{resource_type}"
+    return history
+
+
 @pytest.mark.parametrize(
     "history",
     [
+        _an_audit_row_naming("authorization_grant"),
+        _an_audit_row_naming("execution_attempt"),
         _a_grant,
         _an_execution,
         _an_execution_record,

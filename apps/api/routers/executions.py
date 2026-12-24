@@ -5,8 +5,9 @@ An agent with ``execution:read`` sees only the executions of its own requests (t
 confines it from the credential); a human with ``tenant_admin`` or ``approver`` sees every
 execution of its tenant. A missing scope is ``403 insufficient_scope``, a human without either
 role ``403 insufficient_role``. Any query parameter is ``422``. Another agent's execution,
-another tenant's, an unknown ID and a non-UUID path are one ``404`` with an R17 record (the
-execution ID is not stored: no audit resource type names an execution, DATA_MODEL §19.16).
+another tenant's, an unknown ID and a non-UUID path are one ``404`` with an R17 record naming
+``execution_attempt`` and, when the path holds a canonical UUID, that ID (ADR-137, DATA_MODEL
+§9.8).
 A successful read writes nothing. There is no list endpoint (§17.5).
 
 No ``from __future__ import annotations``: FastAPI reads the ``Depends`` inside ``Annotated``
@@ -21,6 +22,7 @@ from fastapi import APIRouter, Depends, Response
 from agentpay.application.context import AdminContext, AgentContext
 from agentpay.application.errors import ExecutionNotFoundError
 from agentpay.application.record_rejection import canonical_uuid
+from agentpay.audit.actions import ResourceType
 from agentpay.domain.problem_details import PROBLEM_MEDIA_TYPE
 from apps.api.grant_schemas import ExecutionResponse, render_execution
 from apps.api.request_input import AdminRequest, BodyRule, InputRules, admin_input
@@ -74,7 +76,11 @@ def executions_router(
         if view is None:
             caller = given.caller
             wired().record_rejection.not_found(
-                caller.tenant_id, caller.actor, execution_id, given.origin, resource_type=None
+                caller.tenant_id,
+                caller.actor,
+                execution_id,
+                given.origin,
+                ResourceType.EXECUTION_ATTEMPT,
             )
             raise not_found_problem(given.origin)
         return Response(

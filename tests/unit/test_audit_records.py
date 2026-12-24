@@ -221,6 +221,8 @@ def test_resource_types_match_the_database_check() -> None:
         "policy_version",
         "purchase_request",
         "spending_reservation",
+        "authorization_grant",
+        "execution_attempt",
     }
 
 

@@ -155,20 +155,15 @@ class RecordRejection:
         actor: Actor,
         requested_id: str,
         origin: RequestOrigin,
-        resource_type: ResourceType | None = ResourceType.AGENT,
+        resource_type: ResourceType = ResourceType.AGENT,
     ) -> None:
         """R17: ``resource.not_found`` in the caller's tenant. The requested ID is stored only
         when it is a canonical UUID, as ``resource_id`` of ``resource_type`` (the kind the path
-        names); never as text. ``resource_type=None`` is for a path naming a kind that has no
-        audit resource type (a grant or an execution: every M5 audit row is about the purchase
-        request and ``audit_events_resource_type_valid`` is unchanged, DATA_MODEL §19.16). The
-        ID is then never stored and the row reads as one without a storable ID
-        (``requested_id_valid: false``), because the record rule ties that flag to
-        ``resource_id``. Interim until the architect decides how R17 names a grant or an
-        execution (M5-05c report). Never raises."""
+        names, ``authorization_grant`` or ``execution_attempt`` on a grant or execution path,
+        ADR-137); never as text. Never raises."""
 
         def build() -> AuditRecord:
-            resource_id = None if resource_type is None else canonical_uuid(requested_id)
+            resource_id = canonical_uuid(requested_id)
             return AuditRecord(
                 id=self._ids.new_id(),
                 tenant_id=tenant_id,

@@ -57,6 +57,9 @@ class ResourceType(StrEnum):
     POLICY_VERSION = "policy_version"
     PURCHASE_REQUEST = "purchase_request"
     SPENDING_RESERVATION = "spending_reservation"
+    # ADR-137: only R17 names these; every other M5 row is about the purchase request.
+    AUTHORIZATION_GRANT = "authorization_grant"
+    EXECUTION_ATTEMPT = "execution_attempt"
 
 
 _APPROVE_KEYS = frozenset(
