@@ -168,9 +168,7 @@ class Answer:
 
 @dataclass
 class Rejections:
-    not_found_calls: list[tuple[uuid.UUID, Actor, str, ResourceType | None]] = field(
-        default_factory=list
-    )
+    not_found_calls: list[tuple[uuid.UUID, Actor, str, ResourceType]] = field(default_factory=list)
     forbidden: list[list[str]] = field(default_factory=list)
 
     def not_found(
@@ -179,7 +177,7 @@ class Rejections:
         actor: Actor,
         requested_id: str,
         origin: RequestOrigin,
-        resource_type: ResourceType | None = ResourceType.AGENT,
+        resource_type: ResourceType = ResourceType.AGENT,
     ) -> None:
         self.not_found_calls.append((tenant_id, actor, requested_id, resource_type))
 
@@ -559,11 +557,13 @@ def test_a_non_uuid_grant_checks_the_body_first(world: World) -> None:
     ]
     problem(good, 404, "not_found")
     assert world.execute.calls == []
-    # One R17 record, for the 404 only; a grant has no audit resource type (DATA_MODEL §19.16).
-    assert world.rejections.not_found_calls == [(TENANT, Actor.agent(AGENT), "not-a-uuid", None)]
+    # One R17 record, for the 404 only, naming the grant kind (ADR-137).
+    assert world.rejections.not_found_calls == [
+        (TENANT, Actor.agent(AGENT), "not-a-uuid", ResourceType.AUTHORIZATION_GRANT)
+    ]
 
 
-def test_an_unknown_grant_is_404_without_storing_its_id(world: World) -> None:
+def test_an_unknown_grant_is_404_recorded_as_a_grant(world: World) -> None:
     world.execute.error = GrantNotFoundError()
 
     problem(
@@ -572,7 +572,9 @@ def test_an_unknown_grant_is_404_without_storing_its_id(world: World) -> None:
         "not_found",
     )
 
-    assert world.rejections.not_found_calls == [(TENANT, Actor.agent(AGENT), str(GRANT), None)]
+    assert world.rejections.not_found_calls == [
+        (TENANT, Actor.agent(AGENT), str(GRANT), ResourceType.AUTHORIZATION_GRANT)
+    ]
 
 
 EXECUTE_REFUSALS: list[tuple[ApplicationError, int, str, dict[str, Any]]] = [
@@ -672,8 +674,8 @@ def test_revoke_refusals(world: World) -> None:
     problem(world.client.post(REVOKE), 404, "not_found")
     problem(world.client.post("/v1/authorizations/x/revoke"), 404, "not_found")
     assert [call[2:] for call in world.rejections.not_found_calls] == [
-        (str(GRANT), None),
-        ("x", None),
+        (str(GRANT), ResourceType.AUTHORIZATION_GRANT),
+        ("x", ResourceType.AUTHORIZATION_GRANT),
     ]
 
 
@@ -712,8 +714,8 @@ def test_get_execution_refusals(world: World) -> None:
     world.read.error = ExecutionNotFoundError()
     problem(world.client.get(EXECUTION_PATH), 404, "not_found")
     assert [call[2:] for call in world.rejections.not_found_calls] == [
-        ("not-a-uuid", None),
-        (str(EXECUTION), None),
+        ("not-a-uuid", ResourceType.EXECUTION_ATTEMPT),
+        (str(EXECUTION), ResourceType.EXECUTION_ATTEMPT),
     ]
 
 

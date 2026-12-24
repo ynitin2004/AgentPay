@@ -424,6 +424,8 @@ def test_another_agents_or_an_unknown_resource_is_404_and_recorded(world: Grants
     # Another agent of the same tenant, with every scope.
     _, _, other_secret = world.register(ALL_SCOPES)
     stranger = world.bearer(other_secret)
+    unknown_grant = uuid.uuid4()
+    unknown_execution = uuid.uuid4()
 
     for response in (
         world.issue(grant["request_id"], stranger),
@@ -432,8 +434,9 @@ def test_another_agents_or_an_unknown_resource_is_404_and_recorded(world: Grants
         world.execute(grant, headers=stranger, key="exec-other"),
         world.revoke(grant["grant_id"], stranger),
         world.revoke("not-a-uuid"),
+        world.revoke(str(unknown_grant)),
         world.execution(claimed["execution_id"], stranger),
-        world.execution(str(uuid.uuid4())),
+        world.execution(str(unknown_execution)),
     ):
         problem(response, 404, "not_found")
     records = world.rows(
@@ -441,15 +444,29 @@ def test_another_agents_or_an_unknown_resource_is_404_and_recorded(world: Grants
         " WHERE tenant_id = %s AND action = 'resource.not_found' ORDER BY created_at, id",
         world.tenant_id,
     )
-    assert len(records) == 8
+    assert len(records) == 9
     assert [r["resource_type"] for r in records[:3]] == [
         "purchase_request",
         "purchase_request",
         None,
     ]
-    # Grant and execution IDs have no audit resource type: never stored (DATA_MODEL §9.8, §19.16).
-    assert all(r["resource_type"] is None and r["resource_id"] is None for r in records[3:])
-    assert all(r["metadata"]["requested_id_valid"] is False for r in records[3:])
+    # ADR-137: a grant or execution path names its own resource; a non-UUID is never stored.
+    assert [(r["resource_type"], r["resource_id"]) for r in records[3:]] == [
+        ("authorization_grant", uuid.UUID(grant["grant_id"])),
+        ("authorization_grant", uuid.UUID(grant["grant_id"])),
+        (None, None),
+        ("authorization_grant", unknown_grant),
+        ("execution_attempt", uuid.UUID(claimed["execution_id"])),
+        ("execution_attempt", unknown_execution),
+    ]
+    assert [r["metadata"]["requested_id_valid"] for r in records[3:]] == [
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+    ]
     assert world.grant_row(grant["grant_id"])["status"] == "CLAIMED"
 
 

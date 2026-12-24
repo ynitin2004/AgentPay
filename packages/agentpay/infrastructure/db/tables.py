@@ -278,10 +278,12 @@ audit_events = sa.Table(
     ),
     _check(r"action ~ '^[a-z][a-z_]*(\.[a-z][a-z_]*)+$'", "audit_events_action_format"),
     # policy_version and purchase_request added by f4472ce48603 (DATA_MODEL §16.4);
-    # spending_reservation by f86fd9327d90 (ADR-096).
+    # spending_reservation by f86fd9327d90 (ADR-096); authorization_grant and execution_attempt
+    # by 3ce4f2d51d45 (ADR-137).
     _check(
         "resource_type IN ('tenant', 'agent', 'agent_credential', 'tenant_membership',"
-        " 'policy_version', 'purchase_request', 'spending_reservation')",
+        " 'policy_version', 'purchase_request', 'spending_reservation',"
+        " 'authorization_grant', 'execution_attempt')",
         "audit_events_resource_type_valid",
     ),
     _check(_CORRELATION_ID_FORMAT, "audit_events_correlation_id_format"),

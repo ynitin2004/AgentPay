@@ -90,7 +90,8 @@ Treat as a release blocker. Find the query that lacks tenant scope; add the nega
 | `make migrate` | `alembic upgrade head` |
 | `make seed` | `scripts/seed_demo.py` — synthetic tenant, agent, policy, credential |
 | `make logs` | Follow structured logs |
-| `make demo` | Deterministic agent end-to-end purchase (from M5/M8) |
+| `make demo` | One synthetic purchase end to end against the running stack (`make up` first): create, approve, issue a grant, execute, poll until `SUCCEEDED`, then check the simulator recorded exactly one effect. Recreates the API with local human tokens (`infra/compose.demo.yaml`), migrates, and creates a new synthetic tenant each run; prints no secrets. The M8 LLM agent demo is separate |
+| `make bootstrap-simulator` | For a Postgres volume created before M5: runs the simulator's database bootstrap (`infra/postgres/bootstrap-simulator.sh`) inside the postgres container, then restarts `merchant-simulator`. Idempotent |
 | `uv run python scripts/dev_jwt.py generate-keys` | Local P-256 keypair under `.local/dev-jwt/` (git-ignored); prints the `AGENTPAY_HUMAN_JWT_*` lines for `.env`. Refuses when hosted |
 | `uv run python scripts/dev_jwt.py mint --subject <sub> [--ttl 900]` | Prints a local human JWT. It carries no roles; roles come from the admin CLI (M1-17) |
 | `uv run python scripts/agentpay_admin.py set-platform-admin --issuer <iss> --subject <sub> [--revoke]` | Sets (or clears) the human's `platform_admin` flag, creating the principal row if needed; records `platform_admin_granted`/`_revoked` in `security_events`. Runs as `agentpay_app` and needs the `AGENTPAY_CREDENTIAL_PEPPER*` settings (refuses to start without them). Re-running changes nothing |

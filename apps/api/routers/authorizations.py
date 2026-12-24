@@ -16,8 +16,9 @@ Revoke is for the bound agent with ``execution:create`` or a human ``tenant_admi
 ``REVOKED`` grant is ``200`` with the current representation.
 
 For both, another agent's grant, another tenant's, an unknown ID and a non-UUID path are one
-``404`` with an R17 record (the grant ID itself is not stored: no audit resource type names a
-grant, DATA_MODEL §19.16). Tenant and agent always come from the credential or token.
+``404`` with an R17 record naming ``authorization_grant`` and, when the path holds a canonical
+UUID, that ID (ADR-137, DATA_MODEL §9.8). Tenant and agent always come from the credential or
+token.
 
 No ``from __future__ import annotations``: FastAPI reads the ``Depends`` inside ``Annotated``
 at definition time.
@@ -37,6 +38,7 @@ from agentpay.application.errors import (
 from agentpay.application.execute_grant import ExecutionDraft, build_execution_input
 from agentpay.application.record_rejection import canonical_uuid
 from agentpay.application.revoke_grant import RevokerContext
+from agentpay.audit.actions import ResourceType
 from agentpay.domain.problem_details import PROBLEM_MEDIA_TYPE
 from agentpay.domain.secret import Secret
 from apps.api.errors import ProblemError
@@ -116,7 +118,7 @@ def authorizations_router(
         caller: AgentContext | AdminContext, grant_id: str, origin: RequestOrigin
     ) -> ProblemError:
         wired().record_rejection.not_found(
-            caller.tenant_id, caller.actor, grant_id, origin, resource_type=None
+            caller.tenant_id, caller.actor, grant_id, origin, ResourceType.AUTHORIZATION_GRANT
         )
         return not_found_problem(origin)
 

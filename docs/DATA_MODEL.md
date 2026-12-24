@@ -935,13 +935,11 @@ A security event written here was already counted in `agentpay_security_events_t
 the insert.
 
 R17 metadata stores the requested ID only if it is a canonical UUID (then also in
-`resource_id`); otherwise `{"requested_id_valid": false}`. From M5, a path naming a grant or an
-execution (`/v1/authorizations/{grant_id}/…`, `/v1/executions/{execution_id}`) has no
-`resource_type` value (`audit_events_resource_type_valid` is unchanged, §19.16), so its R17 row
-stores neither `resource_type` nor `resource_id` and reads `requested_id_valid: false` whatever
-the path held. Interim (M5-05c), pending an architect decision on how R17 names a grant or an
-execution. R18 stores only field names drawn
-from the fixed server-owned list (API_SPEC §1.4), never values or unknown names; a tenant-less
+`resource_id`, with `resource_type` the kind the path names); otherwise
+`{"requested_id_valid": false}` and neither column. From M5 (ADR-137), a grant path
+(`/v1/authorizations/{grant_id}/…`) names `authorization_grant` and an execution path
+(`/v1/executions/{execution_id}`) names `execution_attempt` (§19.3 step 9). R18 stores only
+field names drawn from the fixed server-owned list (API_SPEC §1.4), never values or unknown names; a tenant-less
 R18 row in `security_events` stores no field names (no metadata column), only the §11.2 columns.
 
 ### 9.9 Read endpoints
@@ -2866,14 +2864,18 @@ M5-03 (ADR-132). Statement order in `upgrade()`:
    `forbid_grant_reopen()`, `forbid_execution_reopen()` and their triggers; `REVOKE EXECUTE ...
    FROM PUBLIC` on the two new functions.
 8. Privileges (§19.5).
+9. `audit_events_resource_type_valid` widened with `authorization_grant` and `execution_attempt`
+   (ADR-137; below).
 
 Every `ADD CONSTRAINT` validates existing rows: a stored value containing `grt_` (step 6) stops
 the upgrade loudly; nothing is rewritten (ADR-089 precedent). The only row update in the revision
 is the step 2 scope backfill (ADR-133). `downgrade()` first **stops**
 (raises, nothing changed) if any grant, execution, `execution.create` idempotency record, request
-in `AUTHORIZED`/`EXECUTING`/`SUCCEEDED`/`FAILED`/`CANCELLED`, or credential holding an M5 scope
-exists; otherwise it reverses 8 → 1 and restores the M4 definitions (the `grt_` clauses are
-dropped). `KNOWN_SCHEMA_REVISIONS` gains the revision (ADR-071).
+in `AUTHORIZED`/`EXECUTING`/`SUCCEEDED`/`FAILED`/`CANCELLED`, credential holding an M5 scope, or
+audit row whose `resource_type` is `authorization_grant` or `execution_attempt` exists; otherwise
+it reverses 9 → 1 and restores the M4 definitions (the `grt_` clauses are dropped, and
+`audit_events_resource_type_valid` gets back the exact text f86fd9327d90 wrote).
+`KNOWN_SCHEMA_REVISIONS` gains the revision (ADR-071).
 
 The downgrade does **not** undo the scope backfill (ADR-133): once M5 code runs it issues the same
 scopes at registration and rotation, and no stored fact tells a backfilled scope from a chosen one
@@ -3135,6 +3137,20 @@ FK or index. The idempotency janitor (§16.11) is unchanged.
 `grant_token` is never an input (API_SPEC §17.8). M5-03a adds known-answer vectors and a property
 test (key order, whitespace, currency case and UUID spelling do not change it; each field does).
 
+#### `audit_events` (change, step 9; ADR-137)
+
+```sql
+ALTER TABLE agentpay.audit_events
+  DROP CONSTRAINT audit_events_resource_type_valid,
+  ADD CONSTRAINT audit_events_resource_type_valid CHECK (
+      resource_type IN ('tenant', 'agent', 'agent_credential', 'tenant_membership',
+                        'policy_version', 'purchase_request', 'spending_reservation',
+                        'authorization_grant', 'execution_attempt'));
+```
+
+Only R17 rows use the two new types (§9.8); every other M5 audit row names the purchase request
+(§19.16). `security_events` has no resource column. No FK: an unknown ID is storable.
+
 ### 19.4 Triggers
 
 All three are `SECURITY INVOKER`, bind every role including the owner, raise `check_violation`
@@ -3394,9 +3410,19 @@ statement each, no lock, tenant-scoped (agent-scoped for agents), by primary key
 A separate worker loop (Compose service `execution-worker`, same image as `worker`, command
 `python -m apps.worker execution`), as `agentpay_app`, polling every
 `EXECUTION_POLL_INTERVAL_SECONDS` and immediately again after any dispatch. Each iteration:
+the finalize scan, then (if the simulator probe allows) one dispatch.
+
+**Startup probe** (ADR-136): before its first dispatch the worker sends one authenticated
+`GET /v1/executions/{random UUID}` with the service token. `401`/`403` → ERROR log
+`execution.simulator_probe_auth_rejected`, no dispatch this iteration, and the probe runs again
+next iteration (one poll interval later) until it is no longer refused. A transport error →
+WARNING `execution.simulator_probe_unreachable`, and dispatch proceeds (each call is classified
+by §19.10.1). Any other answer → accepted. After acceptance the worker never probes again. The
+finalize scan makes no simulator call and runs every iteration whatever the probe says.
 
 **Finalize scan** (dispatch exhausted: due rows that may not be dispatched again). Unlocked:
-`SELECT id, tenant_id, purchase_request_id, attempt_count FROM execution_attempts WHERE status =
+`SELECT id, tenant_id, purchase_request_id, attempt_count, outcome_uncertain,
+lease_expires_at IS NOT NULL AS leased FROM execution_attempts WHERE status =
 'PENDING' AND next_attempt_at <= :now AND attempt_count >= :max ORDER BY next_attempt_at, id
 LIMIT 50`; each row then goes through TX-B with the outcome from `decide_attempt(answer =
 NO_ANSWER, ...)` (§19.10.1). Normally empty; it catches a worker that died on its last attempt and
@@ -3445,9 +3471,9 @@ UPDATE agentpay.execution_attempts
 | Step | Statement | Outcome |
 | --- | --- | --- |
 | 0 | `BEGIN; SET LOCAL lock_timeout = '2s'` | |
-| 1 | `SELECT status FROM purchase_requests WHERE tenant_id = :t AND id = :p FOR UPDATE` | Not `EXECUTING` → `InvariantViolationError` |
+| 1 | `SELECT status FROM purchase_requests WHERE tenant_id = :t AND id = :p FOR UPDATE` | `SUCCEEDED` or `FAILED` → stale (F-19, ADR-136): rollback, nothing written, no TX-B retry (only TX-B ends `EXECUTING`, and it ends the execution in the same transaction). Any other status but `EXECUTING`, or no row → `InvariantViolationError` |
 | 2 | `SELECT status FROM authorization_grants WHERE tenant_id = :t AND purchase_request_id = :p FOR UPDATE` | Not `CLAIMED` → `InvariantViolationError` |
-| 3 | `UPDATE execution_attempts SET status = :to, lease_expires_at = NULL, failure_code, simulator_reference, result_recorded_at, last_error_code, outcome_uncertain = outcome_uncertain OR :ambiguous, completed_at (SUCCEEDED/FAILED), updated_at WHERE tenant_id = :t AND id = :e AND status = 'PENDING' AND attempt_count = :n` — from the finalize scan additionally `AND next_attempt_at <= :now`; after a dispatch additionally `AND lease_expires_at IS NOT NULL` | 0 rows → rollback, nothing written (stale worker F-20, already settled F-19) |
+| 3 | `UPDATE execution_attempts SET status = :to, lease_expires_at = NULL, failure_code, simulator_reference, result_recorded_at, last_error_code, outcome_uncertain = outcome_uncertain OR :ambiguous, completed_at (SUCCEEDED/FAILED), updated_at WHERE tenant_id = :t AND id = :e AND status = 'PENDING' AND attempt_count = :n` — from the finalize scan additionally `AND next_attempt_at <= :now` and the lease state the scan read (`AND lease_expires_at IS NOT NULL` if it read a lease, `AND lease_expires_at IS NULL` if not; ADR-136), because the `NO_ANSWER` decision depends on it; after a dispatch additionally `AND lease_expires_at IS NOT NULL` | 0 rows → rollback, nothing written (stale worker F-20, already settled F-19) |
 | 4 | `SUCCEEDED`: request `EXECUTING → SUCCEEDED`; grant `CLAIMED → CONSUMED` (`closed_at`); `commit_reservation` (`TRANSITIONED`, else raise); audit `execution.succeeded`. `FAILED`: request `→ FAILED`; grant `→ CONSUMED`; `release_reservation`; audit `execution.failed`. `RECONCILIATION_REQUIRED`: nothing else; audit `execution.reconciliation_required`; after commit an ERROR log `execution.reconciliation_required` and `agentpay_executions_reconciliation_required_total` +1 (ADR-052 alert) | Each request/grant update conditional on its `from` status, 1 row |
 | 5 | `COMMIT` | |
 
@@ -3708,8 +3734,11 @@ without its prefix is indistinguishable from ordinary text.
 
 ### 19.16 Audit catalogue additions (M5)
 
-Resource for every M5 action is the purchase request (`resource_type = 'purchase_request'`), so
-its timeline holds grant and execution history; `audit_events_resource_type_valid` is unchanged.
+Resource for every M5 action below is the purchase request (`resource_type = 'purchase_request'`),
+so its timeline holds grant and execution history. `audit_events_resource_type_valid` gains
+`authorization_grant` and `execution_attempt` (§19.3 step 9, ADR-137) for one use only: the R17
+`resource.not_found` row on a grant or execution path names the kind and, for a canonical UUID,
+the ID it did not find (§9.8).
 Never the token, hash, key ID, idempotency key or simulator text.
 
 | Action | Actor | `metadata` keys |

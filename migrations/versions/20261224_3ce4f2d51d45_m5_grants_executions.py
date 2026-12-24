@@ -26,20 +26,23 @@ statement, in the order §19.3 gives:
    ACL), ``forbid_grant_reopen`` and ``forbid_execution_reopen`` with their triggers, not
    executable by PUBLIC.
 8. Privileges (§19.5): column ``UPDATE`` grants only, no ``DELETE``, on both new tables.
+9. ``audit_events_resource_type_valid`` widened with ``authorization_grant`` and
+   ``execution_attempt`` (ADR-137), so an R17 record on a grant or execution path names the
+   resource it did not find.
 
 ``agentpay.infrastructure.db.tables`` mirrors the tables; tests/integration/test_m5_schema.py
 and test_m5_migration.py check the catalogue, the constraints, the triggers, the privileges, the
 backfill and the downgrade.
 
 The downgrade refuses, changing nothing, while any grant, execution, ``execution.create``
-idempotency record, credential holding an M5 scope, or request that only M5 can produce exists
-(``AUTHORIZED``, ``EXECUTING``, ``SUCCEEDED``, ``FAILED``, ``CANCELLED``, or an ``AUTHORIZE``
-request ended ``DENIED`` by boundary re-evaluation, which the M4 decision/status rule refuses).
-It locks those tables first. Otherwise it reverses steps 8 to 1 and restores every M4
-definition. It does not undo the scope backfill (ADR-133): no stored fact tells a backfilled
-scope from a chosen one, so once any credential was backfilled the downgrade always refuses and
-the way back is a restore. Indexes are built inside the migration transaction, not
-``CONCURRENTLY`` (DM-15). No CASCADE.
+idempotency record, credential holding an M5 scope, audit row naming an M5 resource type, or
+request that only M5 can produce exists (``AUTHORIZED``, ``EXECUTING``, ``SUCCEEDED``,
+``FAILED``, ``CANCELLED``, or an ``AUTHORIZE`` request ended ``DENIED`` by boundary
+re-evaluation, which the M4 decision/status rule refuses). It locks those tables first.
+Otherwise it reverses steps 9 to 1 and restores every M4 definition. It does not undo the
+scope backfill (ADR-133): no stored fact tells a backfilled scope from a chosen one, so once
+any credential was backfilled the downgrade always refuses and the way back is a restore.
+Indexes are built inside the migration transaction, not ``CONCURRENTLY`` (DM-15). No CASCADE.
 """
 
 from collections.abc import Sequence
@@ -538,6 +541,35 @@ PRIVILEGES = (
     " completed_at) ON agentpay.execution_attempts TO agentpay_app",
 )
 
+# ---- step 9: audit resource types (ADR-137) ------------------------------------------------
+
+# M4 left this as f86fd9327d90 wrote it; the downgrade restores that text.
+RESOURCE_TYPES_M4 = (
+    "tenant",
+    "agent",
+    "agent_credential",
+    "tenant_membership",
+    "policy_version",
+    "purchase_request",
+    "spending_reservation",
+)
+RESOURCE_TYPES_M5 = (*RESOURCE_TYPES_M4, "authorization_grant", "execution_attempt")
+
+
+def _resource_type_check(resource_types: Sequence[str]) -> str:
+    quoted = ", ".join(f"'{value}'" for value in resource_types)
+    return f"resource_type IN ({quoted})"
+
+
+def _replace_resource_type_check(resource_types: Sequence[str]) -> str:
+    return (
+        "ALTER TABLE agentpay.audit_events"
+        " DROP CONSTRAINT audit_events_resource_type_valid,"
+        " ADD CONSTRAINT audit_events_resource_type_valid"
+        f" CHECK ({_resource_type_check(resource_types)})"
+    )
+
+
 # ---- downgrade -----------------------------------------------------------------------------
 
 # Raised before anything changes; the locks keep such a row from appearing until COMMIT.
@@ -546,7 +578,7 @@ DO $$
 BEGIN
   LOCK TABLE agentpay.agent_credentials, agentpay.idempotency_records,
              agentpay.purchase_requests, agentpay.authorization_grants,
-             agentpay.execution_attempts
+             agentpay.execution_attempts, agentpay.audit_events
     IN ACCESS EXCLUSIVE MODE;
   IF EXISTS (SELECT 1 FROM agentpay.authorization_grants)
      OR EXISTS (SELECT 1 FROM agentpay.execution_attempts)
@@ -556,10 +588,13 @@ BEGIN
                     OR (decision = 'AUTHORIZE' AND status = 'DENIED'))
      OR EXISTS (SELECT 1 FROM agentpay.agent_credentials
                  WHERE scopes && ARRAY['execution:create', 'execution:read']::text[])
+     OR EXISTS (SELECT 1 FROM agentpay.audit_events
+                 WHERE resource_type IN ('authorization_grant', 'execution_attempt'))
   THEN
     RAISE EXCEPTION 'refusing to downgrade 3ce4f2d51d45: grants, executions, execution idempotency '
-                    'records, M5 purchase request states or credentials with M5 scopes exist, '
-                    'and removing them would rewrite history'
+                    'records, M5 purchase request states, credentials with M5 scopes or audit '
+                    'rows naming an M5 resource type exist, and removing them would rewrite '
+                    'history'
           USING ERRCODE = 'object_in_use';
   END IF;
 END $$
@@ -605,12 +640,16 @@ def upgrade() -> None:
         *FUNCTIONS_NOT_PUBLIC,
         # 8
         *PRIVILEGES,
+        # 9
+        _replace_resource_type_check(RESOURCE_TYPES_M5),
     ):
         _execute(statement)
 
 
 def downgrade() -> None:
     _execute(DOWNGRADE_GUARD)
+    # 9: the guard proved no audit row names an M5 resource type.
+    _execute(_replace_resource_type_check(RESOURCE_TYPES_M4))
     # 8: the column grants go with the tables in 4 and 3.
     # 7
     _execute("DROP TRIGGER execution_attempts_forbid_reopen ON agentpay.execution_attempts")
