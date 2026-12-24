@@ -480,8 +480,9 @@ def test_issue_refusals(world: GrantsWorld) -> None:
 
     grant = world.issued(world.approved())
     assert world.execute(grant).status_code == 202
-    body = problem(world.issue(grant["request_id"]), 409, "grant_not_usable")
-    assert body["grant_status"] == "CLAIMED"
+    # Once claimed, the request is EXECUTING: §17.3 step (4) "any other status" applies.
+    body = problem(world.issue(grant["request_id"]), 409, "purchase_request_not_approved")
+    assert body["request_status"] == "EXECUTING"
 
     request_id = world.approved()
     problem(
@@ -669,7 +670,9 @@ def test_openapi_documents_the_grant_routes(world: GrantsWorld) -> None:
 
 def test_seeded_humans_without_a_role_cannot_read_or_revoke(world: GrantsWorld) -> None:
     grant = world.issued(world.approved())
-    _, nobody = seed_human(world.app, tenant_id=world.tenant_id)
+    # A membership always carries a role (tenant_memberships_has_role), so a role-less human is
+    # a principal with no membership at all.
+    _, nobody = seed_human(world.app)
     claimed = world.execute(grant).json()
     for response in (
         world.revoke(grant["grant_id"], world.human(nobody)),
