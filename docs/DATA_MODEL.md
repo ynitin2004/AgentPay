@@ -4291,6 +4291,19 @@ Module function `undelivered_events(now=, stale=)` in `infrastructure/db/reconci
 (f) and (g) (reports); exit codes and the gauge as ADR-146. The recovery drill (M6-09) passes when
 all seven are empty after the system settles.
 
+The use case `CheckReconciliation` (`application/check_reconciliation.py`, M6-14) runs the seven
+over one `ReconciliationQueries` session; the adapter `read_only_reconciliation` opens it as one
+`REPEATABLE READ READ ONLY` transaction, rolled back at the end, so all seven read one snapshot and
+the database refuses any write. Each finding is `(tenant_id, id)` only: the agent for (a) (a bucket
+has no ID in (a)), the purchase request for (b)–(e), the execution for (f), the event for (g).
+`ReconciliationReport.invariant_counts()` gives the five gauge values. `scripts/reconcile.py`
+takes `--stale-seconds` (default 300; bounds (f)'s overdue `PENDING` executions as well as (g)) and
+`--since`, query (b)'s cutoff (an ISO 8601 instant with an offset; default the Unix epoch, so every
+non-`DENY` purchase needs a reservation; a database with pre-M3 purchases passes the M3 deployment
+instant). Output: `check=<name> kind=<invariant|report> count=<n>` per check,
+`check=<name> tenant_id=<uuid> <id name>=<uuid>` per finding, then `outcome=<outcome> exit=<n>`; a
+database error prints its class only, on stderr, and exits 2.
+
 ### 20.12 Lock order from M6 (extends §19.17)
 
 `consumer_inbox` takes position 5a (after `idempotency_records`, before `purchase_requests`): it is
