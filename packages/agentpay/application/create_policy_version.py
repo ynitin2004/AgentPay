@@ -30,6 +30,7 @@ from agentpay.application.errors import (
     InvariantViolationError,
     PolicyVersionConflictError,
 )
+from agentpay.application.outbox import record_event
 from agentpay.application.policy_views import PolicyVersionView, policy_version_view
 from agentpay.application.ports import Clock, IdGenerator
 from agentpay.application.repositories import (
@@ -42,6 +43,7 @@ from agentpay.audit.actions import AuditAction, ResourceType
 from agentpay.audit.records import AuditRecord
 from agentpay.domain.canonical import policy_content_hash
 from agentpay.domain.money import MAX_WIRE_AMOUNT_MINOR, Money, MoneyError, parse_currency
+from agentpay.events.payloads import policy_version_created
 from agentpay.identity.agents import AgentStatus
 from agentpay.policy.document import (
     MAX_MERCHANTS_PER_LIST,
@@ -184,6 +186,7 @@ class CreatePolicyVersion:
         new_policy_id = self._ids.new_id()
         version_id = self._ids.new_id()
         audit_id = self._ids.new_id()
+        event_id = self._ids.new_id()
         with self._uow_factory() as uow:
             agent = uow.agents.lock_shared(tenant_id, agent_id)
             if agent is None:
@@ -250,6 +253,20 @@ class CreatePolicyVersion:
                         "content_hash": content_hash.hex(),
                     },
                 )
+            )
+            record_event(
+                uow,
+                policy_version_created(
+                    tenant_id=tenant_id,
+                    agent_id=agent_id,
+                    policy_id=policy_id,
+                    policy_version_id=version_id,
+                    version=row.version,
+                    effective_at=row.effective_at,
+                ),
+                event_id=event_id,
+                now=now,
+                correlation_id=context.correlation_id,
             )
             uow.commit()
         return PolicyVersionResult(policy_version_view(row, now), created=True)
