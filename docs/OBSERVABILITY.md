@@ -121,7 +121,7 @@ Span names and attributes. Attributes are an allowlist (ADR-151,
 
 | Service (`service.name`) | Span | Kind | Attributes |
 | --- | --- | --- | --- |
-| `agentpay-api` | `{METHOD} {route template}` (e.g. `POST /v1/purchase-requests`, `GET unmatched`) | SERVER | `http.request.method`, `http.route`, `http.response.status_code`, `agentpay.correlation_id` |
+| `agentpay-api` | `{METHOD} {route template}` (e.g. `POST /v1/purchase-requests`, `GET unmatched`) | SERVER, always a new root; a valid caller `traceparent` becomes a span link (ADR-163) | `http.request.method`, `http.route`, `http.response.status_code`, `agentpay.correlation_id` |
 | `agentpay-execution-worker` | `execution.dispatch` (root, one per dispatch that claimed a row) | INTERNAL | `agentpay.dispatch.outcome` |
 | | `execution.claim` (TX-A) | INTERNAL | `agentpay.execution_id`; `agentpay.db.sqlstate` on a database error |
 | | `simulator.execute` | CLIENT | `http.request.method`, `http.route`, `http.response.status_code`, `agentpay.execution_id`, `agentpay.simulator.answer`, `agentpay.simulator.error_code` |
@@ -134,6 +134,14 @@ key; the idempotency key; request or response bodies; the raw path or query stri
 text; exception messages (an error span carries the exception type only). A string value
 containing `agp_`/`grt_` in any case or look-alike form, or `Bearer`, is dropped even under an
 allowed key. Tests: `tests/unit/test_observability_tracing_metrics.py`.
+
+**Trace propagation.** The API is a public listener, so it never continues a caller's trace:
+each request starts a new root span with a fresh trace ID and the API's own sampling decision,
+and a valid caller `traceparent` is kept only as a span link (trace and span ID and flags;
+the caller's `tracestate` is dropped). A caller therefore cannot make a request unsampled
+(flags `00`) or choose the trace ID that the request stores in the outbox `trace_context`.
+Hops whose context is ours keep continuing it: the outbox `trace_context` into the publisher
+and consumers, and the worker's `traceparent` into the simulator.
 
 Not exported: idle worker polls and empty finalize scans, and the API's `/healthz` and
 `/metrics` spans (marked `agentpay.idle`, dropped by `IdleSpanFilter`).

@@ -92,9 +92,12 @@ def rate_limit_key(
     return f"{KEY_PREFIX}:{limit_class}:{principal_kind}:{principal_id}:{window}"
 
 
-MAX_REDIS_CALLS_IN_FLIGHT: Final = 4
-"""Worker threads per API process for the Redis step, and so the most calls that can be
-waiting on Redis at once (ADR-145 (4), M6 drill D-1)."""
+MAX_REDIS_CALLS_IN_FLIGHT: Final = 64
+"""Worker threads per counter for the Redis step, and so the most calls that can be waiting
+on Redis at once (ADR-145 (4), ADR-162, M6 drill D-1). Well above the API's 40 threads for
+sync dependencies (anyio's default limiter), which is where every ``increment`` runs: while
+Redis answers, a request never has to wait behind a full pool, let alone be treated as an
+outage because of one (M6 security review F1)."""
 
 
 class RedisWindowCounter:
@@ -103,11 +106,14 @@ class RedisWindowCounter:
 
     The socket timeouts do not bound name resolution: with the Redis container gone, Docker
     DNS took about 3.8 s to fail ``getaddrinfo`` (M6 drill D-1). So the Redis step runs on a
-    worker thread and the caller waits at most ``timeout_seconds`` for it; a call still
-    running then is unavailable, and its thread finishes or fails on its own (at worst one
-    more ``INCR`` on a disposable counter). Threads are bounded by ``max_in_flight``: a call
-    that finds every worker busy is unavailable at once, without queueing, so a stuck lookup
-    holds one worker and nothing piles up behind it."""
+    worker thread and the caller waits at most ``timeout_seconds`` for it, waiting for a free
+    worker included; a call still running then is unavailable, and its thread finishes or
+    fails on its own (at worst one more ``INCR`` on a disposable counter).
+
+    Threads are bounded by ``max_in_flight``. A call that finds every worker busy waits for
+    one within its deadline, so a burst against a healthy Redis is counted in full. If a busy
+    worker is already past its own deadline, Redis is stuck, and the call is unavailable at
+    once rather than queueing behind it."""
 
     def __init__(
         self,
@@ -127,6 +133,8 @@ class RedisWindowCounter:
         self._executor = ThreadPoolExecutor(
             max_workers=max_in_flight, thread_name_prefix="agentpay-rate-limit"
         )
+        self._in_flight_lock = threading.Lock()
+        self._in_flight_started: dict[object, float] = {}
 
     def _execute(self, key: str) -> list[object]:
         pipeline = self._client.pipeline(transaction=True)
@@ -134,8 +142,30 @@ class RedisWindowCounter:
         pipeline.expire(key, KEY_TTL_SECONDS, nx=True)
         return list(pipeline.execute())
 
-    def _release_slot(self, _future: Future[list[object]]) -> None:
-        self._slots.release()
+    def _a_worker_is_past_its_deadline(self) -> bool:
+        now = self._monotonic()
+        with self._in_flight_lock:
+            return any(now - since > self._timeout for since in self._in_flight_started.values())
+
+    def _acquire_slot(self, deadline: float) -> bool:
+        if self._slots.acquire(blocking=False):
+            return True
+        if self._a_worker_is_past_its_deadline():
+            return False
+        remaining = deadline - self._monotonic()
+        return remaining > 0 and self._slots.acquire(timeout=remaining)
+
+    def _hold_slot(self, future: Future[list[object]], since: float) -> None:
+        token = object()
+        with self._in_flight_lock:
+            self._in_flight_started[token] = since
+
+        def release(_future: Future[list[object]]) -> None:
+            with self._in_flight_lock:
+                del self._in_flight_started[token]
+            self._slots.release()
+
+        future.add_done_callback(release)
 
     def increment(
         self, limit_class: str, principal_kind: str, principal_id: uuid.UUID
@@ -143,16 +173,17 @@ class RedisWindowCounter:
         now = self._clock()
         key = rate_limit_key(limit_class, principal_kind, principal_id, window_of(now))
         started = self._monotonic()
-        if not self._slots.acquire(blocking=False):
+        deadline = started + self._timeout
+        if not self._acquire_slot(deadline):
             return None
         try:
             future = self._executor.submit(self._execute, key)
         except RuntimeError:
             self._slots.release()
             return None
-        future.add_done_callback(self._release_slot)
+        self._hold_slot(future, self._monotonic())
         try:
-            count, _ = future.result(timeout=self._timeout)
+            count, _ = future.result(timeout=max(0.0, deadline - self._monotonic()))
         except (RedisError, OSError, ValueError):
             # TimeoutError (the deadline) is an OSError; ValueError is a reply of the wrong
             # length. All of them are a Redis that did not answer properly.

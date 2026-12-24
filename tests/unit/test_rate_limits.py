@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -530,6 +531,122 @@ def test_stuck_calls_hold_at_most_max_in_flight_threads_and_the_rest_do_not_wait
 def test_max_in_flight_must_be_positive() -> None:
     with pytest.raises(ValueError):
         _stuck_counter(StuckRedis(), max_in_flight=0)
+
+
+# ---- a healthy Redis under concurrency counts every call (M6 security review F1) ------------
+
+API_THREADPOOL_SIZE = 40
+"""anyio's default thread limiter: the most sync auth dependencies the API runs at once."""
+
+
+class HealthyRedis:
+    """Answers every transaction after ``round_trip`` seconds of real time, counting per key
+    as Redis does."""
+
+    def __init__(self, round_trip: float) -> None:
+        self.round_trip = round_trip
+        self.counts: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def pipeline(self, transaction: bool = True) -> HealthyPipeline:
+        return HealthyPipeline(self)
+
+
+class HealthyPipeline:
+    def __init__(self, client: HealthyRedis) -> None:
+        self._client = client
+        self._key = ""
+
+    def incr(self, key: str) -> None:
+        self._key = key
+
+    def expire(self, key: str, seconds: int, nx: bool = False) -> None:
+        return None
+
+    def execute(self) -> list[Any]:
+        time.sleep(self._client.round_trip)
+        with self._client._lock:
+            count = self._client.counts.get(self._key, 0) + 1
+            self._client.counts[self._key] = count
+        return [count, True]
+
+
+def _concurrently(calls: int, threads: int, call: Callable[[], Any]) -> list[Any]:
+    start = threading.Barrier(threads)
+
+    def one(index: int) -> Any:
+        # The first wave starts together, so every worker is busy at the same moment.
+        if index < threads:
+            start.wait()
+        return call()
+
+    with ThreadPoolExecutor(threads) as pool:
+        return list(pool.map(one, range(calls)))
+
+
+@pytest.mark.parametrize("round_trip", [0.001, 0.005])
+def test_every_concurrent_call_to_a_healthy_redis_is_counted(round_trip: float) -> None:
+    client = HealthyRedis(round_trip)
+    counter = RedisWindowCounter(client, TIMEOUT)  # type: ignore[arg-type]
+    results = _concurrently(50, 50, lambda: counter.increment("purchase_create", "agent", AGENT))
+    assert [r for r in results if r is None] == []
+    assert sorted(r.count for r in results) == list(range(1, 51))
+    assert sum(client.counts.values()) == 50
+
+
+def test_calls_beyond_the_workers_wait_for_one_while_redis_answers_in_time() -> None:
+    client = HealthyRedis(0.01)
+    counter = RedisWindowCounter(client, TIMEOUT, max_in_flight=2)  # type: ignore[arg-type]
+    results = _concurrently(10, 10, lambda: counter.increment("read", "agent", AGENT))
+    assert [r for r in results if r is None] == []
+    assert sum(client.counts.values()) == 10
+
+
+def test_waiting_for_a_worker_counts_against_the_whole_call_bound() -> None:
+    # Each answer is in time on its own, but the second call waits for the only worker first.
+    client = HealthyRedis(0.15)
+    counter = RedisWindowCounter(client, TIMEOUT, max_in_flight=1)  # type: ignore[arg-type]
+
+    def timed() -> tuple[Any, float]:
+        return _timed(lambda: counter.increment("read", "agent", AGENT))
+
+    results = _concurrently(2, 2, timed)
+    assert sorted(r is None for r, _ in results) == [False, True]
+    assert all(elapsed < TIMEOUT + MARGIN for _, elapsed in results)
+
+
+def test_one_agent_cannot_exceed_its_limit_by_sending_concurrently() -> None:
+    measured, registry = metrics()
+    limiter = RateLimiter(RedisWindowCounter(HealthyRedis(0.002), TIMEOUT), measured)  # type: ignore[arg-type]
+
+    def create() -> int:
+        try:
+            limiter.check("POST", "/v1/purchase-requests", agent(), ORIGIN)
+        except ProblemError as error:
+            return error.problem.status
+        return 201
+
+    statuses = _concurrently(200, API_THREADPOOL_SIZE, create)
+    assert statuses.count(201) == LIMITS[RateLimitClass.PURCHASE_CREATE]
+    assert statuses.count(429) == 200 - LIMITS[RateLimitClass.PURCHASE_CREATE]
+    assert unavailable(registry, "purchase_create", "allowed") == 0.0
+
+
+def test_concurrent_authority_grants_are_not_refused_while_redis_answers() -> None:
+    measured, registry = metrics()
+    limiter = RateLimiter(RedisWindowCounter(HealthyRedis(0.002), TIMEOUT), measured)  # type: ignore[arg-type]
+
+    def execute() -> int:
+        # 50 calls from one approver: under the limit of 60, so every one must be admitted.
+        try:
+            limiter.check("POST", "/v1/authorizations/{grant_id}/execute", human(), ORIGIN)
+        except ProblemError as error:
+            return error.problem.status
+        return 200
+
+    statuses = _concurrently(50, API_THREADPOOL_SIZE, execute)
+    assert statuses == [200] * 50
+    assert unavailable(registry, "authority_grant", "refused") == 0.0
 
 
 # ---- backends by environment (API_SPEC §18.6, F-110) ----------------------------------------

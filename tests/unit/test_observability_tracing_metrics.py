@@ -43,6 +43,7 @@ from agentpay.observability.metrics import (
 )
 from agentpay.observability.tracing import (
     ALLOWED_ATTRIBUTE_KEYS,
+    HttpServerTracing,
     IdleSpanFilter,
     configure_tracing,
     mark_idle,
@@ -132,9 +133,76 @@ def test_a_request_span_carries_no_credential_grant_key_header_or_raw_path(
     assert attributes["http.response.status_code"] == response.status_code
     # A replaced (refused) correlation ID: the generated one is on the span instead.
     assert attributes["agentpay.correlation_id"] == response.headers["X-Correlation-ID"]
-    # The caller's W3C parent is honoured; baggage is not read.
-    assert server[0].context is not None and server[0].parent is not None
-    assert format(server[0].context.trace_id, "032x") == PARENT_TRACE_ID
+    # The caller's W3C context is only a link (ADR-163); baggage is not read.
+    assert server[0].context is not None and server[0].parent is None
+    assert format(server[0].context.trace_id, "032x") != PARENT_TRACE_ID
+    assert [format(link.context.trace_id, "032x") for link in server[0].links] == [PARENT_TRACE_ID]
+
+
+def _caller_traceparent(trace_id: str, span_id: str, flags: str) -> str:
+    return f"00-{trace_id}-{span_id}-{flags}"
+
+
+@pytest.mark.parametrize("flags", ["00", "01"])
+def test_the_api_starts_its_own_trace_and_links_the_callers_context(
+    spans: InMemorySpanExporter, flags: str
+) -> None:
+    chosen_trace_id = "a" * 32
+    chosen_span_id = "b" * 16
+    with _api() as client:
+        client.get(
+            f"/v1/purchase-requests/{uuid.uuid4()}",
+            headers={
+                "traceparent": _caller_traceparent(chosen_trace_id, chosen_span_id, flags),
+                "tracestate": "caller=chosen-text",
+            },
+        )
+    (server,) = [span for span in spans.get_finished_spans() if span.kind is SpanKind.SERVER]
+    # Exported whatever the caller's sampled flag says: our sampler decides, at our root.
+    assert server.context is not None and server.context.trace_flags.sampled
+    assert server.parent is None
+    assert format(server.context.trace_id, "032x") != chosen_trace_id
+    (link,) = server.links
+    assert format(link.context.trace_id, "032x") == chosen_trace_id
+    assert format(link.context.span_id, "016x") == chosen_span_id
+    assert link.context.is_remote
+    # The caller's tracestate is caller text: it is not carried into our export.
+    assert len(link.context.trace_state) == 0
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"traceparent": "00-" + "0" * 32 + "-" + "b" * 16 + "-01"}, {"traceparent": "garbage"}],
+)
+def test_no_valid_caller_context_means_a_root_span_with_no_link(
+    spans: InMemorySpanExporter, headers: dict[str, str]
+) -> None:
+    with _api() as client:
+        client.get(f"/v1/purchase-requests/{uuid.uuid4()}", headers=headers)
+    (server,) = [span for span in spans.get_finished_spans() if span.kind is SpanKind.SERVER]
+    assert server.parent is None
+    assert list(server.links) == []
+
+
+def test_the_outbox_trace_context_is_the_apis_own_trace(spans: InMemorySpanExporter) -> None:
+    """What a request stores as ``trace_context`` is ``outgoing_trace_headers`` under the
+    server span: it must name our trace, never one the caller chose."""
+    seen: list[dict[str, str]] = []
+    app = FastAPI()
+
+    @app.post("/v1/x")
+    async def handler() -> dict[str, str]:
+        seen.append(outgoing_trace_headers())
+        return {}
+
+    app.add_middleware(HttpServerTracing)
+    with TestClient(app) as client:
+        client.post("/v1/x", headers={"traceparent": _caller_traceparent("c" * 32, "d" * 16, "01")})
+    # A bare FastAPI() keeps its native telemetry on; its span is a child of ours.
+    (server,) = [span for span in spans.get_finished_spans() if span.parent is None]
+    (headers,) = seen
+    assert headers["traceparent"].split("-")[1] == format(server.context.trace_id, "032x")
+    assert "c" * 32 not in headers["traceparent"]
 
 
 def test_the_span_and_route_label_use_the_route_template(spans: InMemorySpanExporter) -> None:
