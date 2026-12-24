@@ -928,7 +928,7 @@ def test_lifetime_bounds_are_accepted_and_exact(world: World, days: int) -> None
 def test_bad_scopes_on_rotation_change_nothing(world: World) -> None:
     issued = _register(world)
     opened = world.store.units_opened
-    for scopes in (["purchase:create", "purchase:create"], ["execution:create"], ["PURCHASE:READ"]):
+    for scopes in (["purchase:create", "purchase:create"], ["execution:delete"], ["PURCHASE:READ"]):
         with pytest.raises(InvalidScopesError):
             world.rotate(
                 world.a,

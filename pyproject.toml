@@ -95,7 +95,8 @@ type = "forbidden"
 # Feature rule modules (policy, spending, approvals, authorization, execution) join
 # source_modules when they are created; import-linter rejects a missing source module.
 source_modules = ["agentpay.domain", "agentpay.identity", "agentpay.audit", "agentpay.policy",
-                  "agentpay.spending", "agentpay.approvals"]
+                  "agentpay.spending", "agentpay.approvals", "agentpay.authorization",
+                  "agentpay.execution"]
 # Standard library only (§4 rule 1). The HTTP stack is listed under every distribution name it
 # ships as (httpx/httpcore and httpx2/httpcore2), plus the ASGI server and its async runtime.
 # jwt (PyJWT), cryptography and prometheus_client are M1 runtime libraries for infrastructure
