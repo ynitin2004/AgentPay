@@ -4208,7 +4208,7 @@ DLQ ack is logged and not retried: the redelivery is a `DUPLICATE`.
 
 ### 20.8 Event-path dispatch (M6-05; ADR-143)
 
-Consumer `execution-dispatch`, group `agentpay.execution-dispatch`, topic
+Consumer `execution-dispatch`, group `execution-dispatch` (group ID = consumer name, §20.7), topic
 `agentpay.executions.v1`, handles `execution.requested` v1 only (the other `execution.*` types are
 `ignored`). Its effect is TX-A for the event's `execution_id`, in the inbox transaction:
 
