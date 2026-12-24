@@ -211,12 +211,13 @@ docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint promtool prom/prometh
   `/api/v1/alerts` 20 s later. `scripts/reconcile.py` then exited 1 and named the tenant and agent.
 - Backlog age: `docker compose stop redpanda` with 6 unpublished outbox rows. The publisher kept
   refreshing the age gauge. The alert went `pending` at an age of 313 s and `firing` at 368 s.
+  The same check on commit `66b8bab` (with M6-05 and the publisher fix) behaved the same way:
+  `pending` at 326 s, `firing` at 387 s. After `docker compose start redpanda` the 6 rows were
+  published within 30 s and the alert cleared.
 
 Not drilled live yet:
 - The backlog count: it needs more than 1000 rows.
-- The DLQ alert and the awaiting-reconciliation alert: this build does not export their
-  series. The execution worker exports neither `agentpay_dlq_events_total` nor
-  `agentpay_executions_awaiting_reconciliation` until the consumer (M6-05) and the
-  ADR-144 (5) gauge refresh are wired in.
-
-Repeat these drills when that lands.
+- The DLQ alert and the awaiting-reconciliation alert. On `66b8bab` the execution worker
+  exports both series, `agentpay_executions_awaiting_reconciliation` = 0 and every
+  `agentpay_dlq_events_total` series at 0. Creating their conditions on a live stack (a poison
+  event, an ambiguous simulator answer) was not done.
