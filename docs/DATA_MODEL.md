@@ -3624,10 +3624,13 @@ CREATE TABLE IF NOT EXISTS simulator.executions (
   CONSTRAINT executions_outcome_valid CHECK (outcome IN ('SUCCEEDED', 'DECLINED')),
   CONSTRAINT executions_recorded_iff CHECK ((outcome IS NULL) = (recorded_at IS NULL)),
   CONSTRAINT executions_success_shape CHECK (
-      (outcome = 'SUCCEEDED') IS NOT DISTINCT FROM (simulator_reference IS NOT NULL)
+      (outcome IS NOT DISTINCT FROM 'SUCCEEDED') = (simulator_reference IS NOT NULL)
       AND effect_count = CASE WHEN outcome = 'SUCCEEDED' THEN 1 ELSE 0 END),
   CONSTRAINT executions_decline_shape CHECK (
-      (outcome = 'DECLINED') IS NOT DISTINCT FROM (decline_code = 'SIMULATED_DECLINE')),
+      (outcome IS NOT DISTINCT FROM 'DECLINED') = (decline_code IS NOT NULL)
+      AND (decline_code IS NULL OR decline_code = 'SIMULATED_DECLINE')),
+  -- Corrected 2026-12-24 (M5-04): the first draft compared a NULL outcome/decline_code with
+  -- IS NOT DISTINCT FROM against a boolean, which refused every first-call and SUCCEEDED row.
   CONSTRAINT executions_amount_range CHECK (amount_minor BETWEEN 1 AND 9007199254740991),
   CONSTRAINT executions_currency_valid CHECK (currency IN ('INR', 'USD')),
   CONSTRAINT executions_request_count_positive CHECK (request_count >= 1)
