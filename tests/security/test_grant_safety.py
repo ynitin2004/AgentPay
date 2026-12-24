@@ -470,7 +470,10 @@ def test_missing_scopes_are_403_insufficient_scope(world: World) -> None:
         ("agent_id", "forbidden_field"),
         ("grant_token", "forbidden_field"),
         ("expires_at", "forbidden_field"),
-        ("amount_minor", "forbidden_field"),
+        # Not in the §1.4 server-owned set, so §17.14's rule gives validation_error (§17.3
+        # wording corrected 2026-12-24).
+        ("amount_minor", "validation_error"),
+        ("merchant_id", "validation_error"),
         ("status", "forbidden_field"),
         ("ttl_seconds", "validation_error"),
     ],
