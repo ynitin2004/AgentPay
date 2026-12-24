@@ -1,5 +1,6 @@
 """``POST /v1/purchase-requests`` (API_SPEC §5.2, §6.14), the list and detail reads (§6.15,
-§6.16, ADR-083 (2)), and approve and deny (§16.3, §16.4, §16.7; ADR-099).
+§6.16, ADR-083 (2)), approve and deny (§16.3, §16.4, §16.7; ADR-099), and grant issuance
+(§17.3).
 
 Approve and deny are for a human holding ``approver`` only: any agent credential is ``403
 principal_type_not_allowed`` (R12) whatever its scopes, including an agent approving its own
@@ -28,6 +29,15 @@ A policy decision, ``DENY`` included, is a ``201`` with the stored representatio
 the exact bytes the use case stored, so a replay is byte-identical and carries
 ``Idempotency-Replayed: true``.
 
+Grant issuance (M5, API_SPEC §17.3, §17.3.1) is for the agent that created the request, with
+``execution:create``: a human is ``403 principal_type_not_allowed``, a missing scope ``403
+insufficient_scope``. It takes no body and refuses ``Idempotency-Key`` (``400
+idempotency_not_supported``): the response carries the token, which is never stored for
+replay. ``201`` for a new grant, ``200`` for a re-issue; both carry ``grant_token`` and
+``Cache-Control: no-store``. Another agent's request, another tenant's, an unknown ID and a
+non-UUID path are one ``404`` with an R17 record. Every purchase representation carries
+``grant`` and ``execution`` (§17.11).
+
 No ``from __future__ import annotations``: FastAPI reads the ``Depends`` inside ``Annotated``
 at definition time.
 """
@@ -42,6 +52,7 @@ from agentpay.application.approval_transaction import ApprovalResult
 from agentpay.application.context import AgentContext, ApproverContext, RequestOrigin
 from agentpay.application.create_purchase_request import PurchaseDraft
 from agentpay.application.errors import (
+    ApplicationError,
     BudgetBusyError,
     CredentialNoLongerValidError,
     IdempotencyInProgressError,
@@ -61,6 +72,7 @@ from agentpay.domain.purchase import Decision, PurchaseStatus
 from apps.api.approval_schemas import ApprovalActionBody
 from apps.api.auth import WWW_AUTHENTICATE
 from apps.api.errors import ProblemError
+from apps.api.grant_schemas import GrantIssueResponse, render_grant
 from apps.api.pagination import (
     InvalidCursorError,
     PurchaseListFilters,
@@ -83,8 +95,8 @@ from apps.api.request_input import (
     validate_body,
     validation_error,
 )
-from apps.api.services import PurchaseServices
-from apps.api.use_case_errors import not_found_problem
+from apps.api.services import GrantServices, PurchaseServices
+from apps.api.use_case_errors import grant_refusal_problem, not_found_problem
 
 _PROBLEM: dict[str, Any] = {"content": {PROBLEM_MEDIA_TYPE: {}}}
 _ERRORS: dict[int | str, dict[str, Any]] = {
@@ -121,6 +133,24 @@ _DECISION_ERRORS: dict[int | str, dict[str, Any]] = {
     413: {"description": "Body too large", **_PROBLEM},
     415: {"description": "Body is not application/json", **_PROBLEM},
     422: {"description": "Invalid input", **_PROBLEM},
+    503: {
+        "description": "Authentication cannot complete, or the request is busy (Retry-After)",
+        **_PROBLEM,
+    },
+}
+_ISSUE_ERRORS: dict[int | str, dict[str, Any]] = {
+    400: {"description": "Idempotency-Key sent (not accepted here)", **_PROBLEM},
+    401: {"description": "Missing or unusable credential", **_PROBLEM},
+    403: {"description": "Not an agent with execution:create", **_PROBLEM},
+    404: {"description": "No such request of this agent", **_PROBLEM},
+    409: {
+        "description": "Not approved (possibly just expired), grant not usable, or denied or"
+        " cancelled by re-evaluation (request_status, grant_status, reason_codes)",
+        **_PROBLEM,
+    },
+    413: {"description": "Body too large", **_PROBLEM},
+    415: {"description": "Body is not application/json", **_PROBLEM},
+    422: {"description": "A body was sent (this endpoint takes none)", **_PROBLEM},
     503: {
         "description": "Authentication cannot complete, or the request is busy (Retry-After)",
         **_PROBLEM,
@@ -187,9 +217,12 @@ def purchase_requests_router(
     reader_access: Callable[..., PurchaseReader],
     approver_access: Callable[..., ApproverContext],
     services: PurchaseServices | None,
+    issue_access: Callable[..., AgentContext],
+    grants: GrantServices | None,
 ) -> APIRouter:
-    """``services`` is ``None`` only in an application built without purchase wiring, whose
-    access dependencies fail closed (``503``) before any handler runs."""
+    """``services`` (``grants`` for the issue route) is ``None`` only in an application built
+    without that wiring, whose access dependencies fail closed (``503``) before any handler
+    runs."""
     router = APIRouter(prefix="/v1/purchase-requests", tags=["purchase-requests"])
     record = None if services is None else services.record_rejection
 
@@ -197,6 +230,11 @@ def purchase_requests_router(
         if services is None:  # pragma: no cover - unreachable behind the fail-closed access
             raise RuntimeError("purchase requests are not wired")
         return services
+
+    def wired_grants() -> GrantServices:
+        if grants is None:  # pragma: no cover - unreachable behind the fail-closed access
+            raise RuntimeError("grants are not wired")
+        return grants
 
     list_input = admin_input(
         reader_access,
@@ -464,6 +502,50 @@ def purchase_requests_router(
         request_id: str, given: Annotated[AdminRequest[ApproverContext], Depends(decision_input)]
     ) -> Response:
         return decide(request_id, given, wired().deny_purchase_request)
+
+    issue_input = admin_input(
+        issue_access,
+        InputRules(BodyRule.EMPTY),
+        None if grants is None else grants.record_rejection,
+    )
+
+    @router.post(
+        "/{request_id}/authorization",
+        status_code=201,
+        summary="Request a one-time grant for an approved purchase; the backend decides.",
+        responses={
+            201: {"model": GrantIssueResponse, "description": "Issued; grant_token shown once"},
+            200: {
+                "model": GrantIssueResponse,
+                "description": "Re-issued after a lost response: same grant, new grant_token",
+            },
+            **_ISSUE_ERRORS,
+        },
+    )
+    def issue_grant(
+        request_id: str, given: Annotated[AdminRequest[AgentContext], Depends(issue_input)]
+    ) -> Response:
+        origin = given.origin
+        parsed = canonical_uuid(request_id)
+        try:
+            if parsed is None:
+                raise PurchaseRequestNotFoundError()
+            issued = wired_grants().issue_grant(given.caller, parsed)
+        except PurchaseRequestNotFoundError:
+            caller = given.caller
+            wired_grants().record_rejection.not_found(
+                caller.tenant_id, caller.actor, request_id, origin, ResourceType.PURCHASE_REQUEST
+            )
+            raise not_found_problem(origin) from None
+        except ApplicationError as error:
+            raise grant_refusal_problem(error, origin) from None
+        # The token is in this body only; nothing stores it (API_SPEC §17.1).
+        return Response(
+            content=render_grant(issued.view, issued.token),
+            status_code=200 if issued.reissued else 201,
+            media_type="application/json",
+            headers={"Cache-Control": "no-store"},
+        )
 
     return router
 

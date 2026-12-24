@@ -140,7 +140,14 @@ def _with_test_routes(app: FastAPI, services: AgentAuthServices) -> None:
 @pytest.fixture(scope="module")
 def server(postgres: PostgresInstance) -> Iterator[Server]:
     settings = postgres.settings(
-        {"credential_pepper": PEPPER, "credential_pepper_id": PEPPER_ID, "log_level": "INFO"}
+        {
+            "credential_pepper": PEPPER,
+            "credential_pepper_id": PEPPER_ID,
+            "log_level": "INFO",
+            # M5 (ADR-124): the API also refuses to start without a grant hash key.
+            "grant_hash_key": "agentpay-local-only",
+            "grant_hash_key_id": "local",
+        }
     )
     captured: dict[str, Any] = {}
 

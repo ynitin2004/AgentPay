@@ -272,6 +272,23 @@ def test_r17_anything_but_a_canonical_id_is_recorded_without_the_value(requested
     assert requested not in repr(row) or requested == ""
 
 
+@pytest.mark.parametrize("requested", [str(uuid.uuid4()), "not-a-uuid"])
+def test_r17_on_a_grant_or_execution_path_never_stores_the_id(requested: str) -> None:
+    """M5-05c: no audit resource type names a grant or an execution (DATA_MODEL §9.8, §19.16),
+    so the row is written without the ID rather than refused by the record rule."""
+    store = IdentityStore()
+    failures = _failures()
+
+    _recorder(store, failures).not_found(TENANT, HUMAN, requested, ORIGIN, resource_type=None)
+
+    (row,) = store.state.audit
+    assert row.action is AuditAction.RESOURCE_NOT_FOUND
+    assert (row.resource_type, row.resource_id) == (None, None)
+    assert row.metadata["requested_id_valid"] is False
+    assert requested not in repr(row)
+    assert _failure_count(failures, "audit_events") == 0
+
+
 def test_r18_records_the_field_names_sorted_and_once() -> None:
     store = IdentityStore()
 

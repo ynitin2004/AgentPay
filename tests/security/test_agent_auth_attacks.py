@@ -594,6 +594,9 @@ def running_api(tmp_path: Path) -> Iterator[tuple[str, Callable[[], str]]]:
                 | {
                     "AGENTPAY_CREDENTIAL_PEPPER": LOCAL_ONLY_PEPPER,
                     "AGENTPAY_CREDENTIAL_PEPPER_ID": "local",
+                    # M5 (ADR-124): the API also refuses to start without a grant hash key.
+                    "AGENTPAY_GRANT_HASH_KEY": "agentpay-local-only",
+                    "AGENTPAY_GRANT_HASH_KEY_ID": "local",
                     "AGENTPAY_API_PORT": str(port),
                     "AGENTPAY_POSTGRES_PORT": str(closed_db_port),
                 }

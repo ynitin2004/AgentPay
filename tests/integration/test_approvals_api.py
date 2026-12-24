@@ -64,6 +64,7 @@ REPRESENTATION_KEYS = {
     "request_id", "tenant_id", "agent_id", "merchant_id", "amount_minor", "currency", "purpose",
     "description", "status", "decision", "reason_codes", "policy_version_id", "policy_version",
     "reservation", "created_at", "updated_at", "expires_at", "approval",
+    "grant", "execution",  # M5 (API_SPEC §17.11)
 }  # fmt: skip
 APPROVAL_KEYS = {
     "approval_id", "action", "outcome", "approver", "note", "revalidation", "decided_at",

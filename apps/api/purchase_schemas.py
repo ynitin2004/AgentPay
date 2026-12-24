@@ -20,6 +20,7 @@ from agentpay.application.purchase_views import (
     ReservationView,
 )
 from agentpay.audit.records import audit_timestamp
+from apps.api.grant_schemas import PurchaseExecutionResponse, PurchaseGrantResponse
 
 
 class CreatePurchaseRequestBody(BaseModel):
@@ -143,6 +144,10 @@ class PurchaseRequestResponse(BaseModel):
     ``DENY``."""
     approval: ApprovalResponse | None
     """M4 (§16.2): always present; ``null`` until an approve or deny is recorded."""
+    grant: PurchaseGrantResponse | None
+    """M5 (§17.11): always present; ``null`` until a grant is issued."""
+    execution: PurchaseExecutionResponse | None
+    """M5 (§17.11): always present; ``null`` until the grant is claimed."""
 
     @classmethod
     def of(cls, view: PurchaseRequestView) -> PurchaseRequestResponse:
@@ -169,6 +174,10 @@ class PurchaseRequestResponse(BaseModel):
             updated_at=audit_timestamp(view.updated_at),
             expires_at=None if view.expires_at is None else audit_timestamp(view.expires_at),
             approval=None if view.approval is None else ApprovalResponse.of(view.approval),
+            grant=None if view.grant is None else PurchaseGrantResponse.of(view.grant),
+            execution=(
+                None if view.execution is None else PurchaseExecutionResponse.of(view.execution)
+            ),
         )
 
 
