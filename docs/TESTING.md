@@ -615,21 +615,34 @@ the defect is fixed, so the marker must then be removed. Current list:
 
 | Test | Defect |
 | --- | --- |
-| `tests/security/test_secret_and_text_scrubbing.py::test_a_quoted_value_cut_by_the_cap_is_not_logged` | M1-21 QA: when the 100,000-character cap falls inside a quoted value with spaces (`password='aa S bb…'`), only the first word is redacted and the rest of the value up to the cut is logged |
-| `tests/security/test_secret_and_text_scrubbing.py::test_escaped_json_pairs_are_scrubbed` | M1-21 QA: escaped JSON (`{\"password\": \"S\"}`, `{\'password\': \'S\'}`), e.g. a response body quoted inside an error string, keeps the secret |
-| `tests/security/test_secret_and_text_scrubbing.py::test_header_style_pairs_inside_quoted_strings_are_scrubbed` | M1-21 QA: a `Name: value` pair inside a quoted string (`{"note": "password: S"}`) keeps the secret; rule 5i refuses a name preceded by a quote |
-| `tests/security/test_secret_and_text_scrubbing.py::test_percent_encoded_nested_query_secrets_are_scrubbed` | M1-21 QA: a percent-encoded query inside a query value (`?next=%2Fcb%3Ftoken%3DS`) is not decoded, so the token is logged |
 | `tests/integration/test_security_events_qa.py::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4) | QA-M1-18-1 (Low): `SecurityEventRecord` accepts NUL in `human_issuer` / `human_subject` and lone surrogates in `human_subject` / `request_path`; psycopg refuses NUL (`DataError`) and cannot encode a surrogate (`UnicodeEncodeError`), so the insert fails instead of the record |
+| `tests/security/test_log_scrubbing_m6_qa.py::test_partly_encoded_nested_query_secrets_are_scrubbed` (3) | QA-M6-13-1 (Low): a nested query that is only partly percent-encoded (`?next=/cb%3Ftoken=S`, `?next=/cb?token%3DS`, `?next=/cb%26token=S`) is read neither by rule 5e (needs a literal `?&;#` and `=`) nor by the M6-13 encoded pass (needs both encoded), so the token is logged. Not a regression: the same text leaked before M6-13 |
 
-Remaining owners: the four M1-21 scrubbing rows (7 parametrised cases) are carried by task
-M6-13 (log scrubbing polish); QA-M1-18-1 (4 cases) belongs to the `security_events` writer
-(M1-18) and has no task in `docs/TASKS.md` yet. Checked at M1 close-out
+The four M1-21 scrubbing rows (7 parametrised cases) were fixed by M6-13 (log scrubbing
+polish) and their markers removed; the developer's regression cases are in
+`tests/unit/test_log_scrubbing_polish.py`. QA-M1-18-1 (4 cases) belongs to the `security_events` writer
+(M1-18) and has no task in `docs/TASKS.md` yet; QA-M6-13-1 (3 cases) has no task yet. Checked at M1 close-out
 (2026-12-17, `8cfdd55`): `uv run pytest tests/unit tests/security -q -p no:cacheprovider -rx`
-→ 3022 passed, 7 xfailed (exactly the four M1-21 tests above), 50.5 s; QA-M1-18-1's four
+→ 3022 passed, 7 xfailed (exactly the four M1-21 tests, since fixed by M6-13), 50.5 s; QA-M1-18-1's four
 are in `tests/integration` and were reported xfailed by the per-file Docker run.
 
 Fixed and now asserted normally:
 
+- M6-13 QA verification (2026-12-24, uncommitted QA file on `18f0d83`): the four M1-21 QA
+  scrubbing defects C1-C4 (a quoted value cut by the size cap, escaped JSON pairs, a
+  `Name: value` pair inside a quoted string, a percent-encoded nested query), attacked again in
+  `tests/security/test_log_scrubbing_m6_qa.py` (QA): every C1 head form with both quotes; escaped
+  JSON at one, two, three, seven and eight backslashes, an escaped quote inside the value, an
+  unterminated and a mismatched-level value; encoded queries in either case, up to four `%25`
+  layers, ending at an encoded separator. The status-word allowance is attacked with a secret
+  glued to a status word on either side or through punctuation, the next pair after a kept
+  word, quoted and escaped status words, Cyrillic / fullwidth / combining / zero-width
+  lookalikes, `agp_` / `grt_` / JWT / Bearer values, and field-level redaction (rule 4 stays
+  strict for `{"password": "expired"}`). 21 adversarial shapes at the 100,000-character cap
+  each scrub in under 100 ms. Mutation-checked: accepting any word as a status word (38
+  failures), dropping the escaped reader's backslash check on the closing quote (1 failure:
+  `test_c2_an_escaped_quote_inside_an_escaped_value_does_not_end_it`), and removing the
+  encoded-query pass (15 failures).
 - M1 close-out (`cf13c6b`, strict xfail markers removed, cases pass): QA-M1-17-1b (the admin
   CLI logged the whole exception, so a driver message quoting the issuer or subject could
   reach stderr; it now logs only `error_type` and the correlation ID;
