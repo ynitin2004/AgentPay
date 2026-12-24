@@ -898,7 +898,7 @@ sequenceDiagram
 
 The operator is the platform operator with shell access and the worker's simulator settings, as
 for the other CLI commands (ADR-064). The core API never calls the simulator, so there is no
-route. Alert: gauge `agentpay_executions_reconciliation_required` > 0 (M6-12).
+route. Alert: gauge `agentpay_executions_awaiting_reconciliation` > 0 (M6-12; ADR-150).
 
 ### 18.2 Reconciliation command
 

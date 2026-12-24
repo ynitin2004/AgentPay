@@ -4085,6 +4085,8 @@ Builders refuse any member not listed for the type, any `float`, and any string 
 (a bug, mapped to `500`). Decoding (`agentpay.events.envelope.decode`) is strict: UTF-8 JSON
 object, `json.loads` with `parse_float`/`parse_constant` raising and duplicate keys refused,
 exactly the nine envelope members, known `event_type`; anything else raises `InvalidEnvelope`.
+Payloads are decoded strictly too (ADR-150): a version-1 consumer refuses any payload member not
+listed above, so adding a member, optional or not, needs a new `schema_version` of that type.
 
 ### 20.5 Outbox writes per use case (M6-02)
 
@@ -4238,7 +4240,7 @@ simulator record (if step 3 sent) is now definitive, so a re-run takes step 2's 
 resolvers: the second blocks at step 4, then step 6 matches 0 rows. Repository methods needed
 (added by M6-02c): `ExecutionAttemptRepository.get_for_operator(execution_id)` and
 `.resolve_reconciliation(...)`. Gauge: the execution worker sets
-`agentpay_executions_reconciliation_required` from `SELECT count(*) FROM
+`agentpay_executions_awaiting_reconciliation` (ADR-150) from `SELECT count(*) FROM
 agentpay.execution_attempts WHERE status = 'RECONCILIATION_REQUIRED'` (over the §20.3 partial
 index) at most every 30 s.
 
@@ -4331,7 +4333,7 @@ values is a performance claim.
 | `agentpay_consumer_events_total` | counter, `consumer`, `outcome` ∈ `processed`, `duplicate`, `ignored`, `retried`, `dead_lettered` | consumer base |
 | `agentpay_consumer_lag_messages` | gauge, `consumer`, `topic`, `partition` (bounded by the partition counts) | consumer base |
 | `agentpay_dlq_events_total` | counter, `consumer`, `reason` ∈ `invalid_envelope`, `unsupported_schema_version`, `handler_failed` | consumer base |
-| `agentpay_executions_reconciliation_required` | gauge | execution worker |
+| `agentpay_executions_awaiting_reconciliation` | gauge (named apart from the M5 counter `agentpay_executions_reconciliation_required_total` so both share one registry; ADR-150) | execution worker |
 | `agentpay_reconciliation_discrepancies` | gauge, `check` ∈ `a`, `b`, `c_prime`, `d_prime`, `e` | janitor |
 | `agentpay_rate_limited_total` | counter, `class`, `principal_type` | API |
 | `agentpay_rate_limit_unavailable_total` | counter, `class`, `outcome` ∈ `refused`, `allowed` | API |
@@ -4351,7 +4353,7 @@ Resource: the purchase request (§19.16 rule). No schema change (`operator` exis
 
 | Layer | M6 content |
 | --- | --- |
-| `agentpay.events` (new, pure; purity contract) | `catalogue.py` (types, versions, topics, aggregate types), `envelope.py` (`Envelope`, `encode`, strict `decode`, `InvalidEnvelope`), `payloads.py` (one builder per type, §20.4) |
+| `agentpay.events` (new, pure; purity contract) | `catalogue.py` (types, versions, topics, aggregate types), `envelope.py` (`Envelope`, `encode`, strict `decode`, `InvalidEnvelope`), `payloads.py` (one builder per type, §20.4), `backoff.py` (ADR-141/142 full-jitter constants: publisher base 1 s cap 60 s, consumer base 0.5 s cap 30 s); `UnsupportedSchemaVersion` is raised by `decode` apart from `InvalidEnvelope` (ADR-142 DLQ reasons) |
 | `agentpay.application` | `outbox.py` (`record_event`); `check_reconciliation.py` (ADR-146); `publish_outbox.py` (P1–P4 over an `OutboxStore` port and a `Producer` port); `purge_delivery_records.py`; `consume_event.py` (inbox + handler over an `InboxStore` port); `handle_execution_requested.py`; `resolve_execution.py` (`SimulatorRecordReader` port); repository protocol `OutboxEventRepository`; execution repository methods of §20.9 |
 | `agentpay.infrastructure` | `db/tables.py`; `db/repositories.py` (outbox insert); `db/outbox_store.py` (P1, P3, P4, gauges); `db/delivery_retention.py` (both §20.10 purges); `db/inbox.py` (inbox insert); `db/execution_dispatch.py` (event-path TX-A); `db/reconciliation.py` (g); `broker/config.py`, `broker/topics.py` (`ensure_topics`), `broker/producer.py`, `broker/consumer.py`, `broker/dlq.py`; `rate_limit.py` (Redis and memory backends); `simulator_client.py` (record read) |
 | `apps/api` | `rate_limits.py` (classes, limits, problem mapping); `auth.py` (the call after authentication) |
