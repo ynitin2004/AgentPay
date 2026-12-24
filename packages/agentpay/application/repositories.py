@@ -22,6 +22,7 @@ from typing import Protocol
 from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
+from agentpay.domain.execution import AttemptErrorCode, ExecutionStatus, FailureCode
 from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
@@ -606,8 +607,9 @@ class IdempotencyRecordRepository(Protocol):
         ...
 
     def delete_claim(self, tenant_id: uuid.UUID, record_id: uuid.UUID) -> bool:
-        """§18.8 step 4 (A3): delete this transaction's own claim while its response is still
-        empty, so the key is not consumed; ``True`` if one row was deleted."""
+        """§18.8 step 4 (A3), and from M5 §19.9.2 step 9 (an agent-scope ``execution.create``
+        claim): delete this transaction's own claim, of either kind, while its response is
+        still empty, so the key is not consumed; ``True`` if one row was deleted."""
         ...
 
 
@@ -880,6 +882,70 @@ class AuthorizationGrantRepository(Protocol):
     ) -> ExpiredGrant | None:
         """Step G1 (§19.12): the request's ``ISSUED`` grant ``-> EXPIRED``, ``closed_at = now``.
         What changed, or ``None`` when no ``ISSUED`` grant exists."""
+        ...
+
+    # M5-05b
+    def claim(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, now: datetime) -> bool:
+        """Execute claim (§19.9.2 step 10): ``ISSUED -> CLAIMED``, ``claimed_at = now``,
+        ``updated_at = GREATEST(updated_at, now)`` ``WHERE ... AND status = 'ISSUED' AND
+        expires_at > now`` (T-18). ``True`` if one row changed."""
+        ...
+
+
+# M5-05b
+@dataclass(frozen=True, slots=True)
+class ExecutionRow:
+    """One ``execution_attempts`` row (DATA_MODEL §19.3; ADR-125). ``id`` is the
+    ``execution_id``. The binding (tenant, agent, request, grant, merchant, amount, currency)
+    and ``created_at`` never change."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    grant_id: uuid.UUID
+    merchant_id: str
+    amount_minor: int
+    currency: str
+    status: ExecutionStatus
+    attempt_count: int
+    next_attempt_at: datetime
+    lease_expires_at: datetime | None
+    outcome_uncertain: bool
+    last_error_code: AttemptErrorCode | None
+    failure_code: FailureCode | None
+    simulator_reference: str | None
+    result_recorded_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None
+
+    def __repr__(self) -> str:
+        return f"ExecutionRow(id={self.id!s}, status={self.status.value})"
+
+
+# M5-05b
+class ExecutionAttemptRepository(Protocol):
+    """``execution_attempts`` (DATA_MODEL §19.3, §19.5, §19.9.2, §19.9.4). Never ``DELETE``.
+    Every constraint or trigger violation propagates (``500``, §19.18). Position 8 of the
+    global lock order (§19.17); the claim's insert is a fresh row nobody else can know."""
+
+    def add(self, execution: ExecutionRow) -> None:
+        """Insert the ``PENDING`` execution of a claim (§19.9.2 step 10)."""
+        ...
+
+    def get(
+        self, tenant_id: uuid.UUID, execution_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> ExecutionRow | None:
+        """Unlocked read by primary key in ``tenant_id`` (and of ``agent_id`` when given),
+        §19.9.4; ``None`` when absent."""
+        ...
+
+    def id_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> uuid.UUID | None:
+        """The request's execution ID through ``execution_attempts_purchase_key``, unlocked
+        (the execute replay's ``Location``, §19.9.2 step 3); ``None`` when it has none."""
         ...
 
 

@@ -18,6 +18,7 @@ from agentpay.infrastructure.db.repositories import (
     SqlAuthorizationGrantRepository,
     SqlBudgetBucketRepository,
     SqlCredentialRepository,
+    SqlExecutionAttemptRepository,  # M5-05b
     SqlHumanPrincipalRepository,
     SqlIdempotencyRecordRepository,
     SqlPolicyVersionRepository,
@@ -58,6 +59,8 @@ class SqlUnitOfWork:
         self._security_events: SqlSecurityEventRepository | None = None
         self._approvals: SqlApprovalRepository | None = None
         self._authorization_grants: SqlAuthorizationGrantRepository | None = None
+        # M5-05b
+        self._execution_attempts: SqlExecutionAttemptRepository | None = None
         self._lock_timeout_error: type[ApplicationError] | None = None
         self._committed = False
 
@@ -87,6 +90,8 @@ class SqlUnitOfWork:
         self._security_events = SqlSecurityEventRepository(connection)
         self._approvals = SqlApprovalRepository(connection)
         self._authorization_grants = SqlAuthorizationGrantRepository(connection)
+        # M5-05b
+        self._execution_attempts = SqlExecutionAttemptRepository(connection)
         return self
 
     def __exit__(
@@ -223,6 +228,13 @@ class SqlUnitOfWork:
         if self._authorization_grants is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._authorization_grants
+
+    # M5-05b
+    @property
+    def execution_attempts(self) -> SqlExecutionAttemptRepository:
+        if self._execution_attempts is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._execution_attempts
 
 
 def sql_unit_of_work_factory(engine: sa.Engine) -> UnitOfWorkFactory:

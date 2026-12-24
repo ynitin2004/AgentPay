@@ -70,6 +70,22 @@ def test_catalogue_matches_data_model() -> None:
         "grant.expired",
         "purchase_request.revalidation_denied",
         "purchase_request.cancelled",
+        # M5-05b's part.
+        "grant.rejected",
+        "execution.requested",
+        "execution.idempotency_conflict",
+    }
+    assert METADATA_KEYS[AuditAction.GRANT_REJECTED] == {"grant_id", "reason", "fields"}
+    assert METADATA_KEYS[AuditAction.EXECUTION_REQUESTED] == {
+        "execution_id",
+        "grant_id",
+        "revalidation_decision",
+        "revalidation_reason_codes",
+        "revalidation_policy_version_id",
+    }
+    assert METADATA_KEYS[AuditAction.EXECUTION_IDEMPOTENCY_CONFLICT] == {
+        "operation",
+        "idempotency_key_sha256",
     }
     # DATA_MODEL §19.16: never the token, the grant hash or its key ID.
     issue_keys = {

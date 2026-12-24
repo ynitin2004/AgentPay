@@ -37,6 +37,10 @@ class AuditAction(StrEnum):
     GRANT_EXPIRED = "grant.expired"
     PURCHASE_REQUEST_REVALIDATION_DENIED = "purchase_request.revalidation_denied"
     PURCHASE_REQUEST_CANCELLED = "purchase_request.cancelled"
+    # M5-05b: execute claim.
+    GRANT_REJECTED = "grant.rejected"
+    EXECUTION_REQUESTED = "execution.requested"
+    EXECUTION_IDEMPOTENCY_CONFLICT = "execution.idempotency_conflict"
 
 
 class ResourceType(StrEnum):
@@ -151,6 +155,20 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     AuditAction.PURCHASE_REQUEST_CANCELLED: frozenset(
         {"boundary", "reason", "grant_id", "reservation_id"}
     ),
+    # M5-05b. grant.rejected: own transaction; ``fields`` names the differing binding members
+    # (binding_mismatch only), never the asserted values or the token.
+    AuditAction.GRANT_REJECTED: frozenset({"grant_id", "reason", "fields"}),
+    AuditAction.EXECUTION_REQUESTED: frozenset(
+        {
+            "execution_id",
+            "grant_id",
+            "revalidation_decision",
+            "revalidation_reason_codes",
+            "revalidation_policy_version_id",
+        }
+    ),
+    # A SHA-256 of the key, never the key (ADR-084); own transaction.
+    AuditAction.EXECUTION_IDEMPOTENCY_CONFLICT: frozenset({"operation", "idempotency_key_sha256"}),
 }
 
 AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "agent_revoked"})

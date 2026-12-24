@@ -171,8 +171,8 @@ def purchase_services(
             render_purchase_request,
             reservation_ttl_seconds=reservation_ttl_seconds,
         ),
-        list_purchase_requests=ListPurchaseRequests(uow_factory),
-        get_purchase_request=GetPurchaseRequest(uow_factory),
+        list_purchase_requests=ListPurchaseRequests(uow_factory, clock),
+        get_purchase_request=GetPurchaseRequest(uow_factory, clock),
         # Approve and deny answer a human, so the stored 200 shows approver and note (§16.2).
         approve_purchase_request=ApprovePurchaseRequest(
             uow_factory, clock, ids, render_purchase_request

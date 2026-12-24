@@ -211,6 +211,46 @@ class ApprovalRequiredError(ApplicationError):
     request_status = PurchaseStatus.CANCELLED
 
 
+# M5-05b
+class InvalidGrantError(ApplicationError):
+    """Execute whose ``grant_token`` does not verify against the grant's current hash
+    (DATA_MODEL §19.9.2 step 5). ``403``; ``grant.rejected`` (``token_mismatch``) is written in
+    its own transaction; nothing claimed, the key not consumed."""
+
+    code = "invalid_grant"
+
+
+# M5-05b
+class GrantBindingMismatchError(ApplicationError):
+    """Execute whose ``merchant_id``, ``amount_minor`` or ``currency`` differs from the grant's
+    binding (§19.9.2 step 6). ``fields`` names the differing members, in body order, for the
+    audit row only; the asserted values are never kept. ``409``; nothing claimed."""
+
+    code = "grant_binding_mismatch"
+
+    def __init__(self, fields: tuple[str, ...]) -> None:
+        super().__init__("grant binding mismatch")
+        self.fields = fields
+
+
+# M5-05b
+class ExecutionNotFoundError(ApplicationError):
+    """No such execution visible to the caller: unknown, another tenant's, or (for an agent)
+    one of another agent's requests are indistinguishable (API_SPEC §17.5). ``404``."""
+
+    code = "not_found"
+
+
+# M5-05b
+class InvalidExecutionRequestError(ValueError):
+    """An execute body that breaks API_SPEC §17.4 (``422 validation_error``). ``field`` is the
+    body member; the message never echoes caller input, and never the token."""
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
 class CredentialNoLongerValidError(ApplicationError):
     """The identity re-check inside a create transaction (ADR-083) found the agent revoked or
     the presenting credential revoked or expired since authentication: ``401``. ``reason`` is
@@ -247,6 +287,12 @@ class InvariantViolationError(ApplicationError):
 
 class CredentialHashCollisionError(InvariantViolationError):
     """Two credentials hashed to the same value: the random source is broken (DATA_MODEL §12)."""
+
+
+# M5-05b
+class GrantKeyUnavailableError(InvariantViolationError):
+    """The grant's ``hash_key_id`` is not in this process's keyring (DATA_MODEL §19.6, F-92):
+    fail closed, ``500 internal_error``, rolled back, ERROR log ``grant.key_unavailable``."""
 
 
 class AdminCommandRefusedError(Exception):
