@@ -9,11 +9,14 @@ MAX_SCOPES = 16
 
 
 class Scope(StrEnum):
-    """Scopes accepted at issue in M1. Later milestones add theirs with the matching migration,
-    which widens ``agent_credentials_scopes_valid``."""
+    """Scopes accepted at issue. Each milestone adds its own with the matching migration, which
+    widens ``agent_credentials_scopes_valid`` (M5: DATA_MODEL §19.3)."""
 
     PURCHASE_CREATE = "purchase:create"
     PURCHASE_READ = "purchase:read"
+    # M5 (ADR-113, ADR-122): issue, execute and revoke a grant; read executions.
+    EXECUTION_CREATE = "execution:create"
+    EXECUTION_READ = "execution:read"
 
 
 class InvalidScopesError(ValueError):

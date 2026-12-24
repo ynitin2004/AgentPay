@@ -1,12 +1,12 @@
-"""Purchase-request statuses, policy decisions and reason codes (DATA_MODEL §16.6, §16.15, §18.4).
+"""Purchase-request statuses, policy decisions and reason codes (DATA_MODEL §16.6, §16.15, §19.4).
 
 Pure: standard library only.
 
-- The status set is plan §6's, but the transition table is exactly the one the database trigger
-  ``forbid_purchase_request_reopen`` enforces from M4 (DATA_MODEL §18.4, ADR-107): the domain
-  never calls legal a move the database refuses. M5 widens both together.
-- ``CANCELLED`` stays unreachable in M4 (ADR-103); ``AUTHORIZED``, ``EXECUTING``, ``SUCCEEDED``
-  and ``FAILED`` have no incoming edge until M5.
+- The status set is plan §6's, and the transition table is exactly the one the database trigger
+  ``forbid_purchase_request_reopen`` enforces from M5 (DATA_MODEL §19.4 = API_SPEC §17.10,
+  ADR-127 widening ADR-107 (5)): the domain never calls legal a move the database refuses.
+- ``EXECUTING`` leaves only by settlement (``SUCCEEDED``/``FAILED``): once a grant is claimed,
+  nothing expires, denies or cancels the purchase (A19, ADR-052).
 """
 
 from __future__ import annotations
@@ -95,14 +95,29 @@ _INITIAL_STATUS: Final[Mapping[Decision, PurchaseStatus]] = MappingProxyType(
 # The statuses a request may be inserted in (trigger: purchase_requests_created_status).
 BORN_STATUSES: Final = frozenset(_INITIAL_STATUS.values())
 
-# DATA_MODEL §18.4. Terminal statuses have no entry, so they can never be left; nor can the
-# M5 statuses, which nothing reaches yet.
+# DATA_MODEL §19.4. Terminal statuses have no entry, so they can never be left.
 TRANSITIONS: Final[Mapping[PurchaseStatus, frozenset[PurchaseStatus]]] = MappingProxyType(
     {
         PurchaseStatus.PENDING_APPROVAL: frozenset(
             {PurchaseStatus.APPROVED, PurchaseStatus.DENIED, PurchaseStatus.EXPIRED}
         ),
-        PurchaseStatus.APPROVED: frozenset({PurchaseStatus.EXPIRED}),
+        PurchaseStatus.APPROVED: frozenset(
+            {
+                PurchaseStatus.EXPIRED,
+                PurchaseStatus.AUTHORIZED,
+                PurchaseStatus.DENIED,
+                PurchaseStatus.CANCELLED,
+            }
+        ),
+        PurchaseStatus.AUTHORIZED: frozenset(
+            {
+                PurchaseStatus.EXECUTING,
+                PurchaseStatus.DENIED,
+                PurchaseStatus.CANCELLED,
+                PurchaseStatus.EXPIRED,
+            }
+        ),
+        PurchaseStatus.EXECUTING: frozenset({PurchaseStatus.SUCCEEDED, PurchaseStatus.FAILED}),
     }
 )
 

@@ -1,4 +1,6 @@
-"""Canonical hashes: purchase request, policy content, approval action (ADR-086, ADR-106).
+"""Canonical hashes: purchase request, policy content, approval action, execution request.
+
+ADR-086, ADR-106, ADR-126.
 
 DATA_MODEL §16.7 and §18.3. All hashes are ``SHA-256(prefix + canonical_bytes(obj))`` and are
 returned as the raw 32 bytes stored in the ``bytea`` columns (``purchase_requests.request_hash``,
@@ -35,6 +37,10 @@ The request id is hashed in ``str(uuid.UUID(...))`` form, so any accepted spelli
 hashes the same; the note is NFC-normalised here as well as by validation (idempotent) and is
 JSON ``null`` when absent. The operation is part of the idempotency scope, not of this hash.
 
+The execution request hash (DATA_MODEL §19.3, ADR-126) follows the same rule over exactly
+``amount_minor``, ``currency`` (upper case), ``grant_id`` (``str(uuid.UUID(...))``) and
+``merchant_id`` (as validated); the grant token is never part of it.
+
 The policy content hash is taken over the canonical policy document exactly as given; building
 that document (sorting, defaults, ``valid_until`` formatting) belongs to
 ``agentpay.policy.document`` (DATA_MODEL §16.15). This module only checks that the document has
@@ -53,6 +59,7 @@ from typing import Final
 REQUEST_HASH_PREFIX: Final = b"agentpay.purchase-request.v1\x00"
 POLICY_DOCUMENT_HASH_PREFIX: Final = b"agentpay.policy-document.v1\x00"
 APPROVAL_ACTION_HASH_PREFIX: Final = b"agentpay.approval-action.v1\x00"
+EXECUTION_REQUEST_HASH_PREFIX: Final = b"agentpay.execution-request.v1\x00"
 
 POLICY_DOCUMENT_KEYS: Final = frozenset(
     {"allowed_merchants", "blocked_merchants", "limits", "valid_until"}
@@ -140,6 +147,50 @@ def approval_request_hash(*, request_id: uuid.UUID | str, note: str | None) -> b
     return _digest(
         APPROVAL_ACTION_HASH_PREFIX, canonical_approval_action(request_id=request_id, note=note)
     )
+
+
+def canonical_execution_request(
+    *, grant_id: uuid.UUID | str, merchant_id: str, amount_minor: int, currency: str
+) -> dict[str, object]:
+    """The object hashed for an execute call (DATA_MODEL §19.3, ADR-126).
+
+    ``grant_token`` is never an input: a secret must not reach an idempotency record.
+    """
+    if not isinstance(amount_minor, int) or isinstance(amount_minor, bool):
+        raise TypeError("amount_minor must be an int")
+    if not isinstance(merchant_id, str):
+        raise TypeError("merchant_id must be a str")
+    if not isinstance(currency, str):
+        raise TypeError("currency must be a str")
+    if not (len(currency) == 3 and currency.isascii() and currency.isalpha()):
+        raise ValueError("currency must be three ASCII letters")
+    return {
+        "amount_minor": amount_minor,
+        "currency": currency.upper(),
+        "grant_id": _canonical_uuid(grant_id, "grant_id"),
+        "merchant_id": merchant_id,
+    }
+
+
+def execution_request_hash(
+    *, grant_id: uuid.UUID | str, merchant_id: str, amount_minor: int, currency: str
+) -> bytes:
+    """32-byte execution request hash (``request_hash`` of ``execution.create`` records)."""
+    return _digest(
+        EXECUTION_REQUEST_HASH_PREFIX,
+        canonical_execution_request(
+            grant_id=grant_id, merchant_id=merchant_id, amount_minor=amount_minor, currency=currency
+        ),
+    )
+
+
+def _canonical_uuid(value: uuid.UUID | str, name: str) -> str:
+    if isinstance(value, uuid.UUID):
+        return str(value)
+    if isinstance(value, str):
+        # uuid.UUID raises ValueError for anything that is not a UUID spelling.
+        return str(uuid.UUID(value))
+    raise TypeError(f"{name} must be a UUID or a str")
 
 
 def policy_content_hash(document: Mapping[str, object]) -> bytes:
