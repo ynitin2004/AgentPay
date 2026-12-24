@@ -39,8 +39,9 @@ Date every environment fact. Delete entries that stop being true; do not append 
   CI's integration step runs every file in one pytest process, so test-isolation bugs show only
   there: run `uv run pytest tests/integration tests/security` once (under the Docker lock) before
   pushing. CI failures are readable without sign-in as public annotations (ADR-078). The API process
-  needs `AGENTPAY_CREDENTIAL_PEPPER`, `AGENTPAY_CREDENTIAL_PEPPER_ID` and the app-role
-  password to start (local literals in `compose.yaml`, `Makefile`, `.env.example`).
+  needs `AGENTPAY_CREDENTIAL_PEPPER`, `AGENTPAY_CREDENTIAL_PEPPER_ID`, the app-role
+  password and, from M5, `AGENTPAY_GRANT_HASH_KEY` / `AGENTPAY_GRANT_HASH_KEY_ID` to start
+  (local literals in `compose.yaml`, `Makefile`, `.env.example`, CI env).
 - The repository on GitHub is public: never commit local paths, account details, or secrets.
 
 ## Local stack (checked 2026-12-17)

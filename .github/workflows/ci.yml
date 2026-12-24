@@ -93,6 +93,9 @@ jobs:
       AGENTPAY_POSTGRES_DB: agentpay
       AGENTPAY_POSTGRES_MIGRATION_PASSWORD: agentpay-local-only
       AGENTPAY_POSTGRES_APP_PASSWORD: agentpay-local-only
+      # Grant hash key (ADR-124): the local-only literal, for any step that starts the API.
+      AGENTPAY_GRANT_HASH_KEY: agentpay-local-only
+      AGENTPAY_GRANT_HASH_KEY_ID: local
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

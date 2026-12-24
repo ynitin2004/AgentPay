@@ -22,6 +22,7 @@ from typing import Protocol
 from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
+from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
@@ -493,11 +494,35 @@ class PurchaseRequestRepository(Protocol):
         ...
 
     def lock(
-        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, skip_locked: bool
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        skip_locked: bool,
+        agent_id: uuid.UUID | None = None,
     ) -> LockedPurchaseRequest | None:
         """``SELECT ... FOR UPDATE`` (``SKIP LOCKED`` when ``skip_locked``), position 6 of the
-        global lock order (DATA_MODEL §18.12). ``None`` when absent, or, with ``skip_locked``,
-        when another transaction holds the row."""
+        global lock order (DATA_MODEL §18.12, §19.17). With ``agent_id``, only that agent's
+        request (``AND agent_id = :a``, DATA_MODEL §19.9.1 step 2), so another agent's row is
+        never locked. ``None`` when absent, or, with ``skip_locked``, when another transaction
+        holds the row."""
+        ...
+
+    def transition(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        from_status: PurchaseStatus,
+        to_status: PurchaseStatus,
+        now: datetime,
+        before_deadline: bool = False,
+    ) -> bool:
+        """An M5 move of the request (DATA_MODEL §19.9): ``UPDATE ... SET status = to_status,
+        updated_at = GREATEST(updated_at, now) WHERE tenant_id AND id AND status =
+        from_status`` (with ``before_deadline`` also ``AND expires_at > now``, the late-revoke
+        guard of §19.9.3 step 5). ``True`` if one row changed. ``ValueError`` for a move the
+        domain transition table does not allow; expiry has its own method (``expire``)."""
         ...
 
     def expire(
@@ -644,6 +669,12 @@ class ApprovalRepository(Protocol):
         """The approval's purchase request, unlocked; ``None`` when absent."""
         ...
 
+    def has_approved(self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID) -> bool:
+        """Whether the request has an approval with ``outcome = 'APPROVED'``, read through
+        ``approvals_purchase_key`` without a lock (approvals are immutable; DATA_MODEL §19.7
+        B3/B4)."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class BudgetBucketRow:
@@ -757,6 +788,98 @@ class SpendingReservationRepository(Protocol):
     ) -> SpendingReservationRow | None:
         """§18.8 step 5: ``SELECT ... FOR UPDATE`` the purchase's reservation (position 8 of
         the global lock order, after the request); ``None`` when it has none."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class GrantRow:
+    """One ``authorization_grants`` row (DATA_MODEL §19.3). The binding (tenant, agent,
+    request, merchant, amount, currency), ``expires_at`` and ``created_at`` never change."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    merchant_id: str
+    amount_minor: int
+    currency: str
+    grant_hash: bytes
+    hash_key_id: str
+    status: GrantStatus
+    expires_at: datetime
+    created_at: datetime
+    updated_at: datetime
+    claimed_at: datetime | None
+    closed_at: datetime | None
+
+    def __repr__(self) -> str:
+        # The hash is not a secret, but it never leaves the database layer (§19.6).
+        return f"GrantRow(id={self.id!s}, status={self.status.value})"
+
+
+@dataclass(frozen=True, slots=True)
+class ExpiredGrant:
+    """What step G1 (DATA_MODEL §19.12) changed: the grant's ID and its own ``expires_at``."""
+
+    id: uuid.UUID
+    expires_at: datetime
+
+
+class AuthorizationGrantRepository(Protocol):
+    """``authorization_grants`` (DATA_MODEL §19.3, §19.5, §19.9): insert, row locks and the
+    conditional status and hash updates the application role may make. Never ``DELETE``. Every
+    constraint or trigger violation propagates (``500``, §19.18): the use case checked first.
+    Position 7 of the global lock order, after the purchase request (§19.17)."""
+
+    def add(self, grant: GrantRow) -> None:
+        """Insert a new ``ISSUED`` grant (§19.9.1 step 8a)."""
+        ...
+
+    def lock_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> GrantRow | None:
+        """``SELECT ... FOR UPDATE`` the request's grant (``authorization_grants_purchase_key``,
+        §19.9.1 step 4); ``None`` when it has none."""
+        ...
+
+    def lock(
+        self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> GrantRow | None:
+        """``SELECT ... FOR UPDATE`` by primary key in ``tenant_id`` (and of ``agent_id`` when
+        given); ``None`` when absent."""
+        ...
+
+    def purchase_request_of(
+        self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> uuid.UUID | None:
+        """The grant's (immutable) purchase request, unlocked (§19.9.3 step 1); ``None`` when
+        the tenant (or the agent, when given) has no such grant."""
+        ...
+
+    def rekey(
+        self,
+        tenant_id: uuid.UUID,
+        grant_id: uuid.UUID,
+        *,
+        grant_hash: bytes,
+        hash_key_id: str,
+        now: datetime,
+    ) -> bool:
+        """Re-issue (§19.9.1 step 8b): new hash and key ID, ``updated_at = GREATEST(updated_at,
+        now)`` ``WHERE ... AND status = 'ISSUED' AND expires_at > now``. ``True`` if one row
+        changed."""
+        ...
+
+    def revoke(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, now: datetime) -> bool:
+        """``ISSUED -> REVOKED``, ``closed_at = now`` (§19.9.3 step 5, §19.7 at re-issue and
+        execute). ``True`` if one row changed."""
+        ...
+
+    def expire_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID, *, now: datetime
+    ) -> ExpiredGrant | None:
+        """Step G1 (§19.12): the request's ``ISSUED`` grant ``-> EXPIRED``, ``closed_at = now``.
+        What changed, or ``None`` when no ``ISSUED`` grant exists."""
         ...
 
 

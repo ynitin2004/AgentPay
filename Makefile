@@ -11,6 +11,9 @@ export AGENTPAY_POSTGRES_APP_PASSWORD ?= agentpay-local-only
 # refused by the API when AGENTPAY_ENVIRONMENT=hosted.
 export AGENTPAY_CREDENTIAL_PEPPER ?= agentpay-local-only
 export AGENTPAY_CREDENTIAL_PEPPER_ID ?= local
+# Grant hash key for a host-run API (ADR-124): local-only literal, refused when hosted.
+export AGENTPAY_GRANT_HASH_KEY ?= agentpay-local-only
+export AGENTPAY_GRANT_HASH_KEY_ID ?= local
 
 .PHONY: up down ps logs migrate migrate-check verify-db-roles test test-integration test-concurrency check ci-local bench
 

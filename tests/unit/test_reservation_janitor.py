@@ -274,6 +274,7 @@ def test_a_due_open_request_and_its_hold_expire_and_the_amount_leaves_reserved_o
                 "reservation_id": str(seeded.reservation_id),
                 "reservation_status": "EXPIRED",
                 "source": "janitor",
+                "grant_id": None,
             },
         ),
         AuditRecord(
@@ -447,7 +448,8 @@ def test_a_transition_returning_a_deadline_after_now_is_refused() -> None:
 
 @pytest.mark.parametrize(
     "status",
-    [PurchaseStatus.DENIED, PurchaseStatus.EXPIRED, PurchaseStatus.AUTHORIZED],
+    # AUTHORIZED expires from M5 (ADR-128); EXECUTING never does (A19).
+    [PurchaseStatus.DENIED, PurchaseStatus.EXPIRED, PurchaseStatus.EXECUTING],
 )
 def test_a_status_that_does_not_expire_is_refused_before_any_write(status: PurchaseStatus) -> None:
     store = IdentityStore()

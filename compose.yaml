@@ -117,6 +117,9 @@ services:
       # refuses to start without one, and refuses this literal when environment is hosted.
       AGENTPAY_CREDENTIAL_PEPPER: ${AGENTPAY_CREDENTIAL_PEPPER:-agentpay-local-only}
       AGENTPAY_CREDENTIAL_PEPPER_ID: ${AGENTPAY_CREDENTIAL_PEPPER_ID:-local}
+      # Grant hash key (ADR-124): its own local-only literal, not a secret; same refusals.
+      AGENTPAY_GRANT_HASH_KEY: ${AGENTPAY_GRANT_HASH_KEY:-agentpay-local-only}
+      AGENTPAY_GRANT_HASH_KEY_ID: ${AGENTPAY_GRANT_HASH_KEY_ID:-local}
       AGENTPAY_REDIS_HOST: redis
       AGENTPAY_REDIS_PORT: "6379"
       AGENTPAY_REDPANDA_BOOTSTRAP_SERVERS: redpanda:9092

@@ -13,6 +13,11 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
+from agentpay.authorization.lifetime import (
+    DEFAULT_GRANT_TTL_SECONDS,
+    MAX_GRANT_TTL_SECONDS,
+    MIN_GRANT_TTL_SECONDS,
+)
 from agentpay.spending import RESERVATION_TTL_MAX_SECONDS, RESERVATION_TTL_MIN_SECONDS
 
 ENV_PREFIX = "AGENTPAY_"
@@ -116,6 +121,20 @@ class Settings(BaseSettings):
     # Comma-separated key_id:pepper pairs still accepted for verification during a rotation;
     # empty means none. Parsed and checked by credential_keyring_from_settings.
     credential_peppers_previous: SecretStr | None = None
+
+    # ---- M5 grants (DATA_MODEL §19.6, §19.19; ADR-114, ADR-124) ----
+    # Lifetime of a grant from issue, capped by the request deadline; out of range refuses to
+    # start.
+    grant_ttl_seconds: int = Field(
+        default=DEFAULT_GRANT_TTL_SECONDS, ge=MIN_GRANT_TTL_SECONDS, le=MAX_GRANT_TTL_SECONDS
+    )
+    # Grant hash keys: their own secret, never the credential pepper. No defaults; checked by
+    # agentpay.infrastructure.grant_keyring.grant_keyring_from_settings, which refuses to start
+    # the API when they are missing or weak. GRANT_HASH_KEYS_PREVIOUS: comma-separated
+    # key_id:key pairs still accepted for verification during a key change.
+    grant_hash_key: SecretStr | None = None
+    grant_hash_key_id: str | None = None
+    grant_hash_keys_previous: SecretStr | None = None
 
     # Human token verification (DATA_MODEL §6, §13; ADR-061). None of these is a secret: the
     # API holds only a public key and can never mint a token. Unset key: local and test start

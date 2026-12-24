@@ -63,6 +63,45 @@ def test_catalogue_matches_data_model() -> None:
         "approval.revalidation_denied",
         "approval.denied",
         "approval.idempotency_conflict",
+        # DATA_MODEL §19.16, M5-05a's part.
+        "grant.issued",
+        "grant.reissued",
+        "grant.revoked",
+        "grant.expired",
+        "purchase_request.revalidation_denied",
+        "purchase_request.cancelled",
+    }
+    # DATA_MODEL §19.16: never the token, the grant hash or its key ID.
+    issue_keys = {
+        "grant_id",
+        "expires_at",
+        "reservation_id",
+        "revalidation_decision",
+        "revalidation_reason_codes",
+        "revalidation_policy_version_id",
+    }
+    assert METADATA_KEYS[AuditAction.GRANT_ISSUED] == issue_keys
+    assert METADATA_KEYS[AuditAction.GRANT_REISSUED] == issue_keys
+    assert METADATA_KEYS[AuditAction.GRANT_REVOKED] == {
+        "grant_id",
+        "reservation_id",
+        "reservation_status",
+        "request_status",
+    }
+    assert METADATA_KEYS[AuditAction.GRANT_EXPIRED] == {"grant_id", "expires_at"}
+    assert METADATA_KEYS[AuditAction.PURCHASE_REQUEST_REVALIDATION_DENIED] == {
+        "boundary",
+        "grant_id",
+        "reservation_id",
+        "policy_version_id",
+        "decision",
+        "reason_codes",
+    }
+    assert METADATA_KEYS[AuditAction.PURCHASE_REQUEST_CANCELLED] == {
+        "boundary",
+        "reason",
+        "grant_id",
+        "reservation_id",
     }
     # DATA_MODEL §18.11: never the note, a key or a request hash.
     approve_keys = {
@@ -88,13 +127,14 @@ def test_catalogue_matches_data_model() -> None:
         "operation",
         "idempotency_key_sha256",
     }
-    # DATA_MODEL §18.11.
+    # DATA_MODEL §18.11, plus grant_id from §19.12 E4.
     assert METADATA_KEYS[AuditAction.PURCHASE_REQUEST_EXPIRED] == {
         "from_status",
         "expires_at",
         "reservation_id",
         "reservation_status",
         "source",
+        "grant_id",
     }
     # DATA_MODEL §17.11.
     assert METADATA_KEYS[AuditAction.RESERVATION_EXPIRED] == {

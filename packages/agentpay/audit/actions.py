@@ -30,6 +30,13 @@ class AuditAction(StrEnum):
     APPROVAL_REVALIDATION_DENIED = "approval.revalidation_denied"
     APPROVAL_DENIED = "approval.denied"
     APPROVAL_IDEMPOTENCY_CONFLICT = "approval.idempotency_conflict"
+    # M5 grants (DATA_MODEL §19.16), issue, re-issue, revoke and expiry (M5-05a).
+    GRANT_ISSUED = "grant.issued"
+    GRANT_REISSUED = "grant.reissued"
+    GRANT_REVOKED = "grant.revoked"
+    GRANT_EXPIRED = "grant.expired"
+    PURCHASE_REQUEST_REVALIDATION_DENIED = "purchase_request.revalidation_denied"
+    PURCHASE_REQUEST_CANCELLED = "purchase_request.cancelled"
 
 
 class ResourceType(StrEnum):
@@ -51,6 +58,17 @@ _APPROVE_KEYS = frozenset(
         "outcome",
         "reservation_id",
         "reservation_status",
+        "revalidation_decision",
+        "revalidation_reason_codes",
+        "revalidation_policy_version_id",
+    }
+)
+
+_GRANT_ISSUE_KEYS = frozenset(
+    {
+        "grant_id",
+        "expires_at",
+        "reservation_id",
         "revalidation_decision",
         "revalidation_reason_codes",
         "revalidation_policy_version_id",
@@ -94,8 +112,9 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     # Written by the expiry operation (janitor or a past-deadline approve/deny), actor system
     # (DATA_MODEL §18.11, ADR-096, ADR-109). reservation_id and reservation_status are null when
     # the request has no reservation (an M2-era row).
+    # grant_id from M5 (DATA_MODEL §19.12 E4): the grant G1 expired, or null.
     AuditAction.PURCHASE_REQUEST_EXPIRED: frozenset(
-        {"from_status", "expires_at", "reservation_id", "reservation_status", "source"}
+        {"from_status", "expires_at", "reservation_id", "reservation_status", "source", "grant_id"}
     ),
     # Written beside purchase_request.expired when the hold moved, actor system (§17.11).
     AuditAction.RESERVATION_EXPIRED: frozenset(
@@ -110,6 +129,28 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     ),
     # A SHA-256 of the key, never the key (ADR-084); resource: the stored record's request.
     AuditAction.APPROVAL_IDEMPOTENCY_CONFLICT: frozenset({"operation", "idempotency_key_sha256"}),
+    # ---- M5 grants (DATA_MODEL §19.16). Resource: the purchase request. Never the token, the
+    # hash or its key ID.
+    AuditAction.GRANT_ISSUED: _GRANT_ISSUE_KEYS,
+    AuditAction.GRANT_REISSUED: _GRANT_ISSUE_KEYS,
+    AuditAction.GRANT_REVOKED: frozenset(
+        {"grant_id", "reservation_id", "reservation_status", "request_status"}
+    ),
+    # Actor system: the expiry operation's step G1 (janitor or a late revoke, ADR-134).
+    AuditAction.GRANT_EXPIRED: frozenset({"grant_id", "expires_at"}),
+    AuditAction.PURCHASE_REQUEST_REVALIDATION_DENIED: frozenset(
+        {
+            "boundary",
+            "grant_id",
+            "reservation_id",
+            "policy_version_id",
+            "decision",
+            "reason_codes",
+        }
+    ),
+    AuditAction.PURCHASE_REQUEST_CANCELLED: frozenset(
+        {"boundary", "reason", "grant_id", "reservation_id"}
+    ),
 }
 
 AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "agent_revoked"})

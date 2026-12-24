@@ -43,6 +43,19 @@ class CredentialKeyring(Protocol):
         ...
 
 
+class GrantKeyring(Protocol):
+    """The grant hash keys this process holds (DATA_MODEL §19.6, ADR-124): its own secret,
+    never the credential pepper. Same shape as ``CredentialKeyring``."""
+
+    def current(self) -> tuple[str, Secret]:
+        """``(key_id, key)`` used for every new grant hash (issue and re-issue)."""
+        ...
+
+    def get(self, key_id: str) -> Secret | None:
+        """The key named ``key_id`` (current or previous), or ``None`` if it is not loaded."""
+        ...
+
+
 class HumanTokenVerifier(Protocol):
     """Checks a presented JWT (DATA_MODEL §6). Runs before any transaction opens."""
 

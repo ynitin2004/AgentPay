@@ -42,6 +42,8 @@ from agentpay.application.repositories import (
     ApprovalRow,
     BudgetBucketRow,
     CredentialRow,
+    ExpiredGrant,
+    GrantRow,
     HumanAuthorityRow,
     HumanIdempotencyRecordRow,
     HumanPrincipalRow,
@@ -57,7 +59,9 @@ from agentpay.application.repositories import (
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
+from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
+from agentpay.domain.purchase import can_transition as purchase_can_transition
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import (
@@ -67,6 +71,9 @@ from agentpay.identity.credentials import (
 )
 from agentpay.identity.principals import Role
 from agentpay.identity.scopes import Scope
+from agentpay.infrastructure.db._wave1_standin_tables import (  # M5-03: db.tables
+    authorization_grants,
+)
 from agentpay.infrastructure.db.tables import (
     CURRENT_CREDENTIAL_PREDICATE,
     agent_credentials,
@@ -1013,7 +1020,12 @@ class SqlPurchaseRequestRepository:
         return [_purchase_view(row) for row in self._connection.execute(statement).mappings()]
 
     def lock(
-        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, skip_locked: bool
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        skip_locked: bool,
+        agent_id: uuid.UUID | None = None,
     ) -> LockedPurchaseRequest | None:
         # FOR UPDATE needs the UPDATE column grant on status, updated_at (§18.5). A lock-wait
         # timeout (skip_locked=False) propagates; the caller decides what it means (§18.13).
@@ -1032,6 +1044,9 @@ class SqlPurchaseRequestRepository:
             .where(_pr.tenant_id == tenant_id, _pr.id == request_id)
             .with_for_update(skip_locked=skip_locked)
         )
+        if agent_id is not None:
+            # §19.9.1 step 2: another agent's request is never locked, only "not found".
+            statement = statement.where(_pr.agent_id == agent_id)
         row = self._connection.execute(statement).mappings().one_or_none()
         if row is None:
             return None
@@ -1103,6 +1118,37 @@ class SqlPurchaseRequestRepository:
             )
         )
         return result.rowcount == 1
+
+    def transition(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        from_status: PurchaseStatus,
+        to_status: PurchaseStatus,
+        now: datetime,
+        before_deadline: bool = False,
+    ) -> bool:
+        # M5 moves (DATA_MODEL §19.9); the trigger enforces the same table (ADR-127).
+        if to_status is PurchaseStatus.EXPIRED or not purchase_can_transition(
+            from_status, to_status
+        ):
+            raise ValueError(f"{from_status} -> {to_status} is not a transition use cases make")
+        statement = (
+            sa.update(purchase_requests)
+            .where(
+                _pr.tenant_id == tenant_id,
+                _pr.id == request_id,
+                _pr.status == from_status.value,
+            )
+            .values(
+                status=to_status.value,
+                updated_at=sa.func.greatest(_pr.updated_at, sa.literal(now, _pr.updated_at.type)),
+            )
+        )
+        if before_deadline:
+            statement = statement.where(_pr.expires_at > now)
+        return self._connection.execute(statement).rowcount == 1
 
 
 def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
@@ -1659,6 +1705,165 @@ class SqlApprovalRepository:
                 _ap.tenant_id == tenant_id, _ap.id == approval_id
             )
         ).scalar_one_or_none()
+
+    def has_approved(self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID) -> bool:
+        # approvals_purchase_key: at most one row per request.
+        found = self._connection.execute(
+            sa.select(sa.literal(1)).where(
+                _ap.tenant_id == tenant_id,
+                _ap.purchase_request_id == purchase_request_id,
+                _ap.outcome == ApprovalOutcome.APPROVED.value,
+            )
+        ).scalar_one_or_none()
+        return found is not None
+
+
+# ---- M5 grants (DATA_MODEL §19.3, §19.5, §19.9) ----
+
+_ag = authorization_grants.c
+
+
+def _grant_row(row: sa.RowMapping) -> GrantRow:
+    return GrantRow(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        agent_id=row["agent_id"],
+        purchase_request_id=row["purchase_request_id"],
+        merchant_id=row["merchant_id"],
+        amount_minor=row["amount_minor"],
+        currency=row["currency"],
+        grant_hash=bytes(row["grant_hash"]),
+        hash_key_id=row["hash_key_id"],
+        status=GrantStatus(row["status"]),
+        expires_at=row["expires_at"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        claimed_at=row["claimed_at"],
+        closed_at=row["closed_at"],
+    )
+
+
+class SqlAuthorizationGrantRepository:
+    """Implements ``agentpay.application.repositories.AuthorizationGrantRepository``. The
+    application role may update only ``grant_hash, hash_key_id, status, claimed_at, closed_at,
+    updated_at`` (§19.5); ``forbid_grant_reopen`` refuses any other move (§19.4). Every
+    violation propagates as a ``500`` (§19.18)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, grant: GrantRow) -> None:
+        self._connection.execute(
+            sa.insert(authorization_grants).values(
+                id=grant.id,
+                tenant_id=grant.tenant_id,
+                agent_id=grant.agent_id,
+                purchase_request_id=grant.purchase_request_id,
+                merchant_id=grant.merchant_id,
+                amount_minor=grant.amount_minor,
+                currency=grant.currency,
+                grant_hash=grant.grant_hash,
+                hash_key_id=grant.hash_key_id,
+                status=grant.status.value,
+                expires_at=grant.expires_at,
+                created_at=grant.created_at,
+                updated_at=grant.updated_at,
+                claimed_at=grant.claimed_at,
+                closed_at=grant.closed_at,
+            )
+        )
+
+    def _locked(self, *conditions: sa.ColumnElement[bool]) -> GrantRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(authorization_grants).where(*conditions).with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _grant_row(row)
+
+    def lock_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> GrantRow | None:
+        return self._locked(
+            _ag.tenant_id == tenant_id, _ag.purchase_request_id == purchase_request_id
+        )
+
+    def lock(
+        self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> GrantRow | None:
+        conditions = [_ag.tenant_id == tenant_id, _ag.id == grant_id]
+        if agent_id is not None:
+            conditions.append(_ag.agent_id == agent_id)
+        return self._locked(*conditions)
+
+    def purchase_request_of(
+        self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> uuid.UUID | None:
+        statement = sa.select(_ag.purchase_request_id).where(
+            _ag.tenant_id == tenant_id, _ag.id == grant_id
+        )
+        if agent_id is not None:
+            statement = statement.where(_ag.agent_id == agent_id)
+        return self._connection.execute(statement).scalar_one_or_none()
+
+    def _updated_at(self, now: datetime) -> sa.ColumnElement[Any]:
+        return sa.func.greatest(_ag.updated_at, sa.literal(now, _ag.updated_at.type))
+
+    def rekey(
+        self,
+        tenant_id: uuid.UUID,
+        grant_id: uuid.UUID,
+        *,
+        grant_hash: bytes,
+        hash_key_id: str,
+        now: datetime,
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(authorization_grants)
+            .where(
+                _ag.tenant_id == tenant_id,
+                _ag.id == grant_id,
+                _ag.status == GrantStatus.ISSUED.value,
+                _ag.expires_at > now,
+            )
+            .values(
+                grant_hash=grant_hash, hash_key_id=hash_key_id, updated_at=self._updated_at(now)
+            )
+        )
+        return result.rowcount == 1
+
+    def revoke(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, now: datetime) -> bool:
+        result = self._connection.execute(
+            sa.update(authorization_grants)
+            .where(
+                _ag.tenant_id == tenant_id,
+                _ag.id == grant_id,
+                _ag.status == GrantStatus.ISSUED.value,
+            )
+            .values(
+                status=GrantStatus.REVOKED.value, closed_at=now, updated_at=self._updated_at(now)
+            )
+        )
+        return result.rowcount == 1
+
+    def expire_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID, *, now: datetime
+    ) -> ExpiredGrant | None:
+        row = self._connection.execute(
+            sa.update(authorization_grants)
+            .where(
+                _ag.tenant_id == tenant_id,
+                _ag.purchase_request_id == purchase_request_id,
+                _ag.status == GrantStatus.ISSUED.value,
+            )
+            .values(
+                status=GrantStatus.EXPIRED.value, closed_at=now, updated_at=self._updated_at(now)
+            )
+            .returning(_ag.id, _ag.expires_at)
+        ).one_or_none()
+        return None if row is None else ExpiredGrant(id=row.id, expires_at=row.expires_at)
 
 
 class SqlAuditEventRepository:
