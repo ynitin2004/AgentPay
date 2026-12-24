@@ -75,17 +75,15 @@ from agentpay.identity.credentials import (
 )
 from agentpay.identity.principals import Role
 from agentpay.identity.scopes import Scope
-from agentpay.infrastructure.db._wave1_standin_tables import (  # M5-03: db.tables
-    authorization_grants,
-    execution_attempts,  # M5-05b
-)
 from agentpay.infrastructure.db.tables import (
     CURRENT_CREDENTIAL_PREDICATE,
     agent_credentials,
     agents,
     approvals,
     audit_events,
+    authorization_grants,
     budget_buckets,
+    execution_attempts,
     human_principals,
     idempotency_records,
     policy_limits,
