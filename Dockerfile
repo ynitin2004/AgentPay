@@ -32,6 +32,10 @@ WORKDIR /app
 COPY --from=build /app/.venv /app/.venv
 # apps/ is not in the wheel; `python -m apps.api.main` imports it from the working directory.
 COPY apps ./apps
+# The Compose `migrate` one-shot (ADR-M6-00a) runs `alembic upgrade head` from this image as the
+# migration role, so the revisions ship with it. Neither file holds a credential.
+COPY alembic.ini ./
+COPY migrations ./migrations
 
 ENV PATH="/app/.venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \

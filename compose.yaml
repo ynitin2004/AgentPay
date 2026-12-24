@@ -12,7 +12,11 @@
 #
 # Memory limits (Docker on the development machine has about 7.6 GiB):
 #   postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (Seastar --memory 1G), api 512 MiB,
-#   worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB. Total 4 GiB.
+#   worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB. Total 4 GiB while
+#   running; the one-shot migrate service (256 MiB) exits before the API and workers start.
+#
+# Start-up order (ADR-M6-00a): postgres healthy -> migrate (alembic upgrade head) exits 0 ->
+# api, worker, execution-worker. A failed migration leaves them not started.
 #
 # The merchant simulator's two tokens (SIMULATOR_SERVICE_TOKEN, SIMULATOR_ADMIN_TOKEN) default
 # to fixed local-only literals as well (at least 32 bytes and different, or the simulator refuses
@@ -107,6 +111,33 @@ services:
     mem_limit: 1536m
     restart: unless-stopped
 
+  migrate:
+    # One-shot (ADR-M6-00a): `alembic upgrade head` as the migration role, then exit. The API and
+    # both workers start only after it exits 0, so a fresh volume never serves an unmigrated
+    # schema (no 42P01 at start-up). Idempotent: on a migrated database it changes nothing.
+    # The merchant simulator applies its own schema in its own command (it imports nothing from
+    # agentpay and has its own role), so it is not migrated here. `make migrate` from the host
+    # still works against the same database.
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agentpay-api:local
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      AGENTPAY_ENVIRONMENT: local
+      AGENTPAY_POSTGRES_HOST: postgres
+      AGENTPAY_POSTGRES_PORT: "5432"
+      AGENTPAY_POSTGRES_DB: ${POSTGRES_DB:-agentpay}
+      # The migration role (DDL owner). Only this service gets its password.
+      AGENTPAY_POSTGRES_MIGRATION_PASSWORD: ${AGENTPAY_POSTGRES_MIGRATION_PASSWORD:-agentpay-local-only}
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 256m
+    restart: "no"
+
   api:
     build:
       context: .
@@ -137,6 +168,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
       redpanda:
@@ -170,6 +203,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     mem_limit: 256m
     restart: unless-stopped
 
@@ -242,6 +277,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       merchant-simulator:
         condition: service_healthy
     mem_limit: 256m

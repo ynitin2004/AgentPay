@@ -45,7 +45,9 @@ uv sync
 ### Local stack (Docker Compose)
 
 `compose.yaml` at the repository root runs PostgreSQL 16, Redis, Redpanda (single node, dev
-mode), and the API. Every port is published on `127.0.0.1` only.
+mode), the API, the workers and the merchant simulator. Every port is published on `127.0.0.1`
+only. `up` first runs a one-shot `migrate` service (`alembic upgrade head` as the migration
+role) and starts the API and workers only after it succeeds, so a fresh volume comes up migrated.
 
 | With make | Without make |
 | --- | --- |

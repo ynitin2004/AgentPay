@@ -1,4 +1,5 @@
-# Allow-list: the API image needs only the project metadata, the lock file, and the source.
+# Allow-list: the API image needs only the project metadata, the lock file, the source, and the
+# Alembic revisions (the Compose `migrate` one-shot runs them from this image).
 *
 !pyproject.toml
 !uv.lock
@@ -6,6 +7,8 @@
 !README.md
 !packages/
 !apps/
+!alembic.ini
+!migrations/
 
 # Never send these to the build context, even under an allowed directory.
 **/.venv

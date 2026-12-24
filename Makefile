@@ -20,6 +20,8 @@ export AGENTPAY_GRANT_HASH_KEY_ID ?= local
 
 .PHONY: up down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench demo
 
+# Migrates first: the one-shot `migrate` service must exit 0 before the API and workers start
+# (ADR-M6-00a).
 up:
 	docker compose up -d --build --wait
 
@@ -32,7 +34,8 @@ ps:
 logs:
 	docker compose logs -f
 
-# Runs as the migration role (agentpay_migrator); see migrations/env.py.
+# Runs as the migration role (agentpay_migrator); see migrations/env.py. From the host, against
+# the published PostgreSQL port; `make up` already does the same inside Compose.
 migrate:
 	uv run alembic upgrade head
 
