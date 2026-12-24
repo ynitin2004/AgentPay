@@ -144,9 +144,12 @@ Set `AGENTPAY_TEST_REQUIRE_DOCKER=1` to make a missing Docker an error instead. 
 | `/readyz`: a live PostgreSQL is reachable; closed ports give 503 problem+json naming exactly them, without addresses or credentials | `test_readiness.py` |
 | `/readyz` logs in as `agentpay_app` (M1-12): a wrong, missing, or migrator password, or a database the role may not connect to, gives 503 naming `postgres`; the failure log line holds neither password nor driver message. An unmigrated or behind database is 503 and a database ahead of the code is ready with a WARNING (ADR-071, M1-25; QA suite `test_readiness_schema_qa.py`). QA additions (role changed under a running API, no session left open): see "M1 request-size limit (M1-11) and readiness login (M1-12)" below | `test_readiness.py::test_a_wrong_application_password_makes_readyz_503`, `...::test_a_database_the_application_role_may_not_connect_to_makes_readyz_503`, `...::test_a_failed_login_logs_neither_password_nor_driver_message`, `...::test_an_unmigrated_database_makes_readyz_503`, `test_readiness_qa.py`, `test_readiness_schema_qa.py` |
 
-Redis and Redpanda containers are not started: their readiness is TCP-only, so a closed port
-covers the failure outcome. They join the harness when a feature uses a real client (rate
-limits in M6, outbox publishing in M6).
+Readiness tests start no Redis or Redpanda container: readiness is TCP-only, so a closed port
+covers the failure outcome. A real broker joined the harness with the broker client (M6-02d):
+`tests/integration/broker_support.py` `start_redpanda()` runs the `compose.yaml` Redpanda image
+small (`--smp 1 --memory 512M --overprovisioned`, 1 GiB container limit) with broker auto-create
+off; each test module wraps it in its own module-scoped fixture so it meets a broker with no
+topics (`test_broker_producer.py`). Redis joins with rate limits (M6-06).
 
 When the role tests were written (M0-12) they were run once against a deliberately broken
 database (bootstrap without the PUBLIC revoke; `agentpay_app` given CREATE on the schema,
