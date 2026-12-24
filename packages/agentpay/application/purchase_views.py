@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from datetime import date, datetime
 
 from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
+from agentpay.domain.execution import ExecutionStatus
+from agentpay.domain.grant import GrantStatus, effective_status
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
 
@@ -56,6 +58,27 @@ class ApprovalView:
         return f"ApprovalView(approval_id={self.approval_id!s}, outcome={self.outcome.value})"
 
 
+# M5-05b
+@dataclass(frozen=True, slots=True)
+class PurchaseGrantView:
+    """The ``grant`` member (API_SPEC §17.11): never the token, hash or key ID. The repository
+    fills ``status`` with the stored value; ``with_effective_grant_status`` turns a stored
+    ``ISSUED`` at or past ``expires_at`` into ``EXPIRED`` (§17.2) before a reader gets it."""
+
+    grant_id: uuid.UUID
+    status: GrantStatus
+    expires_at: datetime
+
+
+# M5-05b
+@dataclass(frozen=True, slots=True)
+class PurchaseExecutionView:
+    """The ``execution`` member (API_SPEC §17.11); full detail is ``GET /v1/executions/{id}``."""
+
+    execution_id: uuid.UUID
+    status: ExecutionStatus
+
+
 @dataclass(frozen=True, slots=True)
 class PurchaseRequestView:
     request_id: uuid.UUID
@@ -84,9 +107,25 @@ class PurchaseRequestView:
     approval: ApprovalView | None = None
     """M4 (API_SPEC §16.2): the recorded approve or deny, ``None`` until one is recorded and
     for a request that was never ``PENDING_APPROVAL``."""
+    grant: PurchaseGrantView | None = None
+    """M5 (API_SPEC §17.11): ``None`` until a grant is issued."""
+    execution: PurchaseExecutionView | None = None
+    """M5 (API_SPEC §17.11): ``None`` until the grant is claimed."""
 
     def __repr__(self) -> str:
         return f"PurchaseRequestView(request_id={self.request_id!s})"
+
+
+def with_effective_grant_status(view: PurchaseRequestView, now: datetime) -> PurchaseRequestView:
+    """``view`` with its grant's status as every response reports it: a stored ``ISSUED`` at
+    or past ``expires_at`` reads ``EXPIRED`` (API_SPEC §17.2, §17.11; ``effective_status``)."""
+    grant = view.grant
+    if grant is None:
+        return view
+    status = effective_status(grant.status, grant.expires_at, now)
+    if status is grant.status:
+        return view
+    return dataclasses.replace(view, grant=dataclasses.replace(grant, status=status))
 
 
 def as_seen_by_agent(view: PurchaseRequestView) -> PurchaseRequestView:

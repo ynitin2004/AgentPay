@@ -11,8 +11,9 @@ import uuid
 from typing import ClassVar
 
 from agentpay.application.ports import AuthenticationUnavailableCause
+from agentpay.domain.grant import GrantStatus
 from agentpay.domain.principals import ActorType
-from agentpay.domain.purchase import PurchaseStatus
+from agentpay.domain.purchase import PurchaseStatus, ReasonCode
 from agentpay.identity.rejections import AuthFailureReason
 
 
@@ -143,6 +144,113 @@ class PurchaseRequestBusyError(ApplicationError):
     code = "purchase_request_busy"
 
 
+# ---- M5 grants (API_SPEC §17.13; DATA_MODEL §19.9) ----
+
+
+class PurchaseRequestNotApprovedError(ApplicationError):
+    """Issue on a request that is neither ``APPROVED`` nor ``AUTHORIZED`` with a grant, or
+    that was past its deadline and has just been expired in the same call (``request_status``
+    ``EXPIRED``, M5-00b). ``409``."""
+
+    code = "purchase_request_not_approved"
+
+    def __init__(self, request_status: PurchaseStatus) -> None:
+        super().__init__(f"purchase request is {request_status.value}")
+        self.request_status = request_status
+
+
+class GrantNotUsableError(ApplicationError):
+    """Re-issue (or execute, M5-05b) on a grant that is not stored ``ISSUED`` before its
+    ``expires_at``. ``grant_status`` is the effective status (API_SPEC §17.2). ``409``."""
+
+    code = "grant_not_usable"
+
+    def __init__(self, grant_status: GrantStatus) -> None:
+        super().__init__(f"grant is {grant_status.value}")
+        self.grant_status = grant_status
+
+
+class GrantNotRevocableError(ApplicationError):
+    """Revoke on a ``CLAIMED``, ``CONSUMED`` or stored ``EXPIRED`` grant (nothing changed), or
+    on an ``ISSUED`` grant whose request deadline had passed, after the expiry was committed
+    (ADR-134). ``409``."""
+
+    code = "grant_not_revocable"
+
+    def __init__(self, grant_status: GrantStatus, request_status: PurchaseStatus) -> None:
+        super().__init__(f"grant is {grant_status.value}")
+        self.grant_status = grant_status
+        self.request_status = request_status
+
+
+class GrantNotFoundError(ApplicationError):
+    """No such grant visible to the caller: unknown, another tenant's, or (for an agent)
+    another agent's grant are indistinguishable (API_SPEC §17.1 "Holder"). ``404``."""
+
+    code = "not_found"
+
+
+class PurchaseRequestRevalidationDeniedError(ApplicationError):
+    """Boundary re-evaluation B1/B2 (DATA_MODEL §19.7): the denial and release are committed.
+    ``409`` with ``request_status: DENIED`` and the boundary's ``reason_codes``."""
+
+    code = "purchase_request_revalidation_denied"
+    request_status = PurchaseStatus.DENIED
+
+    def __init__(self, reason_codes: tuple[ReasonCode, ...]) -> None:
+        super().__init__("purchase request denied on re-evaluation")
+        self.reason_codes = reason_codes
+
+
+class ApprovalRequiredError(ApplicationError):
+    """Boundary re-evaluation B4 (DATA_MODEL §19.7): an approval is now required and the
+    request has none; cancellation and release are committed. ``409`` with
+    ``request_status: CANCELLED``."""
+
+    code = "approval_required"
+    request_status = PurchaseStatus.CANCELLED
+
+
+# M5-05b
+class InvalidGrantError(ApplicationError):
+    """Execute whose ``grant_token`` does not verify against the grant's current hash
+    (DATA_MODEL §19.9.2 step 5). ``403``; ``grant.rejected`` (``token_mismatch``) is written in
+    its own transaction; nothing claimed, the key not consumed."""
+
+    code = "invalid_grant"
+
+
+# M5-05b
+class GrantBindingMismatchError(ApplicationError):
+    """Execute whose ``merchant_id``, ``amount_minor`` or ``currency`` differs from the grant's
+    binding (§19.9.2 step 6). ``fields`` names the differing members, in body order, for the
+    audit row only; the asserted values are never kept. ``409``; nothing claimed."""
+
+    code = "grant_binding_mismatch"
+
+    def __init__(self, fields: tuple[str, ...]) -> None:
+        super().__init__("grant binding mismatch")
+        self.fields = fields
+
+
+# M5-05b
+class ExecutionNotFoundError(ApplicationError):
+    """No such execution visible to the caller: unknown, another tenant's, or (for an agent)
+    one of another agent's requests are indistinguishable (API_SPEC §17.5). ``404``."""
+
+    code = "not_found"
+
+
+# M5-05b
+class InvalidExecutionRequestError(ValueError):
+    """An execute body that breaks API_SPEC §17.4 (``422 validation_error``). ``field`` is the
+    body member; the message never echoes caller input, and never the token."""
+
+    def __init__(self, field: str, message: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
 class CredentialNoLongerValidError(ApplicationError):
     """The identity re-check inside a create transaction (ADR-083) found the agent revoked or
     the presenting credential revoked or expired since authentication: ``401``. ``reason`` is
@@ -179,6 +287,12 @@ class InvariantViolationError(ApplicationError):
 
 class CredentialHashCollisionError(InvariantViolationError):
     """Two credentials hashed to the same value: the random source is broken (DATA_MODEL §12)."""
+
+
+# M5-05b
+class GrantKeyUnavailableError(InvariantViolationError):
+    """The grant's ``hash_key_id`` is not in this process's keyring (DATA_MODEL §19.6, F-92):
+    fail closed, ``500 internal_error``, rolled back, ERROR log ``grant.key_unavailable``."""
 
 
 class AdminCommandRefusedError(Exception):

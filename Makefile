@@ -14,6 +14,9 @@ export AGENTPAY_CREDENTIAL_PEPPER_ID ?= local
 # Merchant simulator operator token for host-run tools (`make demo` reads the simulator's record
 # with it). The same local-only literal as compose.yaml; not a secret.
 export SIMULATOR_ADMIN_TOKEN ?= agentpay-local-only-simulator-admin
+# Grant hash key for a host-run API (ADR-124): local-only literal, refused when hosted.
+export AGENTPAY_GRANT_HASH_KEY ?= agentpay-local-only
+export AGENTPAY_GRANT_HASH_KEY_ID ?= local
 
 .PHONY: up down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench demo
 

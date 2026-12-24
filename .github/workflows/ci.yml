@@ -103,6 +103,9 @@ jobs:
       SIMULATOR_ADMIN_TOKEN: agentpay-local-only-simulator-admin
       AGENTPAY_SIMULATOR_BASE_URL: http://127.0.0.1:8090
       AGENTPAY_SIMULATOR_SERVICE_TOKEN: agentpay-local-only-simulator-service
+      # Grant hash key (ADR-124): the local-only literal, for any step that starts the API.
+      AGENTPAY_GRANT_HASH_KEY: agentpay-local-only
+      AGENTPAY_GRANT_HASH_KEY_ID: local
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

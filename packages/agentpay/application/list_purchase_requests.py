@@ -14,6 +14,7 @@ from datetime import datetime
 
 from agentpay.application.context import AgentContext
 from agentpay.application.get_purchase_request import PurchaseReader, own_agent, seen_by
+from agentpay.application.ports import Clock
 from agentpay.application.purchase_views import PurchaseRequestPage
 from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.domain.purchase import Decision, PurchaseStatus
@@ -28,8 +29,11 @@ class AgentFilterNotAllowedError(ValueError):
 
 
 class ListPurchaseRequests:
-    def __init__(self, uow_factory: UnitOfWorkFactory) -> None:
+    def __init__(self, uow_factory: UnitOfWorkFactory, clock: Clock) -> None:
+        """``clock`` gives the instant the ``grant`` members' effective status is judged at
+        (API_SPEC §17.11), one read per page."""
         self._uow_factory = uow_factory
+        self._clock = clock
 
     def __call__(
         self,
@@ -57,6 +61,8 @@ class ListPurchaseRequests:
                 limit=limit + 1,
             )
             uow.commit()
+        now = self._clock.now()
         return PurchaseRequestPage(
-            items=tuple(seen_by(reader, row) for row in rows[:limit]), has_more=len(rows) > limit
+            items=tuple(seen_by(reader, row, now) for row in rows[:limit]),
+            has_more=len(rows) > limit,
         )
