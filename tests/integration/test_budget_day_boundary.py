@@ -14,6 +14,7 @@ Every outcome is read back from PostgreSQL as ``agentpay_app``, and each test en
 from __future__ import annotations
 
 import dataclasses
+import random
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, date, datetime, timedelta
@@ -26,16 +27,31 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from agentpay.application.context import AgentContext
 from agentpay.application.create_purchase_request import CreatePurchaseRequest
+from agentpay.application.dispatch_executions import (
+    DispatchOutcome,
+    DispatchPolicy,
+    ExecutionDispatcher,
+    ProbeResult,
+)
+from agentpay.application.execute_grant import ExecuteGrant, ExecutionDraft
 from agentpay.application.expire_reservations import ExpiryCandidate, expire_reservations
+from agentpay.application.issue_grant import IssueGrant
 from agentpay.application.settle_reservation import commit_reservation
 from agentpay.domain.reservation import SettleOutcome
+from agentpay.domain.secret import Secret
+from agentpay.execution.backoff import RetryPolicy
+from agentpay.execution.outcome import Answer, SentExecution
 from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.credential_keyring import PepperKeyring
+from agentpay.infrastructure.db.execution_dispatch import SqlExecutionDispatchStore
 from agentpay.infrastructure.db.reservation_janitor import SqlReservationExpiryStore
 from agentpay.infrastructure.db.unit_of_work import sql_unit_of_work_factory
+from agentpay.infrastructure.grant_keyring import GrantKeyring
 from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.infrastructure.jwt_verifier import human_token_verifier_from_settings
+from agentpay.infrastructure.random_secrets import TokenSecretGenerator
 from agentpay.infrastructure.readiness import ReadinessCheck
 from agentpay.infrastructure.settings import Settings
 from apps.api.app import (
@@ -46,6 +62,7 @@ from apps.api.app import (
     policy_services,
     purchase_services,
 )
+from apps.api.grant_schemas import render_execution
 from apps.api.purchase_schemas import render_purchase_request
 
 from .test_admin_endpoints_http import KEY, settings
@@ -347,8 +364,125 @@ class FixedClock:
         return self._now
 
 
+GRANT_TTL_SECONDS = 300
+
+
+class SucceedingSimulator:
+    """The worker's ``MerchantSimulator`` port, answering success for the one execution it
+    expects; any other execution reaching it fails the test rather than being settled."""
+
+    def __init__(self, recorded_at: datetime) -> None:
+        self.recorded_at = recorded_at
+        self.expected: uuid.UUID | None = None
+        self.sent: list[SentExecution] = []
+
+    def execute(self, sent: SentExecution) -> Answer:
+        self.sent.append(sent)
+        assert sent.execution_id == self.expected, "dispatched another test's execution"
+        return Answer.succeeded(f"sim_{uuid.uuid4()}", self.recorded_at)
+
+    def probe(self) -> ProbeResult:
+        return ProbeResult.ACCEPTED
+
+
+class NoReconciliation:
+    def increment(self) -> None:
+        raise AssertionError("a successful answer never needs reconciliation")
+
+
+def park_other_tenants_executions(migrator: psycopg.Connection, tenant_id: uuid.UUID) -> None:
+    """The worker claims due executions of every tenant (DATA_MODEL §19.10), and the session's
+    database holds PENDING executions earlier modules left due. Move other tenants' rows out of
+    reach, as ``test_execution_worker._park_other_executions`` does, so this dispatcher claims
+    only this test's execution; the rows stay PENDING."""
+    with migrator.transaction():
+        migrator.execute(
+            "UPDATE agentpay.execution_attempts"
+            "   SET next_attempt_at = now() + interval '100 years',"
+            "       lease_expires_at = CASE WHEN lease_expires_at IS NULL THEN NULL"
+            "                               ELSE now() + interval '100 years' END"
+            " WHERE status = 'PENDING' AND tenant_id <> %s",
+            (tenant_id,),
+        )
+
+
+def settle_through_m5(
+    world: World,
+    migrator: psycopg.Connection,
+    body: dict[str, Any],
+    *,
+    issued_at: datetime,
+    executed_at: datetime,
+    settled_at: datetime,
+) -> None:
+    """Commits an APPROVED request's spend by the M5 path: the grant is issued, executed, and
+    the worker's dispatcher settles a successful simulator answer in TX-B (DATA_MODEL §19.9,
+    §19.10). The use cases are wired as ``apps.api.app`` and ``apps.worker`` wire them, on the
+    world's engine; only the simulator port is replaced."""
+    env = world.env
+    agent = AgentContext(
+        env.tenant_id, uuid.UUID(env.agent_id), uuid.UUID(env.credential_id), "cid-day-boundary"
+    )
+    factory = sql_unit_of_work_factory(world.engine)
+    ids = UuidV7Generator()
+    keyring = GrantKeyring("local", Secret(b"agentpay-local-only"), {})
+
+    world.clock.current = issued_at
+    issued = IssueGrant(
+        factory, world.clock, ids, TokenSecretGenerator(), keyring,
+        grant_ttl_seconds=GRANT_TTL_SECONDS,
+    )(agent, uuid.UUID(body["request_id"]))  # fmt: skip
+    world.clock.current = executed_at
+    ExecuteGrant(factory, world.clock, ids, keyring, render_execution)(
+        agent,
+        issued.view.grant_id,
+        f"exec-{uuid.uuid4().hex}",
+        ExecutionDraft(
+            grant_token=issued.token,
+            merchant_id=body["merchant_id"],
+            amount_minor=body["amount_minor"],
+            currency=body["currency"],
+        ),
+    )
+    [execution] = env.rows(
+        "SELECT id FROM agentpay.execution_attempts WHERE tenant_id = %s"
+        " AND purchase_request_id = %s",
+        env.tenant_id,
+        uuid.UUID(body["request_id"]),
+    )
+
+    park_other_tenants_executions(migrator, env.tenant_id)
+    simulator = SucceedingSimulator(settled_at)
+    simulator.expected = execution["id"]
+    dispatcher = ExecutionDispatcher(
+        store=SqlExecutionDispatchStore(world.engine),
+        simulator=simulator,
+        clock=FixedClock(settled_at),
+        ids=ids,
+        rng=random.Random(20261224),  # noqa: S311 - seeded jitter source, protects nothing
+        policy=DispatchPolicy(
+            max_attempts=5, lease_seconds=30, retry=RetryPolicy(base_seconds=1.0, max_seconds=60.0)
+        ),
+        reconciliation_counter=NoReconciliation(),
+        new_correlation_id=lambda: f"day-boundary-{uuid.uuid4()}",
+        sleep=lambda _: None,
+    )
+    assert dispatcher.dispatch_one() is DispatchOutcome.SETTLED
+    assert [sent.execution_id for sent in simulator.sent] == [execution["id"]]
+    [settled] = env.rows(
+        "SELECT r.status AS request, g.status AS grant, e.status AS execution"
+        " FROM agentpay.purchase_requests r"
+        " JOIN agentpay.authorization_grants g ON g.purchase_request_id = r.id"
+        " JOIN agentpay.execution_attempts e ON e.purchase_request_id = r.id"
+        " WHERE r.tenant_id = %s AND r.id = %s",
+        env.tenant_id,
+        uuid.UUID(body["request_id"]),
+    )
+    assert settled == {"request": "SUCCEEDED", "grant": "CONSUMED", "execution": "SUCCEEDED"}
+
+
 def test_a_reservation_made_on_d_and_settled_or_expired_on_d_plus_one_changes_only_ds_bucket(
-    make_world: Callable[[str], World],
+    make_world: Callable[[str], World], migrator: psycopg.Connection
 ) -> None:
     world = make_world("Asia/Kolkata")
     world.put_policy(daily=5_000_000)
@@ -358,14 +492,18 @@ def test_a_reservation_made_on_d_and_settled_or_expired_on_d_plus_one_changes_on
     assert world.counters() == {D: (4_000_000, 0), NEXT: (1_000_000, 0)}
     next_before = world.buckets()[NEXT]
 
+    # Settled on D+1 through issue -> execute -> worker TX-B, inside the request's deadline
+    # (D 23:30 + 1 h) and the grant's (00:06 + 5 min).
     settled_at = at(NEXT, 0, 10)
-    with sql_unit_of_work_factory(world.engine)() as uow:
-        result = commit_reservation(
-            uow, world.env.tenant_id, uuid.UUID(committed["request_id"]), settled_at
-        )
-        uow.commit()
+    settle_through_m5(
+        world,
+        migrator,
+        committed,
+        issued_at=at(NEXT, 0, 6),
+        executed_at=at(NEXT, 0, 7),
+        settled_at=settled_at,
+    )
 
-    assert result.outcome is SettleOutcome.TRANSITIONED
     assert world.counters() == {D: (2_000_000, 2_000_000), NEXT: (1_000_000, 0)}
     row = world.reservation(committed["request_id"])
     assert row is not None
@@ -379,11 +517,9 @@ def test_a_reservation_made_on_d_and_settled_or_expired_on_d_plus_one_changes_on
         store, FixedClock(janitor_at), UuidV7Generator(), correlation_id="qa-m3-09"
     )
 
-    # From M4 the pass is request-driven (ADR-109): the committed request is still APPROVED and
-    # due (only M5's settle moves a request on), so it expires as a request too, with its
-    # COMMITTED hold and both counters untouched (§18.9 E2). The commit stays a direct
-    # commit_reservation call: no M4 path commits spend.
-    assert (expiry.expired, expiry.failed, expiry.busy, expiry.skipped) == (2, 0, 0, 0)
+    # The pass is request-driven (ADR-109): the settled request is SUCCEEDED and not due, so
+    # only the other D request expires, releasing its hold on D's bucket alone.
+    assert (expiry.expired, expiry.failed, expiry.busy, expiry.skipped) == (1, 0, 0, 0)
     assert world.counters() == {D: (0, 2_000_000), NEXT: (1_000_000, 0)}
     requests = world.env.rows(
         "SELECT r.id, r.status, a.metadata ->> 'reservation_status' AS hold"
@@ -393,7 +529,7 @@ def test_a_reservation_made_on_d_and_settled_or_expired_on_d_plus_one_changes_on
         world.env.tenant_id,
     )
     assert {str(row["id"]): (row["status"], row["hold"]) for row in requests} == {
-        committed["request_id"]: ("EXPIRED", "COMMITTED"),
+        committed["request_id"]: ("SUCCEEDED", None),
         expiring["request_id"]: ("EXPIRED", "EXPIRED"),
         today["request_id"]: ("APPROVED", None),
     }

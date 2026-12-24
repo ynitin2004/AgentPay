@@ -23,9 +23,11 @@ Date every environment fact. Delete entries that stop being true; do not append 
   M1 (identity) merged to `main` (PR #2). Report: `docs/reports/M1.md`.
   M2 (policies, purchase requests) merged to `main` (PR #3). Report: `docs/reports/M2.md`.
   M3 (budget reservation) merged to `main` (PR #4, `1067d0b`). Report: `docs/reports/M3.md`.
-  M4 (human approvals) complete on branch `m4/approvals` (2026-12-18), all tasks ticked; not
-  merged to `main` until the user merges the PR. Report: `docs/reports/M4.md`. Next: M5
-  (grants and execution), deferred by the user until they ask for it.
+  M4 (human approvals) merged to `main` (PR #5, `1c09ebc`). Report: `docs/reports/M4.md`.
+  M5 (grants and execution, merchant simulator, execution worker) complete on branch
+  `m5/grants` (2026-12-24), all tasks ticked; not merged until the user merges the PR.
+  Report: `docs/reports/M5.md`. Next: M6 (events, observability, recovery), including
+  follow-ups M6-00a/b/c.
   Migrations head: `3ce4f2d51d45` (M5: grants, executions, nine-state requests, scope
   backfill, `grt_` backstops, audit resource types `authorization_grant`/`execution_attempt`;
   on branch `m5/grants`, not on `main` yet). M4 was `69a91957fb9a` (approvals, request

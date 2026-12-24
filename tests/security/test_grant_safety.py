@@ -21,11 +21,13 @@ breaks if the claim's ``expires_at > :now`` becomes ``>=`` or is dropped; the ra
 from __future__ import annotations
 
 import hashlib
+import http.client
 import logging
 import secrets
 import uuid
 from datetime import timedelta
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx2 as httpx
 import psycopg
@@ -803,11 +805,36 @@ def test_media_type_and_size_limits_on_execute(world: World) -> None:
     )
     problem(response, 415, "unsupported_media_type")
     huge = b'{"grant_token": "' + b"A" * 70_000 + b'"}'
-    response = world.client.post(
-        url, content=huge, headers={**headers, "Content-Type": "application/json"}
+    response = _declared_oversize_post(
+        world, url, {**headers, "Content-Type": "application/json"}, len(huge)
     )
     problem(response, 413, "payload_too_large")
+    assert response.headers["connection"] == "close"
     assert _grant_state(world, grant) == state
+
+
+def _declared_oversize_post(
+    world: World, path: str, headers: dict[str, str], declared: int
+) -> httpx.Response:
+    """Sends the headers of a POST declaring ``declared`` body bytes, sends no body, and reads
+    the answer. The API refuses an oversize ``Content-Length`` on the header alone and closes
+    without reading the body (API_SPEC §1.6); a client that keeps writing the body after that
+    gets an RST on Windows loopback, which can discard the queued 413 (WinError 10054). The
+    same approach as the declared-oversize wire test in ``test_oversized_payload`` (the class
+    of flake QA-M4-03-1 fixed)."""
+    target = urlsplit(world.api.base_url)
+    assert target.hostname is not None and target.port is not None
+    connection = http.client.HTTPConnection(target.hostname, target.port, timeout=30)
+    try:
+        connection.putrequest("POST", path, skip_accept_encoding=True)
+        for name, value in headers.items():
+            connection.putheader(name, value)
+        connection.putheader("Content-Length", str(declared))
+        connection.endheaders()
+        answer = connection.getresponse()
+        return httpx.Response(answer.status, headers=answer.getheaders(), content=answer.read())
+    finally:
+        connection.close()
 
 
 def test_execution_readers(world: World) -> None:
