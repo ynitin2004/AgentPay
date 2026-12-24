@@ -25,6 +25,12 @@ env:
   UV_VERSION: "0.11.29"
   # postgres:16.14-alpine, the same image compose.yaml uses.
   POSTGRES_IMAGE: postgres:16.14-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
+  # redis:7.4.12-alpine and redpanda v26.3.2, the images compose.yaml and the Testcontainers
+  # helpers (tests/integration/redis_support.py, broker_support.py) use.
+  REDIS_IMAGE: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+  REDPANDA_IMAGE: docker.redpanda.com/redpandadata/redpanda:v26.3.2@sha256:ba4172f2ca0b196344b96a41e0ce557ddd3fab46523b0724df313ab87886ecdd
+  # prom/prometheus v2.54.1, the compose.yaml image; its promtool checks the alert rules.
+  PROMETHEUS_IMAGE: prom/prometheus:v2.54.1@sha256:f6639335d34a77d9d9db382b92eeb7fc00934be8eae81dbc03b31cfe90411a94
   # gitleaks v8.30.1
   GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
   # actionlint 1.7.12
@@ -170,6 +176,20 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv sync --frozen
+      # The helpers start their containers by tag. Pull each by digest first and tag it locally,
+      # so Testcontainers finds the image and runs exactly the pinned content instead of
+      # resolving the tag again. Fails if the tag is no longer the one compose.yaml uses.
+      - name: Pull Testcontainers images by digest (PostgreSQL, Redis, Redpanda)
+        shell: bash
+        run: |
+          for ref in "$POSTGRES_IMAGE" "$REDIS_IMAGE" "$REDPANDA_IMAGE"; do
+            name_tag="${ref%@*}"
+            repo="${name_tag%:*}"
+            grep -Eq "^[[:space:]]+image: ${name_tag}\$" compose.yaml \
+              || { echo "::error title=image pin::${name_tag} is not the compose.yaml image"; exit 1; }
+            docker pull -q "${repo}@${ref#*@}"
+            docker tag "${repo}@${ref#*@}" "${name_tag}"
+          done
       # Failures are also written as error annotations, which the public API serves without
       # sign-in, so a failed run can be diagnosed from a machine without `gh` (ADR-078).
       - name: Integration and security tests
@@ -223,3 +243,20 @@ jobs:
           persist-credentials: false
       - name: actionlint
         run: docker run --rm -v "$GITHUB_WORKSPACE:/repo" -w /repo "$ACTIONLINT_IMAGE" -color
+
+  alert-rules:
+    name: Alert rules (promtool check and unit tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # infra/observability/alerts.test.yml proves each M6-12 rule fires on its condition and
+      # not before its threshold or `for` duration (docs/OBSERVABILITY.md §6).
+      - name: promtool check config, check rules, test rules
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/infra/observability:/rules:ro" -w /rules \
+            --entrypoint promtool "$PROMETHEUS_IMAGE" check config prometheus.yml
+          docker run --rm -v "$GITHUB_WORKSPACE/infra/observability:/rules:ro" -w /rules \
+            --entrypoint promtool "$PROMETHEUS_IMAGE" test rules alerts.test.yml

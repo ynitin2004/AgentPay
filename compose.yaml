@@ -12,13 +12,16 @@
 #
 # Memory limits (Docker on the development machine has about 7.6 GiB):
 #   postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (Seastar --memory 1G), api 512 MiB,
-#   worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB. Total 4 GiB while
-#   running; the one-shot migrate service (256 MiB) exits before the API and workers start.
+#   worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB, outbox-publisher
+#   256 MiB. Total 4.25 GiB while running; the one-shot migrate (256 MiB) and redpanda-config
+#   (128 MiB) services exit before the API and workers start.
 #   Profile `observability` (M6-07, not started by `make up`): prometheus, jaeger and grafana
-#   at 256 MiB each, so 4.75 GiB with it.
+#   at 256 MiB each, so 5 GiB with it.
 #
 # Start-up order (ADR-148): postgres healthy -> migrate (alembic upgrade head) exits 0 ->
-# api, worker, execution-worker. A failed migration leaves them not started.
+# api, worker, execution-worker, outbox-publisher. A failed migration leaves them not started.
+# The publisher and the execution worker also wait for redpanda healthy and redpanda-config
+# exited 0 (topic auto-creation off, ADR-139), so no client of theirs can auto-create a topic.
 #
 # The merchant simulator's two tokens (SIMULATOR_SERVICE_TOKEN, SIMULATOR_ADMIN_TOKEN) default
 # to fixed local-only literals as well (at least 32 bytes and different, or the simulator refuses
@@ -113,6 +116,33 @@ services:
     mem_limit: 1536m
     restart: unless-stopped
 
+  redpanda-config:
+    # One-shot (M6-15, ADR-139): topic auto-creation off, so only `ensure_topics` (publisher and
+    # consumer start) creates the four topics with their partition counts and retention. Set
+    # through the Admin API rather than a start flag: `--mode=dev-container` turns auto-creation
+    # on, and a cluster property in the start configuration is read only on a volume's first
+    # boot, so a flag would leave a volume created before M6 unchanged. Idempotent; the setting
+    # is stored in the cluster and survives restarts. Same call as tests/integration/broker_support.py.
+    # `extends` takes the broker's image (one pin, which test_broker_producer.py checks); ports,
+    # volume and health check are reset so this container only runs rpk once.
+    extends: redpanda
+    ports: !reset []
+    volumes: !reset []
+    healthcheck: !reset null
+    command:
+      - cluster
+      - config
+      - set
+      - auto_create_topics_enabled
+      - "false"
+      - -X
+      - admin.hosts=redpanda:9644
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    mem_limit: 128m
+    restart: "no"
+
   migrate:
     # One-shot (ADR-148): `alembic upgrade head` as the migration role, then exit. The API and
     # both workers start only after it exits 0, so a fresh volume never serves an unmigrated
@@ -165,6 +195,10 @@ services:
       AGENTPAY_REDIS_HOST: redis
       AGENTPAY_REDIS_PORT: "6379"
       AGENTPAY_REDPANDA_BOOTSTRAP_SERVERS: redpanda:9092
+      # Rate limits (ADR-145): Redis fixed windows. Without Redis only the authority-granting
+      # class refuses (503); `memory` is per process, `disabled` is for tests only.
+      AGENTPAY_RATE_LIMIT_BACKEND: ${AGENTPAY_RATE_LIMIT_BACKEND:-redis}
+      AGENTPAY_RATE_LIMIT_REDIS_TIMEOUT_SECONDS: ${AGENTPAY_RATE_LIMIT_REDIS_TIMEOUT_SECONDS:-0.2}
       # Tracing (M6-07): off when empty. `make obs-up` sets it to the Jaeger collector.
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
     ports:
@@ -198,6 +232,12 @@ services:
       # Connects as the application role, like the API (ADR-087: no third role).
       AGENTPAY_POSTGRES_APP_PASSWORD: ${AGENTPAY_POSTGRES_APP_PASSWORD:-agentpay-local-only}
       AGENTPAY_JANITOR_INTERVAL_SECONDS: ${AGENTPAY_JANITOR_INTERVAL_SECONDS:-300}
+      # M6: delivery-record retention (DATA_MODEL §20.10) and the reconciliation check that sets
+      # agentpay_reconciliation_discrepancies (ADR-146). The inbox retention is also the DLQ topic
+      # retention, so the publisher and the execution worker get the same value.
+      AGENTPAY_OUTBOX_RETENTION_DAYS: ${AGENTPAY_OUTBOX_RETENTION_DAYS:-7}
+      AGENTPAY_INBOX_RETENTION_DAYS: ${AGENTPAY_INBOX_RETENTION_DAYS:-30}
+      AGENTPAY_RECONCILIATION_INTERVAL_SECONDS: ${AGENTPAY_RECONCILIATION_INTERVAL_SECONDS:-900}
       # Prometheus metrics on the Compose network only (M6-07); no host port is published.
       AGENTPAY_METRICS_PORT: "9100"
       AGENTPAY_METRICS_HOST: 0.0.0.0
@@ -279,6 +319,12 @@ services:
       AGENTPAY_SIMULATOR_BASE_URL: http://merchant-simulator:8090
       # Must equal the simulator's SIMULATOR_SERVICE_TOKEN (same default literal).
       AGENTPAY_SIMULATOR_SERVICE_TOKEN: ${SIMULATOR_SERVICE_TOKEN:-agentpay-local-only-simulator-service}
+      # M6 (ADR-143): the `execution-dispatch` consumer of agentpay.executions.v1 wakes dispatch;
+      # the table poll stays, so a broker outage only removes the wake-up.
+      AGENTPAY_REDPANDA_BOOTSTRAP_SERVERS: redpanda:9092
+      AGENTPAY_EXECUTION_CONSUME_EVENTS: "true"
+      AGENTPAY_CONSUMER_MAX_ATTEMPTS: ${AGENTPAY_CONSUMER_MAX_ATTEMPTS:-5}
+      AGENTPAY_INBOX_RETENTION_DAYS: ${AGENTPAY_INBOX_RETENTION_DAYS:-30}
       # M6-07: metrics on the Compose network only; tracing off when the endpoint is empty.
       AGENTPAY_METRICS_PORT: "9100"
       AGENTPAY_METRICS_HOST: 0.0.0.0
@@ -295,6 +341,54 @@ services:
         condition: service_completed_successfully
       merchant-simulator:
         condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      redpanda-config:
+        condition: service_completed_successfully
+    mem_limit: 256m
+    restart: unless-stopped
+
+  outbox-publisher:
+    # DATA_MODEL §20.6, ADR-141: claims due outbox rows, publishes them with the idempotent
+    # producer, marks them published after the broker ack. Same image, its own worker role;
+    # connects as the application role. Makes sure the four topics exist before the first batch
+    # (ensure_topics, ADR-139). While Redpanda is down it keeps retrying and the backlog gauges
+    # keep refreshing; the rows wait in PostgreSQL (A20), so nothing is lost.
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agentpay-api:local
+    command: ["python", "-m", "apps.worker", "publisher"]
+    environment:
+      AGENTPAY_ENVIRONMENT: local
+      AGENTPAY_LOG_LEVEL: ${AGENTPAY_LOG_LEVEL:-INFO}
+      AGENTPAY_POSTGRES_HOST: postgres
+      AGENTPAY_POSTGRES_PORT: "5432"
+      AGENTPAY_POSTGRES_DB: ${POSTGRES_DB:-agentpay}
+      AGENTPAY_POSTGRES_APP_PASSWORD: ${AGENTPAY_POSTGRES_APP_PASSWORD:-agentpay-local-only}
+      AGENTPAY_REDPANDA_BOOTSTRAP_SERVERS: redpanda:9092
+      AGENTPAY_OUTBOX_POLL_INTERVAL_SECONDS: ${AGENTPAY_OUTBOX_POLL_INTERVAL_SECONDS:-0.5}
+      AGENTPAY_OUTBOX_LEASE_SECONDS: ${AGENTPAY_OUTBOX_LEASE_SECONDS:-30}
+      # DLQ topic retention when ensure_topics creates it (ADR-139).
+      AGENTPAY_INBOX_RETENTION_DAYS: ${AGENTPAY_INBOX_RETENTION_DAYS:-30}
+      # Backlog gauges and publish counters for Prometheus, Compose network only (no host port).
+      AGENTPAY_METRICS_PORT: "9100"
+      AGENTPAY_METRICS_HOST: 0.0.0.0
+    healthcheck:
+      disable: true
+    # SIGTERM stops the loop after the current batch; the producer is flushed (bounded by the
+    # 10 s delivery timeout) and closed. A row whose ack never arrived is republished after its
+    # lease (duplicates allowed, consumers dedupe by event_id).
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+      redpanda:
+        condition: service_healthy
+      redpanda-config:
+        condition: service_completed_successfully
     mem_limit: 256m
     restart: unless-stopped
 
@@ -311,6 +405,9 @@ services:
       - --storage.tsdb.retention.size=200MB
     volumes:
       - ./infra/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Alert rules (M6-12). Firing alerts show at /alerts and /api/v1/alerts; there is no
+      # Alertmanager locally, so nothing is sent anywhere.
+      - ./infra/observability/alerts.yml:/etc/prometheus/alerts.yml:ro
     ports:
       - "127.0.0.1:${PROMETHEUS_PUBLISHED_PORT:-9390}:9090"
     mem_limit: 256m
