@@ -731,7 +731,7 @@ sequenceDiagram
 ## 16. Events (M6)
 
 **Built in:** M6 (M6-02 to M6-05). Tables, SQL and crash tables: [DATA_MODEL §20](DATA_MODEL.md).
-ADR-138 to ADR-143, all *Proposed*.
+ADR-138 to ADR-143, all accepted 2026-12-24.
 
 ### 16.1 Event catalogue
 
@@ -827,7 +827,7 @@ stays the durable command (ADR-051). With the broker down the worker is exactly 
 
 ## 17. Rate limiting (M6)
 
-**Built in:** M6-06. ADR-145 (*Proposed*, needs the user: numbers and fail-closed set). Contract
+**Built in:** M6-06. ADR-145 (accepted by the user 2026-12-24). Contract
 text: API_SPEC §18 (M6-01b).
 
 ```mermaid
@@ -870,7 +870,7 @@ sequenceDiagram
 
 ## 18. Recovery and reconciliation (M6)
 
-**Built in:** M6-00b, M6-14. ADR-144 (*Proposed*, needs the user), ADR-146.
+**Built in:** M6-00b, M6-14. ADR-144 (accepted by the user 2026-12-24), ADR-146.
 
 ### 18.1 Resolving `RECONCILIATION_REQUIRED`
 

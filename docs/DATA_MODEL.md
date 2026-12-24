@@ -32,7 +32,7 @@ ADR-124 to ADR-132. §19.17 supersedes §18.12 as the one global lock order.
 **M6 (task M6-01, 2026-12-24)** adds §20: `outbox_events`, `consumer_inbox`, the event payloads,
 the outbox write in every state-changing transaction, the publisher and consumer transactions,
 event-path dispatch, the operator resolution of `RECONCILIATION_REQUIRED`, retention, and
-reconciliation (g). It follows ADR-138 to ADR-148 (all *Proposed*). §20.12 extends §19.17.
+reconciliation (g). It follows ADR-138 to ADR-148 (all accepted 2026-12-24). §20.12 extends §19.17.
 
 Contents: 1 Conventions · 2 Identity invariants · 3 Tables · 4 Privileges · 5 Agent credential
 hashing · 6 Human token verification · 7 Authentication-path writes · 8 State machines ·
@@ -3851,7 +3851,7 @@ Values are recorded as ADR-130 so they are not re-argued; none is a performance 
 
 Sources: plan §2 A18, A20, A21, A25; §4 (worker roles, event path); §6 "Transactional outbox and
 inbox"; §10 failure list; §11 metrics; ADR-005, 012, 033, 034, 038, 051, 052, 119; this section's
-decisions are ADR-138 to ADR-148 (*Proposed*; ADR-144 and ADR-145 need the user). Skill applied:
+decisions are ADR-138 to ADR-148 (accepted 2026-12-24; ADR-144 and ADR-145 by the user). Skill applied:
 `supabase-postgres-best-practices` (explicit constraint names; one partial index per hot predicate,
 with `INCLUDE` for the metric query; `SKIP LOCKED` work queue; short transactions with no network
 call; least-privilege column grants; no FK index where the parent is never deleted, stated).
@@ -4215,7 +4215,7 @@ TX-B of §19.10, unchanged. The loop: `poll(timeout = EXECUTION_POLL_INTERVAL_SE
 the broker down the worker behaves exactly as in M5. Crash after the inbox commit and before the
 call → W2 (lease expiry, poll re-dispatch); the redelivered event is a `DUPLICATE`.
 
-### 20.9 Resolving `RECONCILIATION_REQUIRED` (M6-00b; ADR-144, Proposed)
+### 20.9 Resolving `RECONCILIATION_REQUIRED` (M6-00b; ADR-144, accepted)
 
 `application/resolve_execution.py`, run by `scripts/agentpay_admin.py resolve-execution
 EXECUTION_ID [--send-if-unknown]` as `agentpay_app`, with `SIMULATOR_BASE_URL`,
