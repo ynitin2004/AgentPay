@@ -576,20 +576,66 @@ def test_the_operation_writes_one_expired_event_with_its_grant_for_every_source(
     reconciled(engine, tenant)
 
 
+class _UncommittedUnitOfWork(SqlUnitOfWork):
+    """A unit of work whose test seeds and reads rows on its own connection, so everything it
+    sees is rolled back on exit (``commit`` is never called)."""
+
+    def execute(self, statement: str, **params: Any) -> sa.CursorResult[Any]:
+        return self._require_connection().execute(sa.text(statement), params)
+
+
 def test_an_m2_era_request_expires_with_null_reservation_members(
     engine: sa.Engine, tenant: Tenant
 ) -> None:
-    tenant.bucket(reserved=0)
-    purchase = tenant.purchase(300, hold=None)
+    # An M2-era open request has no reservation by design, which reconciliation (b) reports in
+    # every module that checks the shared database unscoped. So it is seeded, expired and read
+    # inside one transaction that is rolled back: the database never holds it.
+    request_id = uuid.uuid4()
+    with _UncommittedUnitOfWork(engine) as uow:
+        uow.execute(
+            "INSERT INTO agentpay.purchase_requests (id, tenant_id, agent_id, merchant_id,"
+            " amount_minor, currency, purpose, description, status, decision, reason_codes,"
+            " policy_version_id, policy_snapshot, request_hash, created_at, updated_at,"
+            " expires_at) VALUES (:id, :tenant_id, :agent_id, 'acme', 300, 'INR',"
+            " 'Buy a cloud credit pack', NULL, 'PENDING_APPROVAL', 'REQUIRE_HUMAN_APPROVAL',"
+            " ARRAY['AMOUNT_ABOVE_APPROVAL_THRESHOLD'], :version_id,"
+            " CAST('{\"limits\": []}' AS jsonb), :request_hash, :created_at, :created_at,"
+            " :expires_at)",
+            id=request_id,
+            tenant_id=tenant.tenant_id,
+            agent_id=tenant.agent_id,
+            version_id=tenant.version_id,
+            request_hash=b"\x03" * 32,
+            created_at=EXPIRY_NOW - timedelta(hours=2),
+            expires_at=EXPIRY_NOW - timedelta(hours=1),
+        )
+        locked = uow.purchase_requests.lock(tenant.tenant_id, request_id, skip_locked=False)
+        assert locked is not None and locked.status is PurchaseStatus.PENDING_APPROVAL
+        expiry = expire_purchase_request(
+            uow,
+            tenant.tenant_id,
+            request_id,
+            PurchaseStatus.PENDING_APPROVAL,
+            EXPIRY_NOW,
+            ExpirySource.JANITOR,
+            ids=UuidV7Generator(),
+            correlation_id="cid-expiry-caller",
+        )
+        assert expiry.reservation is None
+        [payload] = uow.execute(
+            "SELECT payload FROM agentpay.outbox_events WHERE tenant_id = :tenant_id",
+            tenant_id=tenant.tenant_id,
+        ).scalars()
 
-    _expire_in_caller(
-        engine, tenant, purchase.request_id, PurchaseStatus.PENDING_APPROVAL, ExpirySource.JANITOR
-    )
-
-    [row] = outbox(tenant.conn, tenant.tenant_id)
-    assert row["payload"] == _expired_payload(
+    assert payload == _expired_payload(
         tenant.agent_id, "PENDING_APPROVAL", "janitor", None, None, None
     )
+    # Rolled back: neither the request nor its event is left behind.
+    assert outbox(tenant.conn, tenant.tenant_id) == []
+    assert tenant.conn.execute(
+        "SELECT count(*) FROM agentpay.purchase_requests WHERE tenant_id = %s",
+        (tenant.tenant_id,),
+    ).fetchone() == (0,)
 
 
 def test_an_expiry_the_caller_rolls_back_leaves_no_event(engine: sa.Engine, tenant: Tenant) -> None:
