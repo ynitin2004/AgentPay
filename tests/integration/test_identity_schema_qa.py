@@ -687,24 +687,48 @@ def test_valid_rows_survive_upgrade_and_downgrade_unchanged(
         tenant = _new_tenant(conn, name="Caf" + chr(0xE9) + " tenant")
         agent = tenant.agent("team " + chr(0x1F469) + chr(0x200D) + chr(0x1F4BB))
         tenant.credential(agent, scopes=[])
-        creator = tenant.credential(tenant.agent(), scopes=["purchase:create", "purchase:read"])
+        creator_scopes = ["purchase:create", "purchase:read"]
+        # M5 (3ce4f2d51d45, ADR-133) backfills the execution scopes onto a credential that
+        # holds purchase:create and is active by the database clock at upgrade. The lifetimes
+        # are anchored to the wall clock, not to NOW, so the same credential is backfilled on
+        # every run date: one active for a year from now, one that lapsed long ago, one revoked.
+        issued = datetime.now(UTC).replace(microsecond=0)
+        creator = tenant.credential(
+            tenant.agent(),
+            scopes=creator_scopes,
+            created_at=issued,
+            expires_at=issued + timedelta(hours=8760),
+        )
+        lapsed_at = issued - timedelta(days=400)
+        tenant.credential(
+            tenant.agent(),
+            scopes=creator_scopes,
+            created_at=lapsed_at,
+            expires_at=lapsed_at + timedelta(hours=24),
+        )
+        tenant.credential(
+            tenant.agent(),
+            scopes=creator_scopes,
+            created_at=issued,
+            expires_at=issued + timedelta(hours=8760),
+            revoked_at=issued,
+            revocation_reason="AGENT_REVOKED",
+        )
         _insert(conn, "audit_events", _audit_row(tenant.tenant_id, correlation_id="agp-1"))
         _insert(conn, "security_events", _security_row(correlation_id="x_agp"))
         rows = _snapshot(conn, tables)
     assert all(rows.values())
-    # M5 (3ce4f2d51d45, ADR-133) backfills the execution scopes onto a credential that holds
-    # purchase:create and is active (by the database clock) at upgrade, on the way to head;
-    # nothing else changes. The rows carry fixed 2026 timestamps, so whether this one is still
-    # active depends on when the suite runs.
-    active = datetime.now(UTC) < NOW + timedelta(days=90)
+    assert len(rows["agent_credentials"]) == 4
+    # On the way to head only the active creator changes; nothing else does.
     at_head = rows | {
         "agent_credentials": [
             (r[0] | {"scopes": ["execution:create", "execution:read", *r[0]["scopes"]]},)
-            if active and r[0]["id"] == str(creator)
+            if r[0]["id"] == str(creator)
             else r
             for r in rows["agent_credentials"]
         ]
     }
+    assert at_head != rows
 
     for step, expected in (
         (("upgrade", HARDENING), rows),

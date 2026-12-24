@@ -566,6 +566,16 @@ def test_a_hold_that_is_not_held_is_500_and_nothing_changes(world: ExecuteWorld)
         " WHERE purchase_request_id = %s",
         (ISSUED_AT + timedelta(seconds=1), request_id),
     )
+    # Release the counter with the hold, as a real release does: otherwise the committed
+    # corruption leaves a bucket discrepancy (a) in the shared session database that every
+    # later all-tenant reconciliation (test_reservation_janitor_qa's drain) reports.
+    world.conn.execute(
+        "UPDATE agentpay.budget_buckets b SET reserved_minor = b.reserved_minor - r.amount_minor"
+        "  FROM agentpay.spending_reservations r WHERE r.purchase_request_id = %s"
+        "   AND b.tenant_id = r.tenant_id AND b.agent_id = r.agent_id"
+        "   AND b.currency = r.currency AND b.budget_period = r.budget_period",
+        (request_id,),
+    )
     world.clock.current = EXECUTED_AT
     before = (world.request(request_id), world.grant(request_id), world.execute_records())
 

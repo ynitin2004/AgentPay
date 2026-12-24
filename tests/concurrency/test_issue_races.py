@@ -119,8 +119,9 @@ def test_reissue_racing_execute_never_lets_a_dead_token_claim(world: World) -> N
         row = world.grant_row(grant.request_id)
         assert row is not None
         if executed.status_code == 202:
-            body = problem(reissued, 409, "grant_not_usable")
-            assert body["grant_status"] == "CLAIMED"
+            # Claimed means EXECUTING: §17.3 / §19.9.1 step 4 answers on the request status.
+            body = problem(reissued, 409, "purchase_request_not_approved")
+            assert body["request_status"] == "EXECUTING"
             assert row["status"] == "CLAIMED" and len(executions) == 1
             outcomes["execute-first"] += 1
         else:

@@ -1074,21 +1074,29 @@ class World:
                 self.tenant_id,
                 action,
             )
+        # reservation.* rows name the reservation as their resource (resource_type
+        # spending_reservation, DATA_MODEL §17.11) and carry the request in
+        # metadata.purchase_request_id; every other M5 action names the request itself.
         return self.rows(
             "SELECT * FROM agentpay.audit_events WHERE tenant_id = %s AND action = %s"
-            " AND resource_id = %s ORDER BY created_at, id",
+            " AND (resource_id = %s OR metadata->>'purchase_request_id' = %s)"
+            " ORDER BY created_at, id",
             self.tenant_id,
             action,
             uuid.UUID(request_id),
+            str(uuid.UUID(request_id)),
         )
 
     def all_text(self) -> str:
         """Every stored row of this tenant that could carry a leaked secret, as text, with
         stored response bodies decoded (a ``bytea`` cast would show only hex)."""
-        parts: list[str] = []
+        # security_events has no tenant_id (tenant-less by design, ADR-058, DATA_MODEL §3), so
+        # every row is scanned: a superset of this tenant's.
+        parts: list[str] = [
+            str(r["t"]) for r in self.rows("SELECT t::text AS t FROM agentpay.security_events t")
+        ]
         for table in (
             "audit_events",
-            "security_events",
             "authorization_grants",
             "execution_attempts",
             "purchase_requests",
