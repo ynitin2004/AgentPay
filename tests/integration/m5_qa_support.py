@@ -294,6 +294,11 @@ def _ensure_simulator_database(postgres: PostgresInstance) -> str:
     ``SIMULATOR_POSTGRES_PASSWORD`` (DATA_MODEL §19.14). M5-04 also adds the bootstrap call to
     the session fixture; either way the database exists after this function.
     """
+    # Reconciled at pass B: the session fixture (M5-04) bootstraps the database with
+    # ``postgres.simulator_password``; changing that password here would break every later
+    # module that connects as the simulator role with it.
+    if getattr(postgres, "simulator_password", None):
+        return str(postgres.simulator_password)
     password = secrets.token_urlsafe(24)
     with postgres.connect_superuser() as superuser:
         exists = superuser.execute(
@@ -561,14 +566,22 @@ def die_after(_result: object) -> None:
 class Worker:
     dispatcher: Any
     engine: sa.Engine
+    port: Any = None
 
     def tick(self) -> None:
         """One worker iteration: the finalize scan, then at most one dispatch (§19.10).
 
-        ASSUMPTION (M5-06): the dispatcher exposes one iteration as ``run_once()``."""
-        self.dispatcher.run_once()
+        Reconciled at pass B: the production iteration
+        ``apps.worker.main.execution_iteration`` (finalize scan, the startup probe gate, one
+        ``dispatch_one``), so the test runs exactly what ``python -m apps.worker execution``
+        runs per loop turn."""
+        from apps.worker.main import execution_iteration
+
+        execution_iteration(self.dispatcher, threading.Event())
 
     def close(self) -> None:
+        if self.port is not None:
+            self.port.close()
         self.engine.dispose()
 
 
@@ -593,32 +606,44 @@ def build_worker(
 ) -> Worker:
     """The execution worker's dispatcher with a real simulator client, in this process.
 
-    ASSUMPTION (M5-06; DATA_MODEL §19.20 names the modules, not the constructors):
-    ``agentpay.application.dispatch_executions.DispatchExecutions(uow_factory, clock, ids,
-    simulator, *, max_attempts, lease_seconds, retry_base_seconds, retry_max_seconds, rng)``
-    and ``agentpay.infrastructure.simulator_client.simulator_client_from_settings(settings)``
-    returning the ``MerchantSimulator`` port (httpx, ``trust_env=False``, no transport retry,
-    §19.10.1). ``wrap`` receives that port and returns what the dispatcher gets.
+    Reconciled at pass B to the M5-06 code, wired as ``apps.worker.main.main_execution`` wires
+    it: ``ExecutionDispatcher(store=SqlExecutionDispatchStore(engine), simulator=..., clock,
+    ids, rng, policy=DispatchPolicy(...), reconciliation_counter, new_correlation_id, sleep)``
+    and ``simulator_client_from_settings(settings)`` as the ``MerchantSimulator`` port (httpx,
+    ``trust_env=False``, no transport retry, §19.10.1). ``wrap`` receives that port and returns
+    what the dispatcher gets.
     """
-    from agentpay.application.dispatch_executions import DispatchExecutions
-    from agentpay.infrastructure.db.unit_of_work import sql_unit_of_work_factory
+    from prometheus_client import CollectorRegistry
+
+    from agentpay.application.dispatch_executions import DispatchPolicy, ExecutionDispatcher
+    from agentpay.execution.backoff import RetryPolicy
+    from agentpay.infrastructure.db.execution_dispatch import SqlExecutionDispatchStore
     from agentpay.infrastructure.ids import UuidV7Generator
     from agentpay.infrastructure.simulator_client import simulator_client_from_settings
+    from agentpay.observability.correlation import new_correlation_id
+    from agentpay.observability.metrics import ReconciliationRequiredMetrics
 
     engine = worker_engine(settings)
     port = simulator_client_from_settings(settings)
-    dispatcher = DispatchExecutions(
-        sql_unit_of_work_factory(engine),
-        clock,
-        UuidV7Generator(),
-        port if wrap is None else wrap(port),
-        max_attempts=settings.execution_max_attempts,  # type: ignore[attr-defined]
-        lease_seconds=settings.execution_lease_seconds,  # type: ignore[attr-defined]
-        retry_base_seconds=settings.execution_retry_base_seconds,  # type: ignore[attr-defined]
-        retry_max_seconds=settings.execution_retry_max_seconds,  # type: ignore[attr-defined]
+    dispatcher = ExecutionDispatcher(
+        store=SqlExecutionDispatchStore(engine),
+        simulator=port if wrap is None else wrap(port),
+        clock=clock,
+        ids=UuidV7Generator(),
         rng=random.Random(seed),  # noqa: S311 -- backoff jitter, not security
+        policy=DispatchPolicy(
+            max_attempts=settings.execution_max_attempts,
+            lease_seconds=settings.execution_lease_seconds,
+            retry=RetryPolicy(
+                base_seconds=settings.execution_retry_base_seconds,
+                max_seconds=settings.execution_retry_max_seconds,
+            ),
+        ),
+        reconciliation_counter=ReconciliationRequiredMetrics(CollectorRegistry()),
+        new_correlation_id=new_correlation_id,
+        sleep=time.sleep,
     )
-    return Worker(dispatcher, engine)
+    return Worker(dispatcher, engine, port)
 
 
 def worker_settings(
