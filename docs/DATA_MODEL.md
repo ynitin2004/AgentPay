@@ -3588,6 +3588,11 @@ SELECT tenant_id, id, status, attempt_count, last_error_code, next_attempt_at
     OR (status = 'PENDING' AND next_attempt_at < :now - :stale);
 ```
 
+Module functions (M5-12): `request_reservation_discrepancies_m5` (c′), `approval_discrepancies_m5`
+(d′), `execution_discrepancies` (e), `executions_needing_attention(now=, stale=)` (f). "Replaces"
+means the test helper `assert_reconciled` runs (c′) and (d′) instead of (c) and (d); the M4 functions
+stay, with their own tests, because their checks are exact for a database with no M5 state.
+
 The simulator's record lives in another database; "one effect per grant" is checked by tests
 through `GET /v1/executions/{id}` on the simulator (`effect_count`), and the M6 reconciliation
 reads it the same way (OQ-M5-8).

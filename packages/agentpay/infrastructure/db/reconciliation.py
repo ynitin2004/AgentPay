@@ -1,19 +1,24 @@
-"""Reconciliation queries for budgets, reservations, requests and approvals (DATA_MODEL §17.9,
-task M3-12; §18.10, task M4-12).
+"""Reconciliation queries for budgets, reservations, requests, approvals, grants and executions
+(DATA_MODEL §17.9, task M3-12; §18.10, task M4-12; §19.13, task M5-12).
 
 Read-only, no locks, runnable as ``agentpay_app``. Each query returns the rows that violate an
 invariant; an empty list is the pass. A non-empty result is a bug to investigate, never
-something to auto-correct, so nothing here writes.
+something to auto-correct, so nothing here writes. Query (f) is the exception to "empty is the
+pass": it is an operational report of executions needing attention.
 
-All run on the caller's snapshot: they are exact only when no reserve, settle, approve, deny or
-expiry is in flight (tests run them after joining their threads).
+All run on the caller's snapshot: they are exact only when no reserve, settle, approve, deny,
+expiry, issue, execute, revoke or worker transaction is in flight (tests run them after joining
+their threads).
+
+Queries (c) and (d) are the M4 forms, kept because their checks are exact for a database with no
+M5 state; (c') and (d') replace them wherever M5 states can exist.
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import sqlalchemy as sa
 
@@ -24,8 +29,12 @@ from agentpay.infrastructure.db.tables import (
     spending_reservations,
 )
 
-# Request states that hold budget in M4 (AP-9). M5 widens this list with its states.
+# Request states that hold budget in M4 (AP-9).
 _OPEN_REQUEST_STATUSES = ("PENDING_APPROVAL", "APPROVED")
+# From M5 (§19.13 (c')): states whose reservation stays HELD until their deadline, and the
+# EXECUTING state, which holds it whatever the clock (the janitor never takes it, §19.12).
+_DEADLINE_BOUND_STATUSES = ("PENDING_APPROVAL", "APPROVED", "AUTHORIZED")
+_HOLDING_REQUEST_STATUSES = (*_DEADLINE_BOUND_STATUSES, "EXECUTING")
 
 
 def _require_aware(value: datetime, name: str) -> None:
@@ -84,6 +93,37 @@ class ApprovalDiscrepancy:
     decision: str
     approval_id: uuid.UUID | None
     outcome: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionDiscrepancy:
+    """A request whose grant, execution and reservation states disagree with its own, or whose
+    grant outlives it (EX-6, GR-6)."""
+
+    tenant_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    status: str
+    expires_at: datetime | None
+    grant_id: uuid.UUID | None
+    grant_status: str | None
+    grant_expires_at: datetime | None
+    execution_id: uuid.UUID | None
+    execution_status: str | None
+    reservation_id: uuid.UUID | None
+    reservation_status: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionNeedingAttention:
+    """An execution in ``RECONCILIATION_REQUIRED``, or ``PENDING`` and overdue (no worker is
+    taking it). A report, not an invariant."""
+
+    tenant_id: uuid.UUID
+    execution_id: uuid.UUID
+    status: str
+    attempt_count: int
+    last_error_code: str | None
+    next_attempt_at: datetime
 
 
 def bucket_discrepancies(
@@ -299,4 +339,212 @@ def approval_discrepancies(
             outcome=row.outcome,
         )
         for row in connection.execute(statement)
+    ]
+
+
+def request_reservation_discrepancies_m5(
+    connection: sa.Connection,
+    *,
+    now: datetime,
+    tenant_id: uuid.UUID | None = None,
+) -> list[RequestReservationDiscrepancy]:
+    """Query (c'), which replaces (c) once M5 states can exist. ``now`` is the caller's clock:
+    as in (c), a deadline-bound request at or past its deadline may be waiting for the janitor;
+    an ``EXECUTING`` request holds its reservation whatever the clock, and a reservation is
+    ``COMMITTED`` exactly when its request ``SUCCEEDED``."""
+    _require_aware(now, "now")
+    pr = purchase_requests
+    r = spending_reservations
+    has_reservation = r.c.id.is_not(None)
+    not_held = sa.or_(r.c.id.is_(None), r.c.status != "HELD")
+    statement = (
+        sa.select(
+            pr.c.tenant_id,
+            pr.c.id,
+            pr.c.status,
+            pr.c.expires_at,
+            r.c.id.label("reservation_id"),
+            r.c.status.label("reservation_status"),
+            r.c.expires_at.label("reservation_expires_at"),
+        )
+        .select_from(pr.outerjoin(r, r.c.purchase_request_id == pr.c.id))
+        .where(
+            sa.or_(
+                sa.and_(r.c.status == "HELD", pr.c.status.not_in(_HOLDING_REQUEST_STATUSES)),
+                sa.and_(pr.c.status.in_(_DEADLINE_BOUND_STATUSES), pr.c.expires_at > now, not_held),
+                sa.and_(pr.c.status == "EXECUTING", not_held),
+                # (r.status = 'COMMITTED') <> (pr.status = 'SUCCEEDED'), spelled out: both
+                # status columns are NOT NULL once the reservation exists.
+                sa.and_(
+                    has_reservation,
+                    sa.or_(
+                        sa.and_(r.c.status == "COMMITTED", pr.c.status != "SUCCEEDED"),
+                        sa.and_(r.c.status != "COMMITTED", pr.c.status == "SUCCEEDED"),
+                    ),
+                ),
+                sa.and_(has_reservation, pr.c.expires_at.is_distinct_from(r.c.expires_at)),
+            )
+        )
+        .order_by(pr.c.tenant_id, pr.c.id)
+    )
+    if tenant_id is not None:
+        statement = statement.where(pr.c.tenant_id == tenant_id)
+    return [
+        RequestReservationDiscrepancy(
+            tenant_id=row.tenant_id,
+            purchase_request_id=row.id,
+            status=row.status,
+            expires_at=row.expires_at,
+            reservation_id=row.reservation_id,
+            reservation_status=row.reservation_status,
+            reservation_expires_at=row.reservation_expires_at,
+        )
+        for row in connection.execute(statement)
+    ]
+
+
+def approval_discrepancies_m5(
+    connection: sa.Connection,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> list[ApprovalDiscrepancy]:
+    """Query (d'), which replaces (d) once M5 states can exist: an approved request may since
+    have been authorized, executed, expired, or ended ``DENIED``/``CANCELLED`` by boundary
+    re-evaluation (ADR-127), so only one still pending contradicts its approval."""
+    pr = purchase_requests
+    a = approvals
+    statement = (
+        sa.select(
+            pr.c.tenant_id,
+            pr.c.id,
+            pr.c.status,
+            pr.c.decision,
+            a.c.id.label("approval_id"),
+            a.c.outcome,
+        )
+        .select_from(pr.outerjoin(a, a.c.purchase_request_id == pr.c.id))
+        .where(
+            sa.or_(
+                sa.and_(a.c.outcome == "APPROVED", pr.c.status == "PENDING_APPROVAL"),
+                sa.and_(a.c.outcome == "DENIED", pr.c.status != "DENIED"),
+                sa.and_(
+                    a.c.id.is_(None),
+                    pr.c.decision == "REQUIRE_HUMAN_APPROVAL",
+                    pr.c.status.not_in(("PENDING_APPROVAL", "EXPIRED")),
+                ),
+            )
+        )
+        .order_by(pr.c.tenant_id, pr.c.id)
+    )
+    if tenant_id is not None:
+        statement = statement.where(pr.c.tenant_id == tenant_id)
+    return [
+        ApprovalDiscrepancy(
+            tenant_id=row.tenant_id,
+            purchase_request_id=row.id,
+            status=row.status,
+            decision=row.decision,
+            approval_id=row.approval_id,
+            outcome=row.outcome,
+        )
+        for row in connection.execute(statement)
+    ]
+
+
+# Plain SQL, the text of DATA_MODEL §19.13 (e): the grant and execution tables are read here
+# only, and the joins are 1:1 (GR-1, EX-1, one reservation per request). The tenant filter is a
+# fixed fragment chosen in code; every value is a bound parameter.
+_EXECUTION_DISCREPANCIES_SQL = """
+SELECT pr.tenant_id, pr.id, pr.status, pr.expires_at,
+       g.id AS grant_id, g.status AS grant_status, g.expires_at AS grant_expires_at,
+       e.id AS execution_id, e.status AS execution_status,
+       r.id AS reservation_id, r.status AS reservation_status
+  FROM agentpay.purchase_requests pr
+  LEFT JOIN agentpay.authorization_grants g ON g.purchase_request_id = pr.id
+  LEFT JOIN agentpay.execution_attempts e ON e.purchase_request_id = pr.id
+  LEFT JOIN agentpay.spending_reservations r ON r.purchase_request_id = pr.id
+ WHERE ((pr.status = 'AUTHORIZED' AND (g.status IS DISTINCT FROM 'ISSUED' OR e.id IS NOT NULL))
+    OR (pr.status = 'EXECUTING' AND (g.status IS DISTINCT FROM 'CLAIMED'
+        OR e.status NOT IN ('PENDING', 'RECONCILIATION_REQUIRED') OR e.id IS NULL))
+    OR (pr.status = 'SUCCEEDED' AND (g.status IS DISTINCT FROM 'CONSUMED'
+        OR e.status IS DISTINCT FROM 'SUCCEEDED' OR r.status IS DISTINCT FROM 'COMMITTED'))
+    OR (pr.status = 'FAILED' AND (g.status IS DISTINCT FROM 'CONSUMED'
+        OR e.status IS DISTINCT FROM 'FAILED' OR r.status IS DISTINCT FROM 'RELEASED'))
+    OR (g.status = 'REVOKED' AND pr.status NOT IN ('DENIED', 'CANCELLED'))
+    OR (g.status = 'EXPIRED' AND pr.status <> 'EXPIRED')
+    OR (g.id IS NOT NULL AND pr.status IN ('PENDING_APPROVAL', 'APPROVED'))
+    OR (g.id IS NULL AND pr.status IN ('EXECUTING', 'SUCCEEDED', 'FAILED'))
+    OR (e.id IS NOT NULL AND g.status NOT IN ('CLAIMED', 'CONSUMED'))
+    OR (g.expires_at > pr.expires_at))
+"""
+
+_EXECUTIONS_NEEDING_ATTENTION_SQL = """
+SELECT tenant_id, id, status, attempt_count, last_error_code, next_attempt_at
+  FROM agentpay.execution_attempts
+ WHERE (status = 'RECONCILIATION_REQUIRED'
+    OR (status = 'PENDING'
+        AND next_attempt_at < CAST(:now AS timestamptz) - CAST(:stale AS interval)))
+"""
+
+
+def execution_discrepancies(
+    connection: sa.Connection,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> list[ExecutionDiscrepancy]:
+    """Query (e). Independent of the clock: a grant stored ``ISSUED`` past its deadline is the
+    janitor's to expire with its request (§19.12), not a discrepancy."""
+    sql = _EXECUTION_DISCREPANCIES_SQL
+    params: dict[str, object] = {}
+    if tenant_id is not None:
+        sql += "   AND pr.tenant_id = :tenant_id\n"
+        params["tenant_id"] = tenant_id
+    sql += " ORDER BY pr.tenant_id, pr.id"
+    return [
+        ExecutionDiscrepancy(
+            tenant_id=row.tenant_id,
+            purchase_request_id=row.id,
+            status=row.status,
+            expires_at=row.expires_at,
+            grant_id=row.grant_id,
+            grant_status=row.grant_status,
+            grant_expires_at=row.grant_expires_at,
+            execution_id=row.execution_id,
+            execution_status=row.execution_status,
+            reservation_id=row.reservation_id,
+            reservation_status=row.reservation_status,
+        )
+        for row in connection.execute(sa.text(sql), params)
+    ]
+
+
+def executions_needing_attention(
+    connection: sa.Connection,
+    *,
+    now: datetime,
+    stale: timedelta,
+    tenant_id: uuid.UUID | None = None,
+) -> list[ExecutionNeedingAttention]:
+    """Query (f): every ``RECONCILIATION_REQUIRED`` execution, and every ``PENDING`` one whose
+    due instant is more than ``stale`` before ``now``. Its expected content is stated by each
+    caller; it is not part of the empty-is-the-pass set."""
+    _require_aware(now, "now")
+    if stale < timedelta(0):
+        raise ValueError("stale must not be negative")
+    sql = _EXECUTIONS_NEEDING_ATTENTION_SQL
+    params: dict[str, object] = {"now": now, "stale": stale}
+    if tenant_id is not None:
+        sql += "   AND tenant_id = :tenant_id\n"
+        params["tenant_id"] = tenant_id
+    sql += " ORDER BY tenant_id, id"
+    return [
+        ExecutionNeedingAttention(
+            tenant_id=row.tenant_id,
+            execution_id=row.id,
+            status=row.status,
+            attempt_count=int(row.attempt_count),
+            last_error_code=row.last_error_code,
+            next_attempt_at=row.next_attempt_at,
+        )
+        for row in connection.execute(sa.text(sql), params)
     ]
