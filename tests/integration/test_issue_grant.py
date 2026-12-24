@@ -57,7 +57,16 @@ from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.infrastructure.random_secrets import TokenSecretGenerator
 
 from .conftest import PostgresInstance
-from .test_approve_deny import AMOUNT, DEADLINE, DECIDED, EARLIEST, MERCHANT, NOW, World
+from .test_approve_deny import (
+    AMOUNT,
+    DEADLINE,
+    DECIDED,
+    EARLIEST,
+    MERCHANT,
+    NOW,
+    OTHER_MERCHANT,
+    World,
+)
 from .test_request_expiry import TenantStore, _insert, run_pass
 
 pytestmark = pytest.mark.integration
@@ -655,7 +664,7 @@ def test_b1_a_hard_code_now_denies_releases_and_revokes(world: GrantWorld, reiss
     request_id = world.approved()
     world.clock.current = ISSUED_AT
     grant_id = world.issue(request_id).view.grant_id if reissue else None
-    world.policy(blocked=(MERCHANT,))
+    world.policy(allowed=(OTHER_MERCHANT,), blocked=(MERCHANT,))
     world.clock.current = ISSUED_AT + timedelta(minutes=1)
 
     with pytest.raises(PurchaseRequestRevalidationDeniedError) as refused:
@@ -755,7 +764,7 @@ def test_b4_an_approval_now_required_and_absent_cancels_releases_and_revokes(
 
 def test_the_creation_time_decision_is_never_rewritten(world: GrantWorld) -> None:
     request_id = world.approved()
-    world.policy(blocked=(MERCHANT,))
+    world.policy(allowed=(OTHER_MERCHANT,), blocked=(MERCHANT,))
     world.clock.current = ISSUED_AT
     with pytest.raises(PurchaseRequestRevalidationDeniedError):
         world.issue(request_id)

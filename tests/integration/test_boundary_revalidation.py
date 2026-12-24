@@ -36,7 +36,7 @@ from agentpay.domain.purchase import PurchaseStatus, ReasonCode
 from agentpay.infrastructure.db.engine import create_app_engine
 
 from .conftest import PostgresInstance
-from .test_approve_deny import AMOUNT, DECIDED, MERCHANT
+from .test_approve_deny import AMOUNT, DECIDED, MERCHANT, OTHER_MERCHANT
 from .test_execute_grant import ExecuteWorld
 from .test_issue_grant import ISSUED_AT, SMALL, RowLock, in_thread
 
@@ -130,7 +130,11 @@ def _suspend(world: ExecuteWorld) -> None:
 
 
 B1_CHANGES: dict[str, tuple[Callable[[ExecuteWorld], object], ReasonCode]] = {
-    "merchant_blocked": (lambda w: w.policy(blocked=(MERCHANT,)), ReasonCode.MERCHANT_BLOCKED),
+    # A merchant cannot be both allowed and blocked, so it leaves the allow-list too.
+    "merchant_blocked": (
+        lambda w: w.policy(allowed=(OTHER_MERCHANT,), blocked=(MERCHANT,)),
+        ReasonCode.MERCHANT_BLOCKED,
+    ),
     "maximum_lowered": (
         lambda w: w.policy(maximum=SMALL - 1, threshold=SMALL - 1),
         ReasonCode.AMOUNT_EXCEEDS_TRANSACTION_MAX,
@@ -254,7 +258,7 @@ def test_a_retry_after_a_committed_execute_refusal_gets_the_current_answer(
     revoked grant (``409 grant_not_usable``) and the issue call meets a terminal request."""
     case = Case(world, "execute", approval_backed=False)
     world.clock.current = CHANGED_AT
-    world.policy(blocked=(MERCHANT,))
+    world.policy(allowed=(OTHER_MERCHANT,), blocked=(MERCHANT,))
     world.clock.current = CALLED_AT
     with pytest.raises(PurchaseRequestRevalidationDeniedError):
         case.call()

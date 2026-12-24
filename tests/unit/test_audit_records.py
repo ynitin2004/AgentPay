@@ -74,6 +74,10 @@ def test_catalogue_matches_data_model() -> None:
         "grant.rejected",
         "execution.requested",
         "execution.idempotency_conflict",
+        # M5-06 (DATA_MODEL §19.16): the execution worker's settlement actions.
+        "execution.succeeded",
+        "execution.failed",
+        "execution.reconciliation_required",
     }
     assert METADATA_KEYS[AuditAction.GRANT_REJECTED] == {"grant_id", "reason", "fields"}
     assert METADATA_KEYS[AuditAction.EXECUTION_REQUESTED] == {

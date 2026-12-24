@@ -41,6 +41,10 @@ class AuditAction(StrEnum):
     GRANT_REJECTED = "grant.rejected"
     EXECUTION_REQUESTED = "execution.requested"
     EXECUTION_IDEMPOTENCY_CONFLICT = "execution.idempotency_conflict"
+    # M5-06: written by the execution worker's TX-B, actor system (DATA_MODEL §19.16).
+    EXECUTION_SUCCEEDED = "execution.succeeded"
+    EXECUTION_FAILED = "execution.failed"
+    EXECUTION_RECONCILIATION_REQUIRED = "execution.reconciliation_required"
 
 
 class ResourceType(StrEnum):
@@ -169,6 +173,31 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     ),
     # A SHA-256 of the key, never the key (ADR-084); own transaction.
     AuditAction.EXECUTION_IDEMPOTENCY_CONFLICT: frozenset({"operation", "idempotency_key_sha256"}),
+    # M5-06: execution settlement, actor system, resource the purchase request (§19.16). Never
+    # the grant token, hash, key ID or any simulator text.
+    AuditAction.EXECUTION_SUCCEEDED: frozenset(
+        {
+            "execution_id",
+            "grant_id",
+            "attempt_count",
+            "simulator_reference",
+            "reservation_id",
+            "reservation_status",
+        }
+    ),
+    AuditAction.EXECUTION_FAILED: frozenset(
+        {
+            "execution_id",
+            "grant_id",
+            "attempt_count",
+            "failure_code",
+            "reservation_id",
+            "reservation_status",
+        }
+    ),
+    AuditAction.EXECUTION_RECONCILIATION_REQUIRED: frozenset(
+        {"execution_id", "grant_id", "attempt_count", "last_error_code"}
+    ),
 }
 
 AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "agent_revoked"})

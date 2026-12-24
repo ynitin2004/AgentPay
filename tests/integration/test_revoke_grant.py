@@ -122,8 +122,18 @@ def test_a_human_approver_or_tenant_admin_revokes(
 
 
 def test_a_human_without_either_role_cannot_build_a_revoker_context(world: GrantWorld) -> None:
+    # A membership always has a role (tenant_memberships_has_role), so a human with neither
+    # role is one with a principal row and no tenant.
+    principal = HumanPrincipal(
+        issuer="https://issuer.example.test",
+        subject="revoker",
+        human_principal_id=world.human_id,
+        tenant_id=None,
+        roles=frozenset(),
+        platform_admin=False,
+    )
     with pytest.raises(ValueError, match="tenant_admin or approver"):
-        _human(world)
+        RevokerContext.of_human(principal, "cid-human-revoke")
 
 
 def test_a_grant_past_its_own_ttl_but_before_the_deadline_is_still_revoked(

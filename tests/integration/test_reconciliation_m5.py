@@ -741,10 +741,23 @@ def test_reconciliation_required_is_consistent_for_e_and_listed_by_f(
         next_attempt_at=recorded,
     )
 
+    # The fixture's own PENDING execution (_add_m5_states) is listed once overdue past STALE.
+    due = NOW + CLAIMED_AFTER
+    baseline = ExecutionNeedingAttention(
+        tenant_id=tenant.tenant_id,
+        execution_id=_pending_execution(engine, tenant),
+        status="PENDING",
+        attempt_count=0,
+        last_error_code=None,
+        next_attempt_at=due,
+    )
+
     assert _report(engine, tenant.tenant_id) == _only()
     # Whatever the clock: it waits for a human, not for a worker.
     for now in (recorded, recorded + STALE, NOW + timedelta(days=1)):
-        assert _attention(engine, tenant.tenant_id, now) == [row], now
+        expected = [row, baseline] if now - due > STALE else [row]
+        expected.sort(key=lambda listed: listed.execution_id)
+        assert _attention(engine, tenant.tenant_id, now) == expected, now
 
 
 def test_a_pending_execution_is_listed_by_f_only_once_overdue_by_more_than_stale(

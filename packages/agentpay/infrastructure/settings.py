@@ -9,7 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -146,6 +146,30 @@ class Settings(BaseSettings):
     # Widened only by an ADR.
     human_jwt_algorithm: Literal["ES256"] = "ES256"
     human_jwt_leeway_seconds: int = Field(default=30, ge=0, le=60)
+
+    # M5-06: the execution worker (DATA_MODEL §19.19, ADR-130). Values are settings, not
+    # performance claims. The simulator URL and service token have no default: the execution
+    # worker builds its client with
+    # agentpay.infrastructure.simulator_client.simulator_client_from_settings, which refuses to
+    # start without them; no other process needs them.
+    execution_max_attempts: int = Field(default=5, ge=1, le=20)
+    execution_retry_base_seconds: float = Field(default=1.0, ge=0.1, le=60)
+    execution_retry_max_seconds: float = Field(default=60.0, ge=1, le=3600)
+    execution_lease_seconds: int = Field(default=30, ge=10, le=600)
+    execution_poll_interval_seconds: float = Field(default=1.0, ge=0.1, le=60)
+    simulator_base_url: str | None = None
+    simulator_timeout_seconds: float = Field(default=5.0, ge=1, le=60)
+    simulator_service_token: SecretStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_execution_timing(self) -> Settings:
+        if self.execution_retry_max_seconds < self.execution_retry_base_seconds:
+            raise ValueError("execution_retry_max_seconds must be at least the retry base")
+        # A lease shorter than one call plus margin would let a second worker re-dispatch a row
+        # whose call is still in flight on every attempt (§19.19).
+        if self.execution_lease_seconds < self.simulator_timeout_seconds + 5:
+            raise ValueError("execution_lease_seconds must be at least the simulator timeout + 5")
+        return self
 
     @field_validator("redpanda_bootstrap_servers")
     @classmethod

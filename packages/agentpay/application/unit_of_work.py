@@ -102,7 +102,6 @@ class UnitOfWork(Protocol):
     @property
     def authorization_grants(self) -> AuthorizationGrantRepository: ...
 
-    # M5-05b
     @property
     def execution_attempts(self) -> ExecutionAttemptRepository: ...
 
