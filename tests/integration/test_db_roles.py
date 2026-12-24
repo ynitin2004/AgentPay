@@ -175,11 +175,12 @@ def test_application_role_cannot_create_a_function_in_the_app_schema(
     )
 
 
-def test_application_role_may_delete_from_idempotency_records_and_no_other_schema_table(
+def test_application_role_may_delete_only_from_idempotency_records_and_the_delivery_tables(
     migrator: psycopg.Connection,
 ) -> None:
-    # ADR-062, ADR-087, DATA_MODEL §16.4: the only DELETE the migrations leave the application
-    # role is on idempotency_records (expired-record takeover and the janitor).
+    # ADR-062, ADR-087, DATA_MODEL §16.4: DELETE on idempotency_records (expired-record
+    # takeover and the janitor). ADR-140, §20.10 (083e20abea67): DELETE on outbox_events and
+    # consumer_inbox for the retention purge; forbid_outbox_rewrite refuses an unpublished one.
     rows = migrator.execute(
         "SELECT c.relname, has_table_privilege(%s, c.oid, 'DELETE')"
         " FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace"
@@ -188,9 +189,13 @@ def test_application_role_may_delete_from_idempotency_records_and_no_other_schem
     ).fetchall()
 
     # approvals (69a91957fb9a, DATA_MODEL §18.5), authorization_grants and execution_attempts
-    # (3ce4f2d51d45, §19.5) included.
-    assert len(rows) >= 17
-    assert {str(name) for name, deletable in rows if deletable} == {"idempotency_records"}
+    # (3ce4f2d51d45, §19.5), outbox_events and consumer_inbox (083e20abea67, §20.10) included.
+    assert len(rows) >= 19
+    assert {str(name) for name, deletable in rows if deletable} == {
+        "idempotency_records",
+        "outbox_events",
+        "consumer_inbox",
+    }
 
 
 def test_application_role_updates_requests_only_through_status_and_never_approvals(
@@ -252,6 +257,40 @@ def test_application_role_updates_grants_and_executions_only_through_state_colum
             {"r": APP_ROLE, "t": f"{SCHEMA}.{table}"},
         ).fetchone()
         assert row == (False, False), table
+
+
+def test_application_role_updates_only_the_outbox_delivery_columns_and_never_the_inbox(
+    migrator: psycopg.Connection,
+) -> None:
+    # DATA_MODEL §20.10 (M6-02a): column UPDATE on the four delivery columns of outbox_events,
+    # none on consumer_inbox; SELECT, INSERT and DELETE on both; never TRUNCATE.
+    columns = {
+        (str(table), str(column))
+        for table, column in migrator.execute(
+            "SELECT c.relname, a.attname FROM pg_catalog.pg_attribute a"
+            " JOIN pg_catalog.pg_class c ON c.oid = a.attrelid"
+            " WHERE c.oid IN ('agentpay.outbox_events'::regclass,"
+            " 'agentpay.consumer_inbox'::regclass) AND a.attnum > 0 AND NOT a.attisdropped"
+            " AND has_column_privilege(%s, a.attrelid, a.attnum, 'UPDATE')",
+            (APP_ROLE,),
+        )
+    }
+    assert columns == {
+        ("outbox_events", c)
+        for c in ("attempt_count", "next_attempt_at", "last_error_code", "published_at")
+    }
+    for table in ("outbox_events", "consumer_inbox"):
+        row = migrator.execute(
+            "SELECT has_table_privilege(%(r)s, %(t)s, 'SELECT'),"
+            " has_table_privilege(%(r)s, %(t)s, 'INSERT'),"
+            " has_table_privilege(%(r)s, %(t)s, 'UPDATE'),"
+            " has_table_privilege(%(r)s, %(t)s, 'DELETE'),"
+            " has_table_privilege(%(r)s, %(t)s, 'TRUNCATE'),"
+            " has_table_privilege(%(r)s, %(t)s, 'REFERENCES'),"
+            " has_table_privilege(%(r)s, %(t)s, 'TRIGGER')",
+            {"r": APP_ROLE, "t": f"{SCHEMA}.{table}"},
+        ).fetchone()
+        assert row == (True, True, False, True, False, False, False), table
 
 
 # ---- application role on a migrator-owned table ----------------------------------------------

@@ -28,9 +28,10 @@ Date every environment fact. Delete entries that stop being true; do not append 
   `m5/grants` (2026-12-24), all tasks ticked; not merged until the user merges the PR.
   Report: `docs/reports/M5.md`. Next: M6 (events, observability, recovery), including
   follow-ups M6-00a/b/c.
-  Migrations head: `3ce4f2d51d45` (M5: grants, executions, nine-state requests, scope
-  backfill, `grt_` backstops, audit resource types `authorization_grant`/`execution_attempt`;
-  on branch `m5/grants`, not on `main` yet). M4 was `69a91957fb9a` (approvals, request
+  Migrations head: `083e20abea67` (M6: outbox_events, consumer_inbox, reconciliation exit;
+  M6-02a, branch `m6/02a`). M5 was `3ce4f2d51d45` (grants, executions, nine-state requests,
+  scope backfill, `grt_` backstops, audit resource types `authorization_grant`/`execution_attempt`).
+  M4 was `69a91957fb9a` (approvals, request
   `expires_at`, human idempotency records), M3 `f86fd9327d90`, M2 `f4472ce48603`. A worker process
   (`apps/worker`) runs in Compose: idempotency cleanup and reservation expiry.
 - **Exists:** governance files and five subagents; `docs/PRD.md`, `ARCHITECTURE.md`, `FAILURE_MATRIX.md`,

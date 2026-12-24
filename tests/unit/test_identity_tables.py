@@ -1,6 +1,7 @@
 """The SQLAlchemy tables name the same tables, columns, constraints, and indexes as the M1
 identity migration, the M2 migration (f4472ce48603), the M3 migration (f86fd9327d90), the
-M4 migration (69a91957fb9a) and the M5 migration (3ce4f2d51d45), without a database.
+M4 migration (69a91957fb9a), the M5 migration (3ce4f2d51d45) and the M6 migration
+(083e20abea67), without a database.
 
 This is the fast drift check. The authoritative one builds a database from the metadata and
 compares its catalog with the migrated database
@@ -59,6 +60,8 @@ M5_TABLE_DDL = ("AUTHORIZATION_GRANTS", "EXECUTION_ATTEMPTS")
 # The one M5 statement that adds a constraint name to a table created earlier (DATA_MODEL
 # §19.3); every other M5 change to an earlier table drops and re-adds under the same name.
 M5_ALTERATIONS = ("REQUEST_CHANGES",)
+M6 = MIGRATION.with_name("20261224_083e20abea67_m6_outbox_inbox.py")
+M6_TABLE_DDL = ("OUTBOX_EVENTS", "CONSUMER_INBOX")
 
 _CREATE_TABLE = re.compile(r"CREATE TABLE agentpay\.(\w+) \(")
 _COLUMN = re.compile(
@@ -118,6 +121,11 @@ def m5() -> ModuleType:
     return _load("m5_grants_executions_migration", M5)
 
 
+@pytest.fixture(scope="module")
+def m6() -> ModuleType:
+    return _load("m6_outbox_inbox_migration", M6)
+
+
 def _m4_alterations(
     m4: ModuleType, names: tuple[str, ...] = M4_ALTERATIONS
 ) -> list[tuple[str, str]]:
@@ -146,7 +154,12 @@ def _migration_tables(migration: ModuleType) -> dict[str, str]:
 
 
 def _all_tables(
-    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType, m5: ModuleType
+    migration: ModuleType,
+    m2: ModuleType,
+    m3: ModuleType,
+    m4: ModuleType,
+    m5: ModuleType,
+    m6: ModuleType,
 ) -> dict[str, str]:
     return (
         _migration_tables(migration)
@@ -154,6 +167,7 @@ def _all_tables(
         | _tables_in(m3, M3_TABLE_DDL)
         | _tables_in(m4, M4_TABLE_DDL)
         | _tables_in(m5, M5_TABLE_DDL)
+        | _tables_in(m6, M6_TABLE_DDL)
     )
 
 
@@ -173,17 +187,27 @@ def _type_name(column: sa.Column[Any]) -> str:
 
 
 def test_the_metadata_has_exactly_the_migrations_tables(
-    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType, m5: ModuleType
+    migration: ModuleType,
+    m2: ModuleType,
+    m3: ModuleType,
+    m4: ModuleType,
+    m5: ModuleType,
+    m6: ModuleType,
 ) -> None:
     assert set(tables.metadata.tables) == {
-        f"agentpay.{name}" for name in _all_tables(migration, m2, m3, m4, m5)
+        f"agentpay.{name}" for name in _all_tables(migration, m2, m3, m4, m5, m6)
     }
 
 
 def test_columns_types_and_nullability_match(
-    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType, m5: ModuleType
+    migration: ModuleType,
+    m2: ModuleType,
+    m3: ModuleType,
+    m4: ModuleType,
+    m5: ModuleType,
+    m6: ModuleType,
 ) -> None:
-    for name, ddl in _all_tables(migration, m2, m3, m4, m5).items():
+    for name, ddl in _all_tables(migration, m2, m3, m4, m5, m6).items():
         expected = [(c, t, n == "NULL") for c, t, n in _COLUMN.findall(ddl)]
         # M4 appends nullable columns and drops one NOT NULL on earlier tables.
         for table_name, statement in _m4_alterations(m4):
@@ -204,9 +228,10 @@ def test_constraint_names_match(
     m3: ModuleType,
     m4: ModuleType,
     m5: ModuleType,
+    m6: ModuleType,
 ) -> None:
     alterations = _m4_alterations(m4) + _m4_alterations(m5, M5_ALTERATIONS)
-    for name, ddl in _all_tables(migration, m2, m3, m4, m5).items():
+    for name, ddl in _all_tables(migration, m2, m3, m4, m5, m6).items():
         table = tables.metadata.tables[f"agentpay.{name}"]
         actual = {str(c.name) for c in table.constraints}
         expected = set(_CONSTRAINT.findall(ddl))
@@ -220,7 +245,12 @@ def test_constraint_names_match(
 
 
 def test_index_names_match(
-    migration: ModuleType, m2: ModuleType, m3: ModuleType, m4: ModuleType, m5: ModuleType
+    migration: ModuleType,
+    m2: ModuleType,
+    m3: ModuleType,
+    m4: ModuleType,
+    m5: ModuleType,
+    m6: ModuleType,
 ) -> None:
     statements = "\n".join(
         (
@@ -230,6 +260,8 @@ def test_index_names_match(
             *m4.REQUEST_INDEXES,
             m5.OPEN_EXPIRY_INDEX_M5,
             m5.EXECUTION_DISPATCH_INDEX,
+            m6.OUTBOX_UNPUBLISHED_INDEX,
+            m6.EXECUTION_RECONCILIATION_INDEX,
         )
     )
     expected = {(index, table) for index, table in _INDEX.findall(statements)}
@@ -371,7 +403,6 @@ def test_the_m5_revision_restores_the_earlier_definitions_and_follows_m4(
     m5: ModuleType,
 ) -> None:
     assert m5.down_revision == m4.revision
-    assert m5.revision == EXPECTED_SCHEMA_REVISION
     # ADR-137: M4 left the resource types as M3 wrote them; M5 appends the two M5 kinds, and the
     # domain enum is exactly the widened list.
     assert m5.RESOURCE_TYPES_M4 == m3.RESOURCE_TYPES_AFTER
@@ -420,6 +451,31 @@ def test_the_m5_revision_restores_the_earlier_definitions_and_follows_m4(
     assert status == m5.STATUS_M5
     operations = ", ".join(f"'{op}'" for op in tables.IDEMPOTENCY_OPERATIONS)
     assert f"operation IN ({operations})" == m5.OPERATION_M5
+
+
+def test_the_m6_revision_restores_the_m5_execution_trigger_and_follows_m5(
+    m5: ModuleType, m6: ModuleType
+) -> None:
+    assert m6.down_revision == m5.revision
+    assert m6.revision == EXPECTED_SCHEMA_REVISION
+    # The downgrade restores 3ce4f2d51d45's body byte for byte (CREATE OR REPLACE keeps the
+    # function's owner, ACL and trigger).
+    restored = m5.EXECUTION_REOPEN_FUNCTION.replace(
+        "CREATE FUNCTION", "CREATE OR REPLACE FUNCTION", 1
+    )
+    assert restored == m6.EXECUTION_REOPEN_M5
+    # The M6 body differs only by the one RECONCILIATION_REQUIRED branch, placed before the M5
+    # terminal branch so it is reached.
+    assert m6.EXECUTION_REOPEN_M6.replace(m6.RECONCILIATION_EXIT, "") == m6.EXECUTION_REOPEN_M5
+    m6_body = m6.EXECUTION_REOPEN_M6
+    assert m6_body.index("OLD.status = 'RECONCILIATION_REQUIRED'") < m6_body.index(
+        "OLD.status <> 'PENDING'"
+    )
+    assert m6.RECONCILIATION_EXIT.count("CONSTRAINT = 'execution_attempts_terminal'") == 1
+    # The metadata lists are the migration's.
+    assert all(f"'{t}'" in m6.OUTBOX_EVENTS for t in tables.OUTBOX_EVENT_TYPES)
+    assert m6.OUTBOX_EVENTS.count("'execution.") == 4 + 1  # four types and the LIKE pattern
+    assert all(f"'{c}'" in m6.OUTBOX_EVENTS for c in tables.OUTBOX_ERROR_CODES)
 
 
 def test_the_m3_revision_restores_the_m2_definitions_and_follows_m2(

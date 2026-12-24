@@ -4060,6 +4060,8 @@ constraint name `execution_attempts_terminal`, so the M5 trigger cases (`status 
 that name. `FAILED` from there can only carry `MERCHANT_DECLINED`: `MERCHANT_UNAVAILABLE` with
 `outcome_uncertain` is refused by `execution_attempts_unavailable_is_certain`. The shape `CHECK`s
 (`execution_attempts_result_iff`, `_completed_iff`, `_failure_code_iff`) apply as for TX-B.
+Known limitation: the exit branch does not freeze the binding columns (tenant, agent, purchase,
+grant, merchant, amount, currency, `created_at`); the app role cannot write them (§19.5), only the owner.
 
 ### 20.4 Event payloads (version 1; `agentpay.events`)
 
