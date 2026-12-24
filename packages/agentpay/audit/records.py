@@ -24,11 +24,10 @@ from agentpay.audit.actions import (
     AuditAction,
     ResourceType,
 )
+from agentpay.domain.credential_marker import contains_plain_secret_prefix
 from agentpay.domain.principals import ActorType
 
 _CORRELATION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", re.ASCII)
-_CREDENTIAL_MARKER = "agp_"
-"""ADR-069: a correlation ID never contains this, in any letter case."""
 _ACTORS_WITHOUT_ID = frozenset({ActorType.OPERATOR, ActorType.SYSTEM})
 """Mirrors ``audit_events_actor_id_matches_type`` (ADR-096). Neither is a principal that
 authenticated, so neither can be a security-event principal."""
@@ -45,8 +44,10 @@ def _require_correlation_id(value: str) -> None:
     # The messages never echo the value: a refused one may be a credential.
     if not isinstance(value, str) or _CORRELATION_ID.fullmatch(value) is None:
         raise ValueError("correlation_id does not match the API pattern")
-    if _CREDENTIAL_MARKER in value.lower():
-        raise ValueError("correlation_id must not contain an agent credential prefix")
+    if contains_plain_secret_prefix(value):
+        raise ValueError(
+            "correlation_id must not contain an agent credential prefix or a grant token prefix"
+        )
 
 
 def audit_timestamp(value: datetime) -> str:
@@ -275,9 +276,11 @@ def _check_request_path(path: str) -> None:
         raise ValueError("request_path must not include a query string")
     if _CONTROL_CHARACTER.search(path):
         raise ValueError("request_path must not contain control characters")
-    # ADR-072 (4); the message never echoes the path, which may hold a credential.
-    if _CREDENTIAL_MARKER in path.lower():
-        raise ValueError("request_path must not contain an agent credential prefix")
+    # ADR-072 (4), ADR-120; the message never echoes the path, which may hold a secret.
+    if contains_plain_secret_prefix(path):
+        raise ValueError(
+            "request_path must not contain an agent credential prefix or a grant token prefix"
+        )
 
 
 def _check_client_address(address: str) -> None:
@@ -294,10 +297,11 @@ def _check_client_address(address: str) -> None:
 # other character (including '%', '?', '#', controls, spaces and non-ASCII) is percent-encoded.
 _PATH_SAFE = "/:@!$&'()*+,;=-._~"
 
-# ADR-072: ``agp_`` and the longest base64url run after it. The optional ``%X`` takes an escape
-# whose second hex digit is the run's ``a`` (decoded LF + ``gp_`` is ``%0Agp_``), so no '%' is
-# left without its two digits. The possessive quantifier keeps the scan linear.
-_CREDENTIAL_RUN = re.compile(r"(?:%[0-9A-F])?agp_[A-Za-z0-9_-]*+", re.IGNORECASE | re.ASCII)
+# ADR-072, ADR-120: ``agp_`` or ``grt_`` and the longest base64url run after it. The optional
+# ``%X`` takes an escape whose second hex digit is the run's ``a`` (decoded LF + ``gp_`` is
+# ``%0Agp_``), so no '%' is left without its two digits; ``g`` is never a hex digit, so it
+# never applies to ``grt_``. The possessive quantifier keeps the scan linear.
+_CREDENTIAL_RUN = re.compile(r"(?:%[0-9A-F])?(?:agp|grt)_[A-Za-z0-9_-]*+", re.IGNORECASE | re.ASCII)
 REDACTED_MARKER = "[REDACTED]"
 """Replaces a credential run. The encoder always escapes '[' and ']', so a literal '[' in a
 stored path is this marker and a client can neither forge nor hide one."""
@@ -314,9 +318,9 @@ def normalise_request_path(path: object) -> str:
     1. The decoded path is percent-encoded again (UTF-8; '%' itself becomes ``%25``, so an
        unredacted result maps back to one decoded path) and given a leading ``/`` if it lacks
        one. A lone surrogate, which UTF-8 cannot encode, becomes ``%3F``.
-    2. Every credential run is replaced by ``[REDACTED]`` (ADR-072, QA-M1-05-1). After
-       encoding, because ``a``, ``g``, ``p`` and ``_`` are never escaped, and runs that only
-       appear once encoded are caught too.
+    2. Every ``agp_`` or ``grt_`` run is replaced by ``[REDACTED]`` (ADR-072, QA-M1-05-1,
+       ADR-120). After encoding, because ``a``, ``g``, ``p``, ``r``, ``t`` and ``_`` are never
+       escaped, and runs that only appear once encoded are caught too.
     3. The result is cut to 2,048 characters without splitting a marker or an escape;
        redaction can lengthen a path, so the limit comes last.
 

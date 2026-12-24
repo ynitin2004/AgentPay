@@ -536,7 +536,15 @@ def test_the_largest_wire_amount_is_accepted(env: Env) -> None:
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("purpose", "pay with agp_0190 now"), ("purpose", "AGP_"), ("description", "x agp_ y")],
+    [
+        ("purpose", "pay with agp_0190 now"),
+        ("purpose", "AGP_"),
+        ("description", "x agp_ y"),
+        # ADR-120: the grant-token prefix, in any case, also hidden by a soft hyphen.
+        ("purpose", "pay with grt_0190 now"),
+        ("purpose", "GRT_"),
+        ("description", "x g\u00adrt_ y"),
+    ],
 )
 def test_credential_shaped_text_is_refused_and_never_echoed(
     env: Env, field: str, value: str, caplog: pytest.LogCaptureFixture
@@ -590,6 +598,8 @@ def test_validation_failures_do_not_consume_the_key(env: Env) -> None:
         ("k" * 129, "invalid_idempotency_key"),
         ("has space", "invalid_idempotency_key"),
         ("xAGP_y", "invalid_idempotency_key"),
+        ("xGRT_y", "invalid_idempotency_key"),
+        ("grt_looks-like-a-grant", "invalid_idempotency_key"),
     ],
 )
 def test_idempotency_key_rules(env: Env, key: str | None, code: str) -> None:

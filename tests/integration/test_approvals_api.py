@@ -605,6 +605,7 @@ def test_a_request_that_is_not_pending_is_409(world: World) -> None:
     [
         ({"key": None}, 400, "idempotency_key_required"),
         ({"key": "agp_looks-like-a-credential"}, 400, "invalid_idempotency_key"),
+        ({"key": "GRT_looks-like-a-grant"}, 400, "invalid_idempotency_key"),
         ({"key": "has space"}, 400, "invalid_idempotency_key"),
         ({"raw": b'{"note": "x"}', "headers": {"Content-Type": "text/plain"}}, 415,
          "unsupported_media_type"),
@@ -615,6 +616,9 @@ def test_a_request_that_is_not_pending_is_409(world: World) -> None:
         ({"body": {"note": " padded"}}, 422, "validation_error"),
         ({"body": {"note": "line\nbreak"}}, 422, "validation_error"),
         ({"body": {"note": "see AGP_abc"}}, 422, "validation_error"),
+        ({"body": {"note": "see grt_abc"}}, 422, "validation_error"),
+        ({"body": {"note": "see G\u00adRT_abc"}}, 422, "validation_error"),
+        ({"body": {"note": "line\u2028break"}}, 422, "validation_error"),
         ({"body": {"amount_minor": 1}}, 422, "validation_error"),
         ({"body": {"merchant_id": "merchant-amazon-demo"}}, 422, "validation_error"),
         ({"raw": b"[]"}, 422, "validation_error"),

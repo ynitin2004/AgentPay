@@ -7,8 +7,12 @@ module holds the rules that do not depend on a library:
   looks like a role, tenant, scope, or admin flag, is dropped by the verifier and has no field
   here to arrive in (API_SPEC §3.3).
 - ``issuer`` and ``subject`` must be storable in ``human_principals`` and ``security_events``
-  exactly as verified: 1 to 255 characters, no control character (PostgreSQL's ``[[:cntrl:]]``
-  in a UTF-8 locale, which includes the C1 range), and no surrogate code point. JSON can carry
+  exactly as verified: 1 to 255 characters, no control character (the shared rule of
+  ``agentpay.domain.text``: PostgreSQL's ``[[:cntrl:]]`` in a UTF-8 locale, which is exactly
+  ``Cc`` including the C1 range, plus, as a defensive choice the database does not mirror,
+  U+2028, U+2029 and U+FFF9-U+FFFB; ADR-120), and no surrogate code point. ``agp_``/``grt_``
+  are not checked here: these are identity-provider values, never shown as text
+  (DATA_MODEL §19.15). JSON can carry
   ``\\u0000`` and a lone ``\\ud800`` inside a correctly signed token; neither can be stored, so
   without this rule they would reach a record or the driver and fail there (QA-M1-18-1).
   ``VerifiedHumanToken`` refuses them on construction, so no code path can hold one.
@@ -20,6 +24,7 @@ import unicodedata
 from dataclasses import dataclass
 from enum import StrEnum
 
+from agentpay.domain.text import ControlCharacterError, refuse_control_characters
 from agentpay.identity.rejections import CREDENTIAL_EXPIRED, INVALID_CREDENTIAL
 
 MAX_HUMAN_IDENTIFIER_LENGTH = 255
@@ -44,12 +49,12 @@ def check_human_identifier(value: object, what: str) -> str:
         raise InvalidHumanIdentifierError(
             f"{what} must be 1 to {MAX_HUMAN_IDENTIFIER_LENGTH} characters long"
         )
-    for character in value:
-        category = unicodedata.category(character)
-        if category == "Cc":
-            raise InvalidHumanIdentifierError(f"{what} must not contain control characters")
-        if category == "Cs":
-            raise InvalidHumanIdentifierError(f"{what} must not contain surrogate code points")
+    try:
+        refuse_control_characters(value)
+    except ControlCharacterError:
+        raise InvalidHumanIdentifierError(f"{what} must not contain control characters") from None
+    if any(unicodedata.category(character) == "Cs" for character in value):
+        raise InvalidHumanIdentifierError(f"{what} must not contain surrogate code points")
     return value
 
 

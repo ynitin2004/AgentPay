@@ -7,12 +7,14 @@ Everything the caller can influence is validated here before the transaction ope
 Decisions:
 
 - Text rules for ``purpose`` and ``description`` (API_SPEC §1.4 "Strings", ADR-089): NFC first,
-  then length in code points, no control characters, no whitespace or invisible character
-  (``Zs``, ``Zl``, ``Zp``, ``Cf``) at either end, no ``agp_`` in any letter case, judged as
-  ADR-090 judges names (default-ignorable code points removed, NFKC, case fold; coordinator
-  decision for M2-08). The other name-only rules (bidi controls, Hangul fillers) are not
-  applied: the spec scopes them to names. Surrogate code points are refused everywhere,
-  because they cannot be stored as UTF-8 and would otherwise become a ``500``.
+  then length in code points, no control characters (``agentpay.domain.text``: ``Cc`` plus
+  U+2028, U+2029, U+FFF9-U+FFFB, ADR-120), no whitespace or invisible character
+  (``Zs``, ``Zl``, ``Zp``, ``Cf``) at either end, no ``agp_`` or ``grt_`` in any letter case
+  (ADR-120), judged as ADR-090 judges names (default-ignorable code points removed, NFKC,
+  case fold; coordinator decision for M2-08). The other name-only rules (bidi controls,
+  Hangul fillers) are not applied: the spec scopes them to names. Surrogate code points are
+  refused everywhere, because they cannot be stored as UTF-8 and would otherwise become a
+  ``500``.
 - One transaction in §16.8 order: lock timeout, agent ``FOR SHARE``, credential re-check
   (ADR-083), idempotency claim, policy read, evaluation, purchase, audit, stored response.
   The ``201`` body is rendered once by the API's renderer and the same bytes are stored and
@@ -66,10 +68,11 @@ from agentpay.application.unit_of_work import UnitOfWork, UnitOfWorkFactory
 from agentpay.audit.actions import AuditAction, ResourceType
 from agentpay.audit.records import AuditRecord
 from agentpay.domain.canonical import policy_content_hash, request_hash
-from agentpay.domain.credential_marker import contains_credential_prefix
+from agentpay.domain.credential_marker import contains_plain_secret_prefix, contains_secret_prefix
 from agentpay.domain.money import MAX_WIRE_AMOUNT_MINOR, Money, PurchaseAmount
 from agentpay.domain.purchase import Decision, ReasonCode, initial_status
 from agentpay.domain.reservation import INITIAL_STATUS as INITIAL_RESERVATION_STATUS
+from agentpay.domain.text import ControlCharacterError, refuse_control_characters
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason
 from agentpay.identity.rejections import AuthFailureReason
@@ -102,7 +105,6 @@ CREATED_STATUS: Final = 201
 
 PURPOSE_MAX_LENGTH: Final = 200
 DESCRIPTION_MAX_LENGTH: Final = 1000
-_CREDENTIAL_MARKER: Final = "agp_"
 _IDEMPOTENCY_KEY = re.compile(r"[A-Za-z0-9._:-]{1,128}", re.ASCII)
 _EDGE_CATEGORIES: Final = frozenset({"Zs", "Zl", "Zp", "Cf"})
 
@@ -148,12 +150,12 @@ class PurchaseCreation:
 
 
 def check_idempotency_key(value: str) -> str:
-    """The key if it is 1-128 of ``[A-Za-z0-9._:-]`` without ``agp_`` in any letter case
-    (API_SPEC §5.2, ADR-084); else ``InvalidIdempotencyKeyError``."""
+    """The key if it is 1-128 of ``[A-Za-z0-9._:-]`` without ``agp_`` or ``grt_`` in any letter
+    case (API_SPEC §5.2, ADR-084, ADR-120); else ``InvalidIdempotencyKeyError``."""
     if (
         type(value) is not str
         or _IDEMPOTENCY_KEY.fullmatch(value) is None
-        or _CREDENTIAL_MARKER in value.lower()
+        or contains_plain_secret_prefix(value)
     ):
         raise InvalidIdempotencyKeyError()
     return value
@@ -199,15 +201,18 @@ def _text(field: str, value: str, *, minimum: int, maximum: int) -> str:
     text = unicodedata.normalize("NFC", value)
     if not minimum <= len(text) <= maximum:
         raise InvalidPurchaseRequestError(field, f"Must be {minimum} to {maximum} characters long.")
-    if any(unicodedata.category(char) == "Cc" for char in text):
-        raise InvalidPurchaseRequestError(field, "Must not contain control characters.")
+    try:
+        refuse_control_characters(text)
+    except ControlCharacterError:
+        raise InvalidPurchaseRequestError(field, "Must not contain control characters.") from None
     if text and (_blank(text[0]) or _blank(text[-1])):
         raise InvalidPurchaseRequestError(
             field, "Must not start or end with whitespace or an invisible character."
         )
-    if contains_credential_prefix(text):
-        # ADR-089, ADR-090: a credential pasted into stored text, also when hidden by invisible
-        # characters or look-alikes; the value is never echoed and the stored text is ``text``.
+    if contains_secret_prefix(text):
+        # ADR-089, ADR-090, ADR-120: a credential or grant token pasted into stored text, also
+        # when hidden by invisible characters or look-alikes; the value is never echoed and the
+        # stored text is ``text``.
         raise InvalidPurchaseRequestError(field, "Must not contain a credential-shaped value.")
     return text
 
