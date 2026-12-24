@@ -229,6 +229,21 @@ SERVER_OWNED_FIELDS = frozenset(
         "outcome",
         "revalidation",
         "decided_at",
+        # M5 additions (API_SPEC §1.4, §17.14). `grant_token` is allowed only in the execute
+        # body (§17.4), which names it in its input rules.
+        "grant",
+        "grant_id",
+        "grant_hash",
+        "grant_token",
+        "execution",
+        "execution_id",
+        "attempt_count",
+        "result",
+        "failure_code",
+        "simulator_reference",
+        "claimed_at",
+        "consumed_at",
+        "completed_at",
     }
 )
 """API_SPEC §1.4: names a caller can never set, except where an endpoint allows one. The API

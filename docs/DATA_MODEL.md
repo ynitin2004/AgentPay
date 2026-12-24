@@ -935,7 +935,12 @@ A security event written here was already counted in `agentpay_security_events_t
 the insert.
 
 R17 metadata stores the requested ID only if it is a canonical UUID (then also in
-`resource_id`); otherwise `{"requested_id_valid": false}`. R18 stores only field names drawn
+`resource_id`); otherwise `{"requested_id_valid": false}`. From M5, a path naming a grant or an
+execution (`/v1/authorizations/{grant_id}/…`, `/v1/executions/{execution_id}`) has no
+`resource_type` value (`audit_events_resource_type_valid` is unchanged, §19.16), so its R17 row
+stores neither `resource_type` nor `resource_id` and reads `requested_id_valid: false` whatever
+the path held. Interim (M5-05c), pending an architect decision on how R17 names a grant or an
+execution. R18 stores only field names drawn
 from the fixed server-owned list (API_SPEC §1.4), never values or unknown names; a tenant-less
 R18 row in `security_events` stores no field names (no metadata column), only the §11.2 columns.
 

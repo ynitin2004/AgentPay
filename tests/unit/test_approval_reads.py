@@ -249,7 +249,8 @@ def test_the_representation_carries_expires_at_and_approval_last() -> None:
         render_purchase_request(GetPurchaseRequest(store.factory, FixedClock(NOW))(_agent(), rid))
     )
 
-    assert list(human)[-3:] == ["updated_at", "expires_at", "approval"]
+    # M5 (API_SPEC §17.11) appends grant and execution after approval.
+    assert list(human)[-5:] == ["updated_at", "expires_at", "approval", "grant", "execution"]
     assert human["expires_at"] == "2026-12-18T10:10:00.000000Z"
     assert human["approval"] == {
         "approval_id": str(approval_id),

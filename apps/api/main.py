@@ -22,6 +22,7 @@ from apps.api.app import (
     agent_auth_services,
     authentication_metrics,
     create_app,
+    grant_services,
     identity_admin_services,
     policy_services,
     purchase_services,
@@ -51,9 +52,8 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         logger.warning("startup.human_authentication_unavailable")
     engine = create_app_engine(settings)
     # Missing or unsafe grant hash keys refuse to start (ADR-124, F-92). Checked after the
-    # settings above so their refusals keep their order; M5-05c passes the keyring to the grant
-    # routes.
-    grant_keyring_from_settings(settings)
+    # settings above so their refusals keep their order.
+    grant_keyring = grant_keyring_from_settings(settings)
     uow_factory = sql_unit_of_work_factory(engine)
     # One registry for the three authentication counters (ADR-070); /metrics is M6-07.
     metrics = authentication_metrics()
@@ -78,6 +78,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             metrics.rejection_record_failures,
             metrics.security_events,
             reservation_ttl_seconds=settings.reservation_ttl_seconds,
+        ),
+        grants=grant_services(
+            uow_factory,
+            grant_keyring,
+            metrics.rejection_record_failures,
+            metrics.security_events,
+            grant_ttl_seconds=settings.grant_ttl_seconds,
         ),
     )
 

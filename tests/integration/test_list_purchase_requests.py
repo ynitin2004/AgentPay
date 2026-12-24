@@ -45,6 +45,8 @@ REPRESENTATION_KEYS = {
     "updated_at",
     "expires_at",  # M4 (API_SPEC §6.14, §16.5)
     "approval",  # M4 (API_SPEC §16.2)
+    "grant",  # M5 (API_SPEC §17.11)
+    "execution",  # M5 (API_SPEC §17.11)
 }
 
 
