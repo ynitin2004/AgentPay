@@ -18,13 +18,25 @@ export SIMULATOR_ADMIN_TOKEN ?= agentpay-local-only-simulator-admin
 export AGENTPAY_GRANT_HASH_KEY ?= agentpay-local-only
 export AGENTPAY_GRANT_HASH_KEY_ID ?= local
 
-.PHONY: up down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench demo
+.PHONY: up obs-up obs-down down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench demo
 
 up:
 	docker compose up -d --build --wait
 
+# The stack plus Prometheus, Grafana and Jaeger (profile `observability`, docs/OBSERVABILITY.md),
+# with tracing switched on in the API, the execution worker and the simulator. Without make:
+#   OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318 docker compose --profile observability up -d --build --wait
+# Grafana http://127.0.0.1:3300, Prometheus http://127.0.0.1:9390, Jaeger http://127.0.0.1:16686.
+obs-up: export OTEL_EXPORTER_OTLP_ENDPOINT = http://jaeger:4318
+obs-up:
+	docker compose --profile observability up -d --build --wait
+
+# Stops the observability containers only; `make up` afterwards turns tracing off again.
+obs-down:
+	docker compose --profile observability stop prometheus grafana jaeger
+
 down:
-	docker compose down
+	docker compose --profile observability down
 
 ps:
 	docker compose ps

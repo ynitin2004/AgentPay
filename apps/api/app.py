@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from fastapi import FastAPI
+from fastapi.telemetry import TelemetryConfig
 
 from agentpay.application.approve_purchase_request import ApprovePurchaseRequest
 from agentpay.application.authenticate_agent import AuthenticateAgent
@@ -61,11 +62,12 @@ from agentpay.infrastructure.readiness import (
     dependency_readiness_checks,
 )
 from agentpay.infrastructure.settings import DEFAULT_RESERVATION_TTL_SECONDS, Settings
-from agentpay.observability.metrics import AuthenticationMetrics
+from agentpay.observability.metrics import AuthenticationMetrics, HttpMetrics, render_metrics
+from agentpay.observability.tracing import HttpServerTracing
 from apps.api.auth import AgentAuthentication, AgentAuthServices, HumanAccess, ReaderAccess
 from apps.api.errors import install_error_handlers
 from apps.api.grant_schemas import render_execution
-from apps.api.health import ReadinessProbe, health_router
+from apps.api.health import ReadinessProbe, health_router, metrics_router
 from apps.api.middleware import RequestContextMiddleware
 from apps.api.purchase_schemas import render_purchase_request
 from apps.api.request_size import RequestBodyLimitMiddleware
@@ -82,6 +84,14 @@ from apps.api.services import (
     PolicyServices,
     PurchaseServices,
 )
+
+_NATIVE_TELEMETRY_OFF: TelemetryConfig = {
+    "tracing": False,
+    "metrics": False,
+    "logs": False,
+    "operation_spans": False,
+    "auto_configure": False,
+}
 
 
 def readiness_probe(checks: Sequence[ReadinessCheck], timeout_seconds: float) -> ReadinessProbe:
@@ -235,8 +245,13 @@ def create_app(
     policies: PolicyServices | None = None,
     purchases: PurchaseServices | None = None,
     grants: GrantServices | None = None,
+    http_metrics: HttpMetrics | None = None,
 ) -> FastAPI:
     """Build the API. ``readiness_checks`` defaults to ``dependency_readiness_checks``.
+
+    Every request gets a SERVER span (a no-op unless the process configured tracing). With
+    ``http_metrics`` the request metrics are recorded and ``GET /metrics`` exposes
+    ``http_metrics.registry`` (M6-07); the process entrypoint always passes it.
 
     ``agent_auth`` is what every endpoint authenticates with; without it they answer
     ``503 authentication_unavailable`` (fail closed). The human-only endpoints also need
@@ -251,7 +266,9 @@ def create_app(
     checks = dependency_readiness_checks(settings) if readiness_checks is None else readiness_checks
     if not checks:
         raise ValueError("the API needs at least one readiness check")
-    app = FastAPI(title="AgentPay Gateway API", version="0.0.0")
+    # FastAPI's native OpenTelemetry (on by default) records the raw path, exception messages
+    # and stack traces: off. HttpServerTracing is the only instrumentation (M6-07).
+    app = FastAPI(title="AgentPay Gateway API", version="0.0.0", telemetry=_NATIVE_TELEMETRY_OFF)
     install_error_handlers(app)
     # Added first, so it runs inside RequestContextMiddleware and its 413 carries the
     # correlation ID.
@@ -259,7 +276,16 @@ def create_app(
         RequestBodyLimitMiddleware, max_bytes=settings.max_request_body_bytes, router=app.router
     )
     app.add_middleware(RequestContextMiddleware)
+    # Outermost: times everything, and reads the correlation ID the middleware above set.
+    app.add_middleware(
+        HttpServerTracing,
+        observer=http_metrics,
+        quiet_routes=frozenset({"/healthz", "/metrics"}),
+    )
     app.include_router(health_router(readiness_probe(checks, settings.readiness_timeout_seconds)))
+    if http_metrics is not None:
+        registry = http_metrics.registry
+        app.include_router(metrics_router(lambda: render_metrics(registry)))
     human_access = HumanAccess(agent_auth if identity_admin is not None else None)
     app.include_router(tenants_router(human_access.platform_admin, identity_admin))
     app.include_router(

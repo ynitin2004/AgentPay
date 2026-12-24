@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from fastapi import APIRouter
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from agentpay.domain.problem_details import PROBLEM_MEDIA_TYPE, ProblemCode, ProblemDetails
 from agentpay.observability.correlation import current_correlation_id
@@ -68,5 +68,23 @@ def health_router(probe: ReadinessProbe) -> APIRouter:
             extensions={"unavailable_dependencies": list(report.unreachable)},
         )
         return problem_response(problem, headers=_NO_STORE)
+
+    return router
+
+
+MetricsRenderer = Callable[[], tuple[bytes, str]]
+"""The Prometheus exposition of the process registry and its content type."""
+
+
+def metrics_router(render: MetricsRenderer) -> APIRouter:
+    """``GET /metrics`` (M6-07). Unauthenticated like ``/healthz``: every label set is closed
+    and carries no tenant data (``docs/OBSERVABILITY.md``). Compose reaches it on the internal
+    network; a hosted deployment must not route it from the public listener (M9)."""
+    router = APIRouter(tags=["operational"])
+
+    @router.get("/metrics", summary="Prometheus metrics of this API process.")
+    def metrics() -> Response:
+        body, content_type = render()
+        return Response(content=body, media_type=content_type, headers=_NO_STORE)
 
     return router

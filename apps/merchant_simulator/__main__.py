@@ -27,6 +27,7 @@ from apps.merchant_simulator.settings import (
     load_settings,
 )
 from apps.merchant_simulator.store import Store
+from apps.merchant_simulator.tracing import configure_tracing
 
 EXIT_CONFIGURATION = 2
 EXIT_DATABASE = 3
@@ -64,13 +65,21 @@ def _serve() -> int:
         return _refuse(str(exc), EXIT_DATABASE)
     except psycopg.Error as exc:
         return _refuse(f"database unreachable ({type(exc).__name__})", EXIT_DATABASE)
-    uvicorn.run(
-        create_app(settings, Store(database)),
-        host=settings.host,
-        port=settings.port,
-        access_log=False,
-        log_level="info",
-    )
+    try:
+        provider = configure_tracing()
+    except ValueError as exc:
+        return _refuse(str(exc), EXIT_CONFIGURATION)
+    try:
+        uvicorn.run(
+            create_app(settings, Store(database)),
+            host=settings.host,
+            port=settings.port,
+            access_log=False,
+            log_level="info",
+        )
+    finally:
+        if provider is not None:
+            provider.shutdown()
     return 0
 
 
