@@ -13,7 +13,8 @@ no header, body, query string, full URL, idempotency key, credential, grant or h
 reaches a span (AGENTS.md security; plan §11 "Tracing").
 
 Only the W3C ``traceparent``/``tracestate`` headers are read or written; baggage is neither
-extracted nor propagated, so a caller cannot smuggle data into our context.
+extracted nor propagated, so a caller cannot smuggle data into our context. At the public API
+a caller's ``traceparent`` is never a parent, only a span link (ADR-163).
 """
 
 from __future__ import annotations
@@ -214,6 +215,27 @@ def incoming_trace_context(headers: Iterable[tuple[bytes, bytes]]) -> otel_conte
     return _PROPAGATOR.extract(carrier)
 
 
+def caller_links(headers: Iterable[tuple[bytes, bytes]]) -> list[trace.Link]:
+    """The caller's W3C context as a span link, or nothing when it sent no valid one.
+
+    A public caller must not choose our trace ID or turn our sampling off (ADR-163), so the
+    API never takes it as a parent; the link keeps the two traces joinable. Only the IDs and
+    flags are kept: ``tracestate`` is free caller text and is not exported."""
+    caller = trace.get_current_span(incoming_trace_context(headers)).get_span_context()
+    if not caller.is_valid:
+        return []
+    return [
+        trace.Link(
+            trace.SpanContext(
+                trace_id=caller.trace_id,
+                span_id=caller.span_id,
+                is_remote=True,
+                trace_flags=caller.trace_flags,
+            )
+        )
+    ]
+
+
 ASGIScope = MutableMapping[str, Any]
 ASGIMessage = MutableMapping[str, Any]
 ASGIReceive = Callable[[], Awaitable[ASGIMessage]]
@@ -255,6 +277,12 @@ class HttpServerTracing:
     method, route template, status and, when the inner correlation middleware set one, the
     accepted correlation ID. Nothing from the request headers or body is read except
     ``traceparent``/``tracestate``.
+
+    The span is always a new root (ADR-163): the API is a public listener, so a caller's
+    ``traceparent`` is only a link (``caller_links``). Otherwise flags ``00`` would make the
+    request unsampled and never exported, and the caller's trace ID would flow into the
+    outbox ``trace_context``. Internal hops (outbox to consumer, worker to simulator) carry
+    our own context and still continue it.
     """
 
     def __init__(
@@ -277,7 +305,7 @@ class HttpServerTracing:
             await self.app(scope, receive, send)
             return
         method = method_label(scope)
-        parent = incoming_trace_context(scope.get("headers") or [])
+        links = caller_links(scope.get("headers") or [])
         chosen = self._tracer if self._tracer is not None else tracer()
         status_code = 500
         started = time.perf_counter()
@@ -288,11 +316,13 @@ class HttpServerTracing:
                 status_code = int(message["status"])
             await send(message)
 
+        # An empty context: always a new root, with our own trace ID and sampling decision.
         span = chosen.start_span(
             method,
-            context=parent,
+            context=otel_context.Context(),
             kind=SpanKind.SERVER,
             attributes=safe_attributes({"http.request.method": method}),
+            links=links,
         )
         token = otel_context.attach(trace.set_span_in_context(span))
         try:
