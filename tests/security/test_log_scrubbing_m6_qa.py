@@ -129,15 +129,6 @@ def test_c4_an_encoded_value_ends_at_an_encoded_separator() -> None:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT QA-M6-13-1 (Low): a partly encoded nested query is not recognised. Rule 5e "
-        "needs a literal '?&;#' before the name and '=' after it, and the M6-13 encoded pass "
-        "needs both encoded, so '%3Ftoken=' and '?token%3D' are read by neither (and the "
-        "bare-pair rule refuses a name glued to the 'F' of '%3F')."
-    ),
-)
 @pytest.mark.parametrize(
     "text",
     [
