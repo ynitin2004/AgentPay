@@ -26,6 +26,7 @@ from apps.api.app import (
     identity_admin_services,
     policy_services,
     purchase_services,
+    rate_limiter,
 )
 
 logger = logging.getLogger("agentpay.api.startup")
@@ -39,7 +40,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     settings, or no key when hosted, raise ``HumanJwtConfigurationError`` (ADR-061,
     DATA_MODEL §6); a missing application-role password raises
     ``MissingDatabaseCredentialError``; and missing or unsafe grant hash keys raise
-    ``GrantKeyConfigurationError`` (ADR-124, F-92). Without a human-token key in ``local`` or
+    ``GrantKeyConfigurationError`` (ADR-124, F-92); and a ``hosted`` environment with a
+    rate-limit backend other than ``redis`` is refused by ``Settings`` and again by
+    ``RateLimitConfigurationError`` (ADR-145 (5), F-110). Without a human-token key in ``local`` or
     ``test`` the process starts, logs a WARNING, and answers every JWT ``503`` (DATA_MODEL §6,
     "Key missing").
     """
@@ -57,6 +60,11 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     uow_factory = sql_unit_of_work_factory(engine)
     # One registry for the three authentication counters (ADR-070); /metrics is M6-07.
     metrics = authentication_metrics()
+    # ADR-145: always built; the disabled backend skips step 3a. Redis is not contacted here,
+    # so the API starts while it is down and each class then fails open or closed.
+    limiter = rate_limiter(settings, metrics)
+    if not limiter.enabled:
+        logger.warning("startup.rate_limiting_disabled")
     return create_app(
         settings,
         agent_auth=agent_auth_services(
@@ -86,6 +94,7 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             metrics.security_events,
             grant_ttl_seconds=settings.grant_ttl_seconds,
         ),
+        limiter=limiter,
     )
 
 

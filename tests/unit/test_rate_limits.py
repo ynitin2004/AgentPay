@@ -1,0 +1,655 @@
+"""Rate limiting (task M6-06; ADR-145; API_SPEC §1.6 step 3a, §18; FAILURE_MATRIX F-02, F-109).
+
+No Redis here: the class table, window and ``Retry-After`` arithmetic, key construction, the
+``memory`` backend, the ``redis`` backend against a scripted client, and the fail-open /
+fail-closed rule with a counter that reports the limiter unavailable. Real Redis is in
+``tests/integration/test_rate_limits.py`` and ``tests/failure/test_redis_unavailable.py``.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from hypothesis import given
+from hypothesis import strategies as st
+from prometheus_client import CollectorRegistry
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ResponseError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+
+from agentpay.application.context import RequestOrigin
+from agentpay.identity.agents import AgentStatus
+from agentpay.identity.principals import AgentPrincipal, HumanPrincipal, Role
+from agentpay.identity.scopes import Scope
+from agentpay.infrastructure.rate_limit import (
+    KEY_TTL_SECONDS,
+    MemoryWindowCounter,
+    RateLimitConfigurationError,
+    RedisWindowCounter,
+    WindowCount,
+    rate_limit_counter_from_settings,
+    rate_limit_key,
+    seconds_to_window_end,
+    window_of,
+)
+from agentpay.infrastructure.readiness import ReadinessCheck
+from agentpay.infrastructure.settings import Settings
+from agentpay.observability.metrics import RateLimitMetrics
+from apps.api import rate_limits
+from apps.api.app import create_app
+from apps.api.auth import AgentAuthServices
+from apps.api.errors import ProblemError
+from apps.api.rate_limits import (
+    FAILS_CLOSED,
+    LIMITS,
+    PRINCIPAL_TYPES,
+    RATE_LIMIT_UNAVAILABLE_DETAIL,
+    RATE_LIMITED_DETAIL,
+    ROUTE_CLASSES,
+    RateLimitClass,
+    RateLimiter,
+    check_route_classes,
+    route_class,
+    route_methods,
+)
+
+TENANT = uuid.UUID("01930000-0000-7000-8000-0000000000a1")
+AGENT = uuid.UUID("01930000-0000-7000-8000-0000000000b1")
+CREDENTIAL = uuid.UUID("01930000-0000-7000-8000-0000000000c1")
+HUMAN = uuid.UUID("01930000-0000-7000-8000-0000000000d1")
+T0 = 1_798_000_040.0
+"""A fixed instant 20 s into a UTC minute (window 29_966_667 starts at 1_798_000_020)."""
+ORIGIN = RequestOrigin(
+    method="GET",
+    path="/v1/agents/me",
+    route="/v1/agents/me",
+    client_address=None,
+    correlation_id="unit-rate-limit-cid",
+)
+
+
+def agent(agent_id: uuid.UUID = AGENT, credential_id: uuid.UUID = CREDENTIAL) -> AgentPrincipal:
+    return AgentPrincipal(
+        tenant_id=TENANT,
+        agent_id=agent_id,
+        credential_id=credential_id,
+        scopes=(Scope.PURCHASE_READ,),
+        agent_name="rate-limit-agent",
+        agent_status=AgentStatus.ACTIVE,
+        expires_at=datetime(2027, 1, 1, tzinfo=UTC),
+    )
+
+
+def human(principal_id: uuid.UUID | None = HUMAN) -> HumanPrincipal:
+    return HumanPrincipal(
+        issuer="https://issuer.agentpay.test",
+        subject=f"user-{principal_id}",
+        human_principal_id=principal_id,
+        tenant_id=TENANT if principal_id is not None else None,
+        roles=frozenset({Role.APPROVER}) if principal_id is not None else frozenset(),
+        platform_admin=False,
+    )
+
+
+def metrics() -> tuple[RateLimitMetrics, CollectorRegistry]:
+    registry = CollectorRegistry()
+    return RateLimitMetrics(registry, [c.value for c in RateLimitClass], PRINCIPAL_TYPES), registry
+
+
+def limited(registry: CollectorRegistry, limit_class: str, principal_type: str) -> float:
+    value = registry.get_sample_value(
+        "agentpay_rate_limited_total", {"class": limit_class, "principal_type": principal_type}
+    )
+    assert value is not None
+    return value
+
+
+def unavailable(registry: CollectorRegistry, limit_class: str, outcome: str) -> float:
+    value = registry.get_sample_value(
+        "agentpay_rate_limit_unavailable_total", {"class": limit_class, "outcome": outcome}
+    )
+    assert value is not None
+    return value
+
+
+class Clock:
+    def __init__(self, now: float) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@dataclass
+class ScriptedCounter:
+    """Answers every call with ``answer`` (``None`` = limiter unavailable) and records it."""
+
+    answer: WindowCount | None
+    calls: list[tuple[str, str, uuid.UUID]] = field(default_factory=list)
+
+    def increment(
+        self, limit_class: str, principal_kind: str, principal_id: uuid.UUID
+    ) -> WindowCount | None:
+        self.calls.append((limit_class, principal_kind, principal_id))
+        return self.answer
+
+
+# ---- the class table (API_SPEC §18.2) ---------------------------------------------------------
+
+
+def test_every_route_of_the_inventory_has_exactly_one_class() -> None:
+    by_class = {c: [k for k, v in ROUTE_CLASSES.items() if v is c] for c in RateLimitClass}
+    assert {c: len(routes) for c, routes in by_class.items()} == {
+        RateLimitClass.AUTHORITY_GRANT: 7,
+        RateLimitClass.AUTHORITY_REMOVAL: 4,
+        RateLimitClass.PURCHASE_CREATE: 1,
+        RateLimitClass.READ: 9,
+    }
+    assert len(ROUTE_CLASSES) == 21
+    assert {method for (method, _), c in ROUTE_CLASSES.items() if c is RateLimitClass.READ} == {
+        "GET"
+    }
+    assert all(
+        method != "GET" for (method, _), c in ROUTE_CLASSES.items() if c is not RateLimitClass.READ
+    )
+
+
+def test_the_classes_are_the_adr_145_table() -> None:
+    grant = {
+        ("POST", "/v1/tenants"),
+        ("POST", "/v1/agents"),
+        ("PATCH", "/v1/agents/{agent_id}"),
+        ("PUT", "/v1/agents/{agent_id}/policies"),
+        ("POST", "/v1/purchase-requests/{request_id}/approve"),
+        ("POST", "/v1/purchase-requests/{request_id}/authorization"),
+        ("POST", "/v1/authorizations/{grant_id}/execute"),
+    }
+    removal = {
+        ("POST", "/v1/purchase-requests/{request_id}/deny"),
+        ("POST", "/v1/authorizations/{grant_id}/revoke"),
+        ("POST", "/v1/agents/{agent_id}/revoke"),
+        ("POST", "/v1/agents/{agent_id}/credentials/rotate"),
+    }
+    assert {k for k, v in ROUTE_CLASSES.items() if v is RateLimitClass.AUTHORITY_GRANT} == grant
+    assert {k for k, v in ROUTE_CLASSES.items() if v is RateLimitClass.AUTHORITY_REMOVAL} == removal
+    assert route_class("POST", "/v1/purchase-requests") is RateLimitClass.PURCHASE_CREATE
+    assert LIMITS == {
+        RateLimitClass.AUTHORITY_GRANT: 60,
+        RateLimitClass.AUTHORITY_REMOVAL: 60,
+        RateLimitClass.PURCHASE_CREATE: 60,
+        RateLimitClass.READ: 600,
+    }
+    assert frozenset({RateLimitClass.AUTHORITY_GRANT}) == FAILS_CLOSED
+
+
+def _app() -> FastAPI:
+    async def reachable() -> None:
+        return None
+
+    return create_app(
+        Settings(environment="test"), readiness_checks=[ReadinessCheck("postgres", reachable)]
+    )
+
+
+def test_the_app_serves_exactly_the_classified_v1_routes() -> None:
+    served = route_methods(_app().routes)
+    assert len(served) == len(set(served)) == 21
+    assert set(served) == set(ROUTE_CLASSES)
+
+
+def test_unversioned_routes_are_not_limited() -> None:
+    paths = {path for _, path in route_methods(_app().routes)}
+    assert not {"/healthz", "/readyz", "/openapi.json", "/docs", "/redoc"} & paths
+    assert all(path.startswith("/v1/") for path in paths)
+
+
+def test_a_new_v1_route_without_a_class_is_refused() -> None:
+    app = _app()
+
+    @app.get("/v1/new-thing")
+    def new_thing() -> dict[str, str]:  # pragma: no cover - never served
+        return {}
+
+    with pytest.raises(ValueError, match="no class"):
+        check_route_classes(app.routes)
+
+
+def test_create_app_refuses_a_table_that_misses_a_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    trimmed = dict(ROUTE_CLASSES)
+    del trimmed[("GET", "/v1/approvals")]
+    monkeypatch.setattr(rate_limits, "ROUTE_CLASSES", trimmed)
+    with pytest.raises(ValueError, match="/v1/approvals"):
+        _app()
+
+
+def test_create_app_refuses_a_class_for_a_route_that_does_not_exist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    padded = {**ROUTE_CLASSES, ("DELETE", "/v1/agents/{agent_id}"): RateLimitClass.READ}
+    monkeypatch.setattr(rate_limits, "ROUTE_CLASSES", padded)
+    with pytest.raises(ValueError, match="no route"):
+        _app()
+
+
+def test_an_unclassified_route_raises_instead_of_picking_a_class() -> None:
+    with pytest.raises(LookupError):
+        route_class("GET", "/v1/unknown")
+
+
+# ---- windows and Retry-After (API_SPEC §18.3, §18.4) ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("now", "window", "retry_after"),
+    [
+        (0.0, 0, 60),
+        (59.999, 0, 1),
+        (60.0, 1, 60),
+        (120.5, 2, 60),
+        (150.0, 2, 30),
+        (179.0, 2, 1),
+        (179.9, 2, 1),
+        (T0, 29_966_667, 40),
+    ],
+)
+def test_window_and_retry_after(now: float, window: int, retry_after: int) -> None:
+    assert window_of(now) == window
+    assert seconds_to_window_end(now) == retry_after
+
+
+@given(st.floats(min_value=0, max_value=4_102_444_800, allow_nan=False, allow_infinity=False))
+def test_waiting_retry_after_always_lands_in_the_next_window(now: float) -> None:
+    retry_after = seconds_to_window_end(now)
+    assert 1 <= retry_after <= 60
+    assert window_of(now + retry_after) == window_of(now) + 1
+
+
+# ---- keys (ADR-145 (1)) ----------------------------------------------------------------------
+
+
+def test_the_key_is_class_kind_principal_and_window() -> None:
+    assert rate_limit_key("read", "agent", AGENT, 7) == f"agentpay:rl:v1:read:agent:{AGENT}:7"
+    assert (
+        rate_limit_key("authority_grant", "human", HUMAN, 29_966_667)
+        == f"agentpay:rl:v1:authority_grant:human:{HUMAN}:29966667"
+    )
+
+
+@pytest.mark.parametrize(
+    ("limit_class", "kind", "principal_id", "window"),
+    [
+        ("read", "agent", str(AGENT), 1),
+        ("read:x", "agent", AGENT, 1),
+        ("", "agent", AGENT, 1),
+        ("Read", "agent", AGENT, 1),
+        ("read", "operator", AGENT, 1),
+        ("read", "agent", AGENT, -1),
+        ("read", "agent", AGENT, True),
+    ],
+)
+def test_a_key_is_built_from_typed_principal_values_only(
+    limit_class: str, kind: str, principal_id: Any, window: Any
+) -> None:
+    with pytest.raises((ValueError, TypeError)):
+        rate_limit_key(limit_class, kind, principal_id, window)
+
+
+# ---- the memory backend ----------------------------------------------------------------------
+
+
+def test_memory_counts_per_class_kind_and_principal_and_resets_next_window() -> None:
+    clock = Clock(T0)
+    counter = MemoryWindowCounter(clock)
+    assert counter.increment("read", "agent", AGENT) == WindowCount(1, 40)
+    assert counter.increment("read", "agent", AGENT).count == 2
+    assert counter.increment("authority_grant", "agent", AGENT).count == 1
+    assert counter.increment("read", "agent", HUMAN).count == 1
+    assert counter.increment("read", "human", AGENT).count == 1
+    clock.now = T0 + 39.5
+    assert counter.increment("read", "agent", AGENT) == WindowCount(3, 1)
+    clock.now = T0 + 40
+    assert counter.increment("read", "agent", AGENT) == WindowCount(1, 60)
+
+
+def test_memory_drops_windows_older_than_the_previous_one() -> None:
+    clock = Clock(T0)
+    counter = MemoryWindowCounter(clock)
+    counter.increment("read", "agent", AGENT)
+    clock.now = T0 + 60
+    counter.increment("read", "agent", AGENT)
+    clock.now = T0 + 180
+    counter.increment("read", "agent", AGENT)
+    assert sorted(counter._counts) == [window_of(T0 + 180)]
+
+
+# ---- the redis backend against a scripted client --------------------------------------------
+
+
+class FakePipeline:
+    def __init__(self, client: FakeRedis) -> None:
+        self._client = client
+        self.commands: list[tuple[Any, ...]] = []
+
+    def incr(self, key: str) -> None:
+        self.commands.append(("incr", key))
+
+    def expire(self, key: str, seconds: int, nx: bool = False) -> None:
+        self.commands.append(("expire", key, seconds, nx))
+
+    def execute(self) -> list[Any]:
+        self._client.executed.append(self.commands)
+        self._client.monotonic.now += self._client.delay
+        if self._client.error is not None:
+            raise self._client.error
+        return list(self._client.reply)
+
+
+class FakeRedis:
+    def __init__(self, reply: list[Any], error: BaseException | None = None) -> None:
+        self.reply = reply
+        self.error = error
+        self.delay = 0.0
+        self.monotonic = Clock(0.0)
+        self.transactions: list[bool] = []
+        self.executed: list[list[tuple[Any, ...]]] = []
+
+    def pipeline(self, transaction: bool = True) -> FakePipeline:
+        self.transactions.append(transaction)
+        return FakePipeline(self)
+
+
+def _redis_counter(client: FakeRedis) -> RedisWindowCounter:
+    return RedisWindowCounter(client, 0.2, Clock(T0), client.monotonic)  # type: ignore[arg-type]
+
+
+def test_redis_increments_and_sets_the_expiry_in_one_transaction() -> None:
+    client = FakeRedis([5, True])
+    counted = _redis_counter(client).increment("purchase_create", "agent", AGENT)
+    assert counted == WindowCount(5, 40)
+    key = f"agentpay:rl:v1:purchase_create:agent:{AGENT}:{window_of(T0)}"
+    assert client.transactions == [True]
+    assert client.executed == [[("incr", key), ("expire", key, KEY_TTL_SECONDS, True)]]
+    assert KEY_TTL_SECONDS == 120
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RedisConnectionError("refused"),
+        RedisTimeoutError("slow"),
+        ResponseError("READONLY"),
+        OSError("network unreachable"),
+    ],
+)
+def test_redis_errors_are_unavailable(error: BaseException) -> None:
+    assert _redis_counter(FakeRedis([], error)).increment("read", "agent", AGENT) is None
+
+
+@pytest.mark.parametrize("reply", [[b"5", True], [0, True], [None, True]])
+def test_a_reply_that_is_not_a_positive_count_is_unavailable(reply: list[Any]) -> None:
+    assert _redis_counter(FakeRedis(reply)).increment("read", "agent", AGENT) is None
+
+
+def test_an_answer_slower_than_the_timeout_is_unavailable() -> None:
+    client = FakeRedis([1, True])
+    client.delay = 0.21
+    assert _redis_counter(client).increment("read", "agent", AGENT) is None
+    client.delay = 0.19
+    assert _redis_counter(client).increment("read", "agent", AGENT) == WindowCount(1, 40)
+
+
+# ---- backends by environment (API_SPEC §18.6, F-110) ----------------------------------------
+
+
+def test_the_test_environment_defaults_to_disabled() -> None:
+    assert rate_limit_counter_from_settings(Settings(environment="test")) is None
+
+
+def test_memory_and_redis_are_built_when_chosen() -> None:
+    memory = Settings(environment="test", rate_limit_backend="memory")
+    assert isinstance(rate_limit_counter_from_settings(memory), MemoryWindowCounter)
+    local = Settings(environment="local")
+    assert isinstance(rate_limit_counter_from_settings(local), RedisWindowCounter)
+
+
+@pytest.mark.parametrize("backend", ["memory", "disabled"])
+def test_a_hosted_settings_object_built_without_validation_is_still_refused(backend: str) -> None:
+    settings = Settings.model_construct(environment="hosted", rate_limit_backend=backend)
+    with pytest.raises(RateLimitConfigurationError):
+        rate_limit_counter_from_settings(settings)
+
+
+# ---- the limiter: counting, 429, fail open and closed --------------------------------------
+
+
+def _problem(error: pytest.ExceptionInfo[ProblemError]) -> tuple[dict[str, Any], dict[str, str]]:
+    return error.value.problem.to_dict(), dict(error.value.headers or {})
+
+
+def test_disabled_counts_nothing() -> None:
+    limiter = RateLimiter(None, metrics()[0])
+    assert not limiter.enabled
+    limiter.check("POST", "/v1/tenants", human(), ORIGIN)
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "limit"),
+    [
+        ("POST", "/v1/tenants", 60),
+        ("POST", "/v1/agents/{agent_id}/revoke", 60),
+        ("POST", "/v1/purchase-requests", 60),
+        ("GET", "/v1/approvals", 600),
+    ],
+)
+def test_the_limit_admits_its_last_call_and_refuses_the_next(
+    method: str, path: str, limit: int
+) -> None:
+    measured, registry = metrics()
+    counter = ScriptedCounter(WindowCount(limit, 17))
+    limiter = RateLimiter(counter, measured)
+    limiter.check(method, path, agent(), ORIGIN)
+    counter.answer = WindowCount(limit + 1, 17)
+    with pytest.raises(ProblemError) as refused:
+        limiter.check(method, path, agent(), ORIGIN)
+    body, headers = _problem(refused)
+    assert body == {
+        "type": "urn:agentpay:problem:rate-limited",
+        "title": "Rate limited",
+        "status": 429,
+        "detail": RATE_LIMITED_DETAIL,
+        "code": "rate_limited",
+        "correlation_id": ORIGIN.correlation_id,
+    }
+    assert headers == {"Retry-After": "17"}
+    assert limited(registry, route_class(method, path).value, "agent") == 1.0
+    assert sum(limited(registry, c.value, "human") for c in RateLimitClass) == 0.0
+
+
+def test_the_bucket_is_the_agent_not_the_credential() -> None:
+    counter = ScriptedCounter(WindowCount(1, 30))
+    limiter = RateLimiter(counter, metrics()[0])
+    limiter.check("GET", "/v1/agents/me", agent(credential_id=CREDENTIAL), ORIGIN)
+    limiter.check("GET", "/v1/agents/me", agent(credential_id=uuid.uuid4()), ORIGIN)
+    limiter.check("POST", "/v1/purchase-requests/{request_id}/approve", human(), ORIGIN)
+    assert counter.calls == [
+        ("read", "agent", AGENT),
+        ("read", "agent", AGENT),
+        ("authority_grant", "human", HUMAN),
+    ]
+
+
+def test_a_human_with_no_principal_row_is_not_counted() -> None:
+    counter = ScriptedCounter(WindowCount(10_000, 30))
+    RateLimiter(counter, metrics()[0]).check("POST", "/v1/tenants", human(None), ORIGIN)
+    assert counter.calls == []
+
+
+def test_unavailable_fails_closed_for_authority_grant_only() -> None:
+    measured, registry = metrics()
+    limiter = RateLimiter(ScriptedCounter(None), measured)
+    for (method, path), limit_class in ROUTE_CLASSES.items():
+        if limit_class is RateLimitClass.AUTHORITY_GRANT:
+            with pytest.raises(ProblemError) as refused:
+                limiter.check(method, path, human(), ORIGIN)
+            body, headers = _problem(refused)
+            assert body == {
+                "type": "urn:agentpay:problem:rate-limit-unavailable",
+                "title": "Rate limiting unavailable",
+                "status": 503,
+                "detail": RATE_LIMIT_UNAVAILABLE_DETAIL,
+                "code": "rate_limit_unavailable",
+                "correlation_id": ORIGIN.correlation_id,
+            }
+            assert headers == {"Retry-After": "1"}
+        else:
+            limiter.check(method, path, human(), ORIGIN)
+    assert unavailable(registry, "authority_grant", "refused") == 7.0
+    assert unavailable(registry, "authority_grant", "allowed") == 0.0
+    assert unavailable(registry, "authority_removal", "allowed") == 4.0
+    assert unavailable(registry, "purchase_create", "allowed") == 1.0
+    assert unavailable(registry, "read", "allowed") == 9.0
+    for limit_class in ("authority_removal", "purchase_create", "read"):
+        assert unavailable(registry, limit_class, "refused") == 0.0
+    assert sum(limited(registry, c.value, p) for c in RateLimitClass for p in PRINCIPAL_TYPES) == 0
+
+
+def test_the_unavailable_warning_is_logged_at_most_once_a_minute(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monotonic = Clock(1000.0)
+    limiter = RateLimiter(ScriptedCounter(None), metrics()[0], monotonic)
+
+    def warnings() -> list[logging.LogRecord]:
+        return [r for r in caplog.records if r.getMessage() == "rate_limit.unavailable"]
+
+    with caplog.at_level(logging.WARNING, logger="agentpay.api.rate_limit"):
+        for _ in range(5):
+            limiter.check("GET", "/v1/approvals", human(), ORIGIN)
+        with pytest.raises(ProblemError):
+            limiter.check("POST", "/v1/tenants", human(), ORIGIN)
+        assert len(warnings()) == 1
+        monotonic.now += 59.9
+        limiter.check("GET", "/v1/approvals", human(), ORIGIN)
+        assert len(warnings()) == 1
+        monotonic.now += 0.1
+        limiter.check("GET", "/v1/approvals", human(), ORIGIN)
+        assert len(warnings()) == 2
+    for record in warnings():
+        assert record.levelno == logging.WARNING
+        assert str(HUMAN) not in repr(record.__dict__)
+
+
+# ---- over HTTP: step 3a after authentication, the response on the wire -----------------------
+
+
+class FixedAuthentication:
+    """Authenticates every request as ``principal``; counts the calls."""
+
+    def __init__(self, principal: AgentPrincipal | HumanPrincipal) -> None:
+        self.principal = principal
+        self.calls = 0
+
+    def __call__(self, values: Any, origin: RequestOrigin) -> AgentPrincipal | HumanPrincipal:
+        self.calls += 1
+        return self.principal
+
+
+def _client(counter: ScriptedCounter | MemoryWindowCounter) -> tuple[TestClient, Callable[[], int]]:
+    async def reachable() -> None:
+        return None
+
+    authenticate = FixedAuthentication(agent())
+    services = AgentAuthServices(
+        authenticate=authenticate,  # type: ignore[arg-type]
+        record_rejection=None,  # type: ignore[arg-type]
+    )
+    app = create_app(
+        Settings(environment="test"),
+        readiness_checks=[ReadinessCheck("postgres", reachable)],
+        agent_auth=services,
+        limiter=RateLimiter(counter, metrics()[0]),
+    )
+    return TestClient(app, raise_server_exceptions=False), lambda: authenticate.calls
+
+
+def test_a_limited_call_is_a_429_problem_with_retry_after_and_no_limit_headers() -> None:
+    client, _ = _client(ScriptedCounter(WindowCount(601, 23)))
+    with client:
+        response = client.get("/v1/agents/me", headers={"X-Correlation-ID": "rl-unit-1"})
+    assert response.status_code == 429
+    assert response.headers["content-type"] == "application/problem+json"
+    assert response.headers["retry-after"] == "23"
+    assert response.headers["cache-control"] == "no-store"
+    assert not [h for h in response.headers if "ratelimit" in h.lower()]
+    assert response.json() == {
+        "type": "urn:agentpay:problem:rate-limited",
+        "title": "Rate limited",
+        "status": 429,
+        "detail": RATE_LIMITED_DETAIL,
+        "code": "rate_limited",
+        "correlation_id": "rl-unit-1",
+    }
+
+
+def test_a_read_fails_open_when_the_limiter_is_unavailable() -> None:
+    client, _ = _client(ScriptedCounter(None))
+    with client:
+        response = client.get("/v1/agents/me")
+    assert response.status_code == 200, response.text
+    assert response.json()["agent_id"] == str(AGENT)
+    assert not [h for h in response.headers if "ratelimit" in h.lower() or h == "retry-after"]
+
+
+def test_the_memory_backend_limits_the_601st_read_and_admits_the_next_window() -> None:
+    clock = Clock(T0)
+    client, calls = _client(MemoryWindowCounter(clock))
+    with client:
+        statuses = [client.get("/v1/agents/me").status_code for _ in range(601)]
+        clock.now = T0 + 40
+        after = client.get("/v1/agents/me").status_code
+    assert statuses[:600] == [200] * 600
+    assert statuses[600] == 429
+    assert after == 200
+    assert calls() == 602
+
+
+def test_an_unauthenticated_or_unknown_route_call_is_never_counted() -> None:
+    counter = ScriptedCounter(WindowCount(10_000, 5))
+    client, _ = _client(counter)
+    with client:
+        assert client.get("/v1/nothing-here").status_code == 404
+        assert client.get("/healthz").status_code == 200
+    assert counter.calls == []
+
+
+def test_the_limit_never_reads_a_value_the_caller_sent() -> None:
+    counter = ScriptedCounter(WindowCount(1, 5))
+    client, _ = _client(counter)
+    other = str(uuid.uuid4())
+    with client:
+        client.get(
+            f"/v1/agents/me?agent_id={other}",
+            headers={
+                "X-Correlation-ID": other,
+                "Idempotency-Key": other,
+                "X-Forwarded-For": "203.0.113.9",
+                "X-Agent-Id": other,
+            },
+        )
+        client.get("/v1/agents/me")
+    assert counter.calls == [("read", "agent", AGENT), ("read", "agent", AGENT)]
+
+
+def test_timestamps_in_this_module_are_consistent() -> None:
+    # T0 must sit 20 s into its minute for the Retry-After values above.
+    assert seconds_to_window_end(T0) == 40
+    start = datetime.fromtimestamp(window_of(T0) * 60, UTC)
+    assert datetime.fromtimestamp(T0, UTC) - start == timedelta(seconds=20)
