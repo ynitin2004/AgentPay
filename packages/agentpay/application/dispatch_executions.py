@@ -9,7 +9,9 @@ nothing (F-20) and a settled execution is never written again (F-19). What to wr
 each proved non-execution; an ambiguous one at the bound leaves the hold ``HELD`` and the
 execution ``RECONCILIATION_REQUIRED`` (ADR-052).
 
-TX-B locks request -> grant -> execution -> reservation -> bucket (§19.17).
+TX-B locks request -> grant -> execution -> reservation -> bucket (§19.17), and writes one
+``execution.*`` outbox row (``settled_by: worker``) beside its audit row (§20.5); TX-A and TX-R
+write none.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from enum import StrEnum
 from typing import Final, Protocol
 
 from agentpay.application.errors import InvariantViolationError
+from agentpay.application.outbox import record_event
 from agentpay.application.ports import Clock, IdGenerator
 from agentpay.application.repositories import SettledExecution
 from agentpay.application.settle_reservation import commit_reservation, release_reservation
@@ -34,6 +37,8 @@ from agentpay.domain.execution import MAX_ATTEMPT_COUNT, ExecutionStatus
 from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import PurchaseStatus
 from agentpay.domain.reservation import SettleOutcome
+from agentpay.events import payloads
+from agentpay.events.payloads import EventDraft
 from agentpay.execution.backoff import RandomSource, RetryPolicy
 from agentpay.execution.outcome import (
     Answer,
@@ -51,6 +56,9 @@ LOCK_TIMEOUT_MILLISECONDS: Final = 2000
 
 FINALIZE_BATCH_SIZE: Final = 50
 """Rows per finalize-scan read (§19.10). A contract value, not deployment tuning."""
+
+SETTLED_BY: Final[payloads.SettledBy] = "worker"
+"""``settled_by`` of the ``execution.*`` events TX-B writes (DATA_MODEL §20.4, §20.5)."""
 
 SETTLE_RETRIES: Final = 3
 SETTLE_RETRY_PAUSE_SECONDS: Final = 0.1
@@ -371,6 +379,7 @@ class ExecutionDispatcher:
         tenant_id, purchase_request_id = target.tenant_id, target.purchase_request_id
 
         correlation_id = self._new_correlation_id()
+        event_id = self._ids.new_id()  # before BEGIN (§20.1)
         now = self._clock.now()
         with self._store.transaction() as uow:
             request = uow.purchase_requests.lock(tenant_id, purchase_request_id, skip_locked=False)
@@ -401,6 +410,7 @@ class ExecutionDispatcher:
                 raise InvariantViolationError()
 
             metadata: dict[str, object]
+            event: EventDraft
             if isinstance(decision, Reconcile):
                 action = AuditAction.EXECUTION_RECONCILIATION_REQUIRED
                 metadata = {
@@ -411,6 +421,16 @@ class ExecutionDispatcher:
                     if settled.last_error_code is None
                     else settled.last_error_code.value,
                 }
+                # A null stored code is carried as null (ADR-157), never a refusal to settle.
+                event = payloads.execution_reconciliation_required(
+                    tenant_id=tenant_id,
+                    purchase_request_id=purchase_request_id,
+                    agent_id=request.agent_id,
+                    execution_id=settled.id,
+                    grant_id=settled.grant_id,
+                    attempt_count=settled.attempt_count,
+                    last_error_code=settled.last_error_code,
+                )
             else:
                 succeeded = decision.status is ExecutionStatus.SUCCEEDED
                 purchase_to = PurchaseStatus.SUCCEEDED if succeeded else PurchaseStatus.FAILED
@@ -432,13 +452,37 @@ class ExecutionDispatcher:
                     "reservation_status": hold.reservation.status.value,
                 }
                 if succeeded:
+                    if reference is None:
+                        raise InvariantViolationError()
                     action = AuditAction.EXECUTION_SUCCEEDED
                     metadata = {**common, "simulator_reference": reference}
+                    event = payloads.execution_succeeded(
+                        tenant_id=tenant_id,
+                        purchase_request_id=purchase_request_id,
+                        agent_id=request.agent_id,
+                        execution_id=settled.id,
+                        grant_id=settled.grant_id,
+                        attempt_count=settled.attempt_count,
+                        simulator_reference=reference,
+                        reservation_id=hold.reservation.id,
+                        settled_by=SETTLED_BY,
+                    )
                 else:
                     if failure_code is None:
                         raise InvariantViolationError()
                     action = AuditAction.EXECUTION_FAILED
                     metadata = {**common, "failure_code": failure_code.value}
+                    event = payloads.execution_failed(
+                        tenant_id=tenant_id,
+                        purchase_request_id=purchase_request_id,
+                        agent_id=request.agent_id,
+                        execution_id=settled.id,
+                        grant_id=settled.grant_id,
+                        attempt_count=settled.attempt_count,
+                        failure_code=failure_code,
+                        reservation_id=hold.reservation.id,
+                        settled_by=SETTLED_BY,
+                    )
             uow.audit_events.add(
                 AuditRecord(
                     id=self._ids.new_id(),
@@ -452,6 +496,8 @@ class ExecutionDispatcher:
                     metadata=metadata,
                 )
             )
+            # §20.5 step 4: beside the audit row and with its correlation ID.
+            record_event(uow, event, event_id=event_id, now=now, correlation_id=correlation_id)
             uow.commit()
         return settled
 

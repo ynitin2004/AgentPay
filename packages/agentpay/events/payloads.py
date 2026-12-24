@@ -304,7 +304,9 @@ MEMBER_RULES: Final[Mapping[EventType, Mapping[str, Rule]]] = MappingProxyType(
             "execution_id": _ID,
             "grant_id": _ID,
             "attempt_count": _COUNT,
-            "last_error_code": _one_of(*AttemptErrorCode),
+            # Nullable (ADR-157): the event's shape never blocks TX-B from recording an
+            # uncertain outcome whose stored code is null.
+            "last_error_code": _nullable(_one_of(*AttemptErrorCode)),
         },
     }
 )
@@ -780,8 +782,9 @@ def execution_reconciliation_required(
     execution_id: UUID,
     grant_id: UUID,
     attempt_count: int,
-    last_error_code: AttemptErrorCode,
+    last_error_code: AttemptErrorCode | None,
 ) -> EventDraft:
+    """``last_error_code`` is the stored code, ``None`` when the row has none (ADR-157)."""
     return draft_event(
         EventType.EXECUTION_RECONCILIATION_REQUIRED,
         tenant_id=tenant_id,
@@ -791,6 +794,6 @@ def execution_reconciliation_required(
             "execution_id": _uuid_text(execution_id),
             "grant_id": _uuid_text(grant_id),
             "attempt_count": attempt_count,
-            "last_error_code": _status(last_error_code),
+            "last_error_code": None if last_error_code is None else _status(last_error_code),
         },
     )
