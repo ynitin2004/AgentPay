@@ -10,7 +10,10 @@ tables, the widened ``audit_events_resource_type_valid`` and the ADR-089 name CH
 reservation FK target on ``purchase_requests``, ``DAILY_LIMIT_EXCEEDED`` and the ADR-096
 audit actor and resource) and the M4 revision (DATA_MODEL §18.3: ``approvals``, the membership
 key, ``purchase_requests.expires_at`` with its CHECKs and partial indexes, and the human
-principal on ``idempotency_records``). These
+principal on ``idempotency_records``) and the M5 revision ``3ce4f2d51d45`` (DATA_MODEL §19.3:
+``authorization_grants``, ``execution_attempts``, the nine-state request status, the grant FK
+target on ``purchase_requests``, the widened scopes and idempotency CHECKs, and the ``grt_``
+backstops under the existing constraint names). These
 definitions mirror them so repositories can build queries, and so repositories can map a
 violated constraint to a domain error by its name (DATA_MODEL §12, §16.14). Every constraint and
 index carries the migration's name. tests/integration/test_identity_schema.py builds a database
@@ -18,9 +21,10 @@ from this metadata and compares its catalog with the migrated one, so a drift fa
 suite.
 
 Not represented here, because only the migration manages them: the terminal-state triggers
-``agentpay.forbid_identity_reopen``, ``agentpay.forbid_reservation_reopen`` and
-``agentpay.forbid_purchase_request_reopen``, and the application role's privileges
-(DATA_MODEL §3.8, §4, §16.4, §17.4, §18.4, §18.5).
+``agentpay.forbid_identity_reopen``, ``agentpay.forbid_reservation_reopen``,
+``agentpay.forbid_purchase_request_reopen``, ``agentpay.forbid_grant_reopen`` and
+``agentpay.forbid_execution_reopen``, and the application role's privileges
+(DATA_MODEL §3.8, §4, §16.4, §17.4, §18.4, §18.5, §19.4, §19.5).
 """
 
 from __future__ import annotations
@@ -39,9 +43,11 @@ metadata = sa.MetaData(schema=SCHEMA)
 _NAME_CHARS = r"name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$' AND name IS NFC NORMALIZED"
 # ADR-069: never a presented agent credential, in any letter case (added by 4f0ffc4a5b5a).
 # ADR-089 (f4472ce48603): a stored name never holds a credential, in any letter case.
-_NAME_NO_CREDENTIAL = "name !~* 'agp_'"
+# ADR-120 (3ce4f2d51d45): nor a grant token.
+_NAME_NO_CREDENTIAL = "name !~* 'agp_' AND name !~* 'grt_'"
 _CORRELATION_ID_FORMAT = (
     r"correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' AND correlation_id !~* 'agp_'"
+    " AND correlation_id !~* 'grt_'"
 )
 
 
@@ -153,12 +159,13 @@ agent_credentials = sa.Table(
     _check("octet_length(credential_hash) = 32", "agent_credentials_hash_length"),
     _check("hash_key_id ~ '^[a-z0-9][a-z0-9-]{0,15}$'", "agent_credentials_hash_key_id_format"),
     # CASE (446d3cbf2d46, M1-22-O1): a multi-dimensional array is refused by this CHECK by
-    # name, before array_position could raise 0A000 on it.
+    # name, before array_position could raise 0A000 on it. M5 scopes from 3ce4f2d51d45.
     _check(
         "CASE WHEN array_ndims(scopes) > 1 THEN false ELSE ("
         "cardinality(scopes) <= 16"
         " AND array_position(scopes, NULL) IS NULL"
-        " AND scopes <@ ARRAY['purchase:create', 'purchase:read']::text[]"
+        " AND scopes <@ ARRAY['purchase:create', 'purchase:read', 'execution:create',"
+        " 'execution:read']::text[]"
         " AND array_lower(scopes, 1) = 1) END",
         "agent_credentials_scopes_valid",
     ),
@@ -339,8 +346,11 @@ security_events = sa.Table(
     ),
     _check("request_method ~ '^[A-Z]{1,16}$'", "security_events_method_format"),
     _check("char_length(request_path) <= 2048", "security_events_path_length"),
-    # ADR-072 (5), revision 446d3cbf2d46: the backstop for normalise_request_path's redaction.
-    _check("request_path !~* 'agp_'", "security_events_path_no_credential"),
+    # ADR-072 (5), revision 446d3cbf2d46: the backstop for normalise_request_path's redaction;
+    # grt_ from 3ce4f2d51d45 (ADR-120).
+    _check(
+        "request_path !~* 'agp_' AND request_path !~* 'grt_'", "security_events_path_no_credential"
+    ),
     _check(_CORRELATION_ID_FORMAT, "security_events_correlation_id_format"),
 )
 
@@ -377,10 +387,11 @@ def _merchant_list_check(column: str, *, at_least_one: bool) -> str:
 
 
 def _free_text_check(column: str) -> str:
-    # ADR-089: LLM-supplied text never holds a credential, in any letter case.
+    # ADR-089: LLM-supplied text never holds a credential, in any letter case; ADR-120
+    # (3ce4f2d51d45): nor a grant token.
     return (
         rf"{column} !~ '[[:cntrl:]]' AND {column} !~ '^\s|\s$'"
-        f" AND {column} IS NFC NORMALIZED AND {column} !~* 'agp_'"
+        f" AND {column} IS NFC NORMALIZED AND {column} !~* 'agp_' AND {column} !~* 'grt_'"
     )
 
 
@@ -510,8 +521,18 @@ PURCHASE_REASON_CODES = (
     "WITHIN_POLICY",
 )
 
-# purchase_requests_status_valid from M4 (DATA_MODEL §18.3).
-PURCHASE_STATUSES = ("DENIED", "PENDING_APPROVAL", "APPROVED", "EXPIRED")
+# purchase_requests_status_valid from M5 (DATA_MODEL §19.3): plan §6, complete.
+PURCHASE_STATUSES = (
+    "PENDING_APPROVAL",
+    "APPROVED",
+    "DENIED",
+    "AUTHORIZED",
+    "EXECUTING",
+    "SUCCEEDED",
+    "FAILED",
+    "EXPIRED",
+    "CANCELLED",
+)
 
 purchase_requests = sa.Table(
     "purchase_requests",
@@ -547,6 +568,16 @@ purchase_requests = sa.Table(
         "amount_minor",
         name="purchase_requests_reservation_target_key",
     ),
+    # Target of authorization_grants_purchase_fkey (GR-2; 3ce4f2d51d45).
+    sa.UniqueConstraint(
+        "tenant_id",
+        "agent_id",
+        "id",
+        "merchant_id",
+        "currency",
+        "amount_minor",
+        name="purchase_requests_grant_target_key",
+    ),
     sa.ForeignKeyConstraint(
         ["tenant_id", "agent_id"],
         [agents.c.tenant_id, agents.c.id],
@@ -575,7 +606,6 @@ purchase_requests = sa.Table(
         f" AND {_free_text_check('description')})",
         "purchase_requests_description_valid",
     ),
-    # M4 states (ADR-107 (2)); M5 widens the list again.
     _check(
         "status IN (" + ", ".join(f"'{status}'" for status in PURCHASE_STATUSES) + ")",
         "purchase_requests_status_valid",
@@ -584,12 +614,13 @@ purchase_requests = sa.Table(
         "decision IN ('AUTHORIZE', 'REQUIRE_HUMAN_APPROVAL', 'DENY')",
         "purchase_requests_decision_valid",
     ),
-    # The permanent rule (ADR-107 (3)), replacing M2's purchase_requests_decision_status_m2:
-    # DENY is always DENIED; M5 widens the AUTHORIZE and REQUIRE_HUMAN_APPROVAL lists.
+    # The permanent rule (ADR-107 (3) as widened by ADR-127): DENY is always DENIED; a request
+    # created AUTHORIZE is never pending, but boundary re-evaluation can end it DENIED or
+    # CANCELLED.
     _check(
         "CASE decision WHEN 'DENY' THEN status = 'DENIED'"
-        " WHEN 'AUTHORIZE' THEN status IN ('APPROVED', 'EXPIRED')"
-        " ELSE status IN ('PENDING_APPROVAL', 'APPROVED', 'DENIED', 'EXPIRED') END",
+        " WHEN 'AUTHORIZE' THEN status <> 'PENDING_APPROVAL'"
+        " ELSE true END",
         "purchase_requests_decision_status",
     ),
     # AP-7.
@@ -663,12 +694,13 @@ sa.Index(
     purchase_requests.c.id,
     postgresql_where=sa.text("status = 'PENDING_APPROVAL'"),
 )
-# The expiry janitor (DATA_MODEL §18.9): every open request in due order, all tenants.
+# The expiry janitor (DATA_MODEL §18.9, §19.12): every open request in due order, all tenants;
+# AUTHORIZED from 3ce4f2d51d45 (ADR-128).
 sa.Index(
     "purchase_requests_open_expiry_idx",
     purchase_requests.c.expires_at,
     purchase_requests.c.id,
-    postgresql_where=sa.text("status IN ('PENDING_APPROVAL', 'APPROVED')"),
+    postgresql_where=sa.text("status IN ('PENDING_APPROVAL', 'APPROVED', 'AUTHORIZED')"),
 )
 
 # The approve-time evaluation's catalogue (API_SPEC §13.3): the purchase catalogue with
@@ -783,8 +815,14 @@ approvals = sa.Table(
     _check("isfinite(decided_at)", "approvals_decided_at_finite"),
 )
 
-# An agent's operation first, then the two human ones (idempotency_records_principal_shape).
-IDEMPOTENCY_OPERATIONS = ("purchase_request.create", "approval.approve", "approval.deny")
+# Agent operations: purchase_request.create and (M5, ADR-126) execution.create; human ones:
+# approval.approve and approval.deny (idempotency_records_principal_shape).
+IDEMPOTENCY_OPERATIONS = (
+    "purchase_request.create",
+    "approval.approve",
+    "approval.deny",
+    "execution.create",
+)
 
 # DATA_MODEL §16.3 with the M4 changes of §18.3 (ADR-106): exactly one of agent_id and
 # human_principal_id is set, and the operation says which.
@@ -856,9 +894,9 @@ idempotency_records = sa.Table(
         deferrable=True,
         initially="DEFERRED",
     ),
-    # AP-10.
+    # AP-10; execution.create is an agent operation (ADR-126).
     _check(
-        "CASE operation WHEN 'purchase_request.create'"
+        "CASE WHEN operation IN ('purchase_request.create', 'execution.create')"
         " THEN agent_id IS NOT NULL AND human_principal_id IS NULL"
         " ELSE agent_id IS NULL AND human_principal_id IS NOT NULL END",
         "idempotency_records_principal_shape",
@@ -867,14 +905,17 @@ idempotency_records = sa.Table(
         "operation IN (" + ", ".join(f"'{op}'" for op in IDEMPOTENCY_OPERATIONS) + ")",
         "idempotency_records_operation_valid",
     ),
+    # ADR-084, ADR-120.
     _check(
-        "idempotency_key ~ '^[A-Za-z0-9._:-]{1,128}$' AND idempotency_key !~* 'agp_'",
+        "idempotency_key ~ '^[A-Za-z0-9._:-]{1,128}$' AND idempotency_key !~* 'agp_'"
+        " AND idempotency_key !~* 'grt_'",
         "idempotency_records_key_format",
     ),
     _check("octet_length(request_hash) = 32", "idempotency_records_request_hash_length"),
     # NULL passes, as before.
     _check(
         "CASE operation WHEN 'purchase_request.create' THEN response_status = 201"
+        " WHEN 'execution.create' THEN response_status = 202"
         " ELSE response_status = 200 END",
         "idempotency_records_response_status_valid",
     ),
@@ -1016,4 +1057,244 @@ sa.Index(
     spending_reservations.c.currency,
     spending_reservations.c.budget_period,
     spending_reservations.c.status,
+)
+
+# ---- M5: grants and executions (revision 3ce4f2d51d45, DATA_MODEL §19.3) ----
+
+GRANT_STATUSES = ("ISSUED", "CLAIMED", "CONSUMED", "REVOKED", "EXPIRED")
+
+# ADR-124. The application may change only grant_hash, hash_key_id, status, claimed_at,
+# closed_at and updated_at (§19.5); forbid_grant_reopen enforces the transitions (§19.4).
+authorization_grants = sa.Table(
+    "authorization_grants",
+    metadata,
+    _uuid("id"),
+    _uuid("tenant_id"),
+    _uuid("agent_id"),
+    _uuid("purchase_request_id"),
+    _text("merchant_id"),
+    sa.Column("amount_minor", sa.BigInteger(), nullable=False),
+    sa.Column("currency", sa.CHAR(3), nullable=False),
+    # HMAC-SHA-256 of the token (§19.6); replaced on re-issue. No token column exists.
+    sa.Column("grant_hash", sa.LargeBinary(), nullable=False),
+    _text("hash_key_id"),
+    _text("status"),
+    # Fixed at issue; re-issue never changes it.
+    _timestamp("expires_at"),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+    _timestamp("claimed_at", nullable=True),
+    # CONSUMED, REVOKED or EXPIRED; the status says which.
+    _timestamp("closed_at", nullable=True),
+    sa.PrimaryKeyConstraint("id", name="authorization_grants_pkey"),
+    # GR-1.
+    sa.UniqueConstraint("purchase_request_id", name="authorization_grants_purchase_key"),
+    sa.UniqueConstraint("grant_hash", name="authorization_grants_grant_hash_key"),
+    # Target of execution_attempts_grant_fkey (EX-2).
+    sa.UniqueConstraint(
+        "tenant_id",
+        "agent_id",
+        "purchase_request_id",
+        "id",
+        "merchant_id",
+        "currency",
+        "amount_minor",
+        name="authorization_grants_binding_key",
+    ),
+    # GR-2. No index: purchases are never deleted or re-keyed.
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "agent_id", "purchase_request_id", "merchant_id", "currency", "amount_minor"],
+        [
+            purchase_requests.c.tenant_id,
+            purchase_requests.c.agent_id,
+            purchase_requests.c.id,
+            purchase_requests.c.merchant_id,
+            purchase_requests.c.currency,
+            purchase_requests.c.amount_minor,
+        ],
+        name="authorization_grants_purchase_fkey",
+        ondelete="RESTRICT",
+    ),
+    _check(
+        "status IN (" + ", ".join(f"'{status}'" for status in GRANT_STATUSES) + ")",
+        "authorization_grants_status_valid",
+    ),
+    _check(
+        "merchant_id ~ '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$'",
+        "authorization_grants_merchant_id_format",
+    ),
+    _check(f"amount_minor BETWEEN 1 AND {_MAX_MINOR}", "authorization_grants_amount_range"),
+    _check("currency IN ('INR', 'USD')", "authorization_grants_currency_supported"),
+    # GR-5.
+    _check("octet_length(grant_hash) = 32", "authorization_grants_hash_length"),
+    _check("hash_key_id ~ '^[a-z0-9][a-z0-9-]{0,15}$'", "authorization_grants_hash_key_id_format"),
+    # 3600 s = the GRANT_TTL_SECONDS maximum (ADR-114); seconds, not '1 hour' (DST, §3.3).
+    _check(
+        "isfinite(created_at) AND isfinite(expires_at) AND expires_at > created_at"
+        " AND expires_at <= created_at + interval '3600 seconds'",
+        "authorization_grants_lifetime",
+    ),
+    _check(
+        "(status IN ('CLAIMED', 'CONSUMED')) = (claimed_at IS NOT NULL)",
+        "authorization_grants_claimed_iff",
+    ),
+    _check(
+        "(status IN ('CONSUMED', 'REVOKED', 'EXPIRED')) = (closed_at IS NOT NULL)",
+        "authorization_grants_closed_iff",
+    ),
+    # GR-4.
+    _check(
+        "claimed_at IS NULL OR (claimed_at >= created_at AND claimed_at < expires_at)",
+        "authorization_grants_claimed_before_expiry",
+    ),
+    _check(
+        "closed_at IS NULL OR closed_at >= COALESCE(claimed_at, created_at)",
+        "authorization_grants_closed_order",
+    ),
+    # GR-4.
+    _check(
+        "status <> 'EXPIRED' OR closed_at >= expires_at", "authorization_grants_expiry_not_early"
+    ),
+    _check("updated_at >= created_at", "authorization_grants_timestamps"),
+)
+
+EXECUTION_STATUSES = ("PENDING", "SUCCEEDED", "FAILED", "RECONCILIATION_REQUIRED")
+EXECUTION_FAILURE_CODES = ("MERCHANT_DECLINED", "MERCHANT_UNAVAILABLE")
+# Definitive "not executed now": TEMPORARILY_UNAVAILABLE, CONNECT_FAILED (ADR-135); the rest
+# are ambiguous.
+EXECUTION_ERROR_CODES = (
+    "TEMPORARILY_UNAVAILABLE",
+    "CONNECT_FAILED",
+    "TIMEOUT",
+    "CONNECTION_ERROR",
+    "UNPARSEABLE_RESPONSE",
+    "AUTH_REJECTED",
+    "UNEXPECTED_STATUS",
+    "LEASE_EXPIRED",
+)
+
+# ADR-125: one row per execution; id is the execution_id. The application may change only the
+# eleven state columns (§19.5); forbid_execution_reopen enforces the transitions (§19.4).
+execution_attempts = sa.Table(
+    "execution_attempts",
+    metadata,
+    # The execution_id (API, simulator key).
+    _uuid("id"),
+    _uuid("tenant_id"),
+    _uuid("agent_id"),
+    _uuid("purchase_request_id"),
+    _uuid("grant_id"),
+    _text("merchant_id"),
+    sa.Column("amount_minor", sa.BigInteger(), nullable=False),
+    sa.Column("currency", sa.CHAR(3), nullable=False),
+    _text("status"),
+    # Simulator dispatches so far.
+    sa.Column("attempt_count", sa.SmallInteger(), nullable=False),
+    # Retry time, or the lease deadline while leased.
+    _timestamp("next_attempt_at"),
+    # NULL = not in flight.
+    _timestamp("lease_expires_at", nullable=True),
+    # An ambiguous answer or an expired lease happened; never cleared.
+    sa.Column("outcome_uncertain", sa.Boolean(), nullable=False),
+    _text("last_error_code", nullable=True),
+    _text("failure_code", nullable=True),
+    _text("simulator_reference", nullable=True),
+    # The simulator's recorded_at (its clock, so no CHECK orders it against ours).
+    _timestamp("result_recorded_at", nullable=True),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+    # SUCCEEDED or FAILED.
+    _timestamp("completed_at", nullable=True),
+    sa.PrimaryKeyConstraint("id", name="execution_attempts_pkey"),
+    # EX-1.
+    sa.UniqueConstraint("grant_id", name="execution_attempts_grant_key"),
+    sa.UniqueConstraint("purchase_request_id", name="execution_attempts_purchase_key"),
+    # EX-2. No index: grants are never deleted or re-keyed.
+    sa.ForeignKeyConstraint(
+        [
+            "tenant_id",
+            "agent_id",
+            "purchase_request_id",
+            "grant_id",
+            "merchant_id",
+            "currency",
+            "amount_minor",
+        ],
+        [
+            authorization_grants.c.tenant_id,
+            authorization_grants.c.agent_id,
+            authorization_grants.c.purchase_request_id,
+            authorization_grants.c.id,
+            authorization_grants.c.merchant_id,
+            authorization_grants.c.currency,
+            authorization_grants.c.amount_minor,
+        ],
+        name="execution_attempts_grant_fkey",
+        ondelete="RESTRICT",
+    ),
+    _check(
+        "status IN (" + ", ".join(f"'{status}'" for status in EXECUTION_STATUSES) + ")",
+        "execution_attempts_status_valid",
+    ),
+    _check(
+        "merchant_id ~ '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$'",
+        "execution_attempts_merchant_id_format",
+    ),
+    _check(f"amount_minor BETWEEN 1 AND {_MAX_MINOR}", "execution_attempts_amount_range"),
+    _check("currency IN ('INR', 'USD')", "execution_attempts_currency_supported"),
+    # 20 = the EXECUTION_MAX_ATTEMPTS maximum (ADR-130).
+    _check("attempt_count BETWEEN 0 AND 20", "execution_attempts_attempt_count_range"),
+    _check(
+        "lease_expires_at IS NULL"
+        " OR (status = 'PENDING' AND attempt_count >= 1 AND lease_expires_at = next_attempt_at)",
+        "execution_attempts_lease_shape",
+    ),
+    _check("status = 'PENDING' OR attempt_count >= 1", "execution_attempts_finished_dispatched"),
+    # NULL passes.
+    _check(
+        "last_error_code IN (" + ", ".join(f"'{code}'" for code in EXECUTION_ERROR_CODES) + ")",
+        "execution_attempts_last_error_code_valid",
+    ),
+    # NULL passes the IN.
+    _check(
+        "(status = 'FAILED') = (failure_code IS NOT NULL)"
+        " AND failure_code IN (" + ", ".join(f"'{code}'" for code in EXECUTION_FAILURE_CODES) + ")",
+        "execution_attempts_failure_code_iff",
+    ),
+    _check(
+        "(status = 'SUCCEEDED') = (simulator_reference IS NOT NULL)"
+        " AND (status = 'SUCCEEDED') = (result_recorded_at IS NOT NULL)",
+        "execution_attempts_result_iff",
+    ),
+    _check(
+        "simulator_reference ~"
+        " '^sim_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'",
+        "execution_attempts_simulator_reference_format",
+    ),
+    _check(
+        "(status IN ('SUCCEEDED', 'FAILED')) = (completed_at IS NOT NULL)",
+        "execution_attempts_completed_iff",
+    ),
+    # EX-4 (ADR-052): never release budget on an uncertain outcome.
+    _check(
+        "failure_code IS DISTINCT FROM 'MERCHANT_UNAVAILABLE' OR NOT outcome_uncertain",
+        "execution_attempts_unavailable_is_certain",
+    ),
+    _check(
+        "status <> 'RECONCILIATION_REQUIRED' OR outcome_uncertain",
+        "execution_attempts_reconciliation_is_uncertain",
+    ),
+    _check(
+        "isfinite(created_at) AND updated_at >= created_at"
+        " AND (completed_at IS NULL OR completed_at >= created_at)"
+        " AND isfinite(next_attempt_at)",
+        "execution_attempts_timestamps",
+    ),
+)
+# The dispatch queue (§19.10): due PENDING rows in due order.
+sa.Index(
+    "execution_attempts_dispatch_idx",
+    execution_attempts.c.next_attempt_at,
+    execution_attempts.c.id,
+    postgresql_where=sa.text("status = 'PENDING'"),
 )

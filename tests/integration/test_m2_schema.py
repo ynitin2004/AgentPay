@@ -619,8 +619,9 @@ def test_every_m2_check_constraint_has_a_rejection_case(migrator: psycopg.Connec
 @pytest.mark.parametrize(
     ("overrides", "constraint"),
     [
-        ({"status": "AUTHORIZED"}, "purchase_requests_status_valid"),
-        ({"status": "CANCELLED"}, "purchase_requests_status_valid"),
+        # AUTHORIZED and CANCELLED joined the list in 3ce4f2d51d45 (M5, all nine plan states).
+        ({"status": "REVOKED"}, "purchase_requests_status_valid"),
+        ({"status": "authorized"}, "purchase_requests_status_valid"),
         ({"decision": "ALLOW", "reason_codes": ["MERCHANT_BLOCKED"]},
          "purchase_requests_decision_valid"),
     ],

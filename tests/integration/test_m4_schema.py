@@ -710,7 +710,8 @@ def test_every_updated_at_rule_holds_on_a_transition(world: World) -> None:
 def test_the_status_list_rejects_on_its_own(migrator: psycopg.Connection) -> None:
     # A status outside the list is refused first by the trigger (on insert) and by
     # purchase_requests_decision_status; prove the list itself, including that EXPIRED is in
-    # it and AUTHORIZED (M5) is not yet. The DDL is rolled back.
+    # it. (AUTHORIZED and the other M5 states joined it in 3ce4f2d51d45: test_m5_schema.py.)
+    # The DDL is rolled back.
     with migrator.transaction(force_rollback=True):
         migrator.execute(
             "ALTER TABLE agentpay.purchase_requests"
@@ -718,7 +719,7 @@ def test_the_status_list_rejects_on_its_own(migrator: psycopg.Connection) -> Non
             " DISABLE TRIGGER purchase_requests_forbid_reopen"
         )
         w = _build_world(migrator)
-        for status in ("AUTHORIZED", "SUCCEEDED", "expired"):
+        for status in ("REVOKED", "PENDING", "expired"):
             _insert_rejected(migrator, "purchase_requests", w.purchase(status=status),
                              "purchase_requests_status_valid")  # fmt: skip
         w.add(w.purchase(status="EXPIRED", updated_at=NOW + TTL))
@@ -744,8 +745,9 @@ def _decided(w: World, decision: str, status: str) -> Row:
 def test_the_decision_status_check_rejects_on_its_own(migrator: psycopg.Connection) -> None:
     # On insert the trigger refuses every pair but the three creation pairs first (ADR-111), and
     # on update it refuses any decision change; prove the CHECK itself with the trigger out of the
-    # way: AUTHORIZE is never pending or denied, DENY is only DENIED, and REQUIRE_HUMAN_APPROVAL
-    # may hold a human outcome. The DDL is rolled back.
+    # way: AUTHORIZE is never pending, DENY is only DENIED, and REQUIRE_HUMAN_APPROVAL may hold
+    # a human outcome. (AUTHORIZE ended DENIED is legal from 3ce4f2d51d45, ADR-127: boundary
+    # re-evaluation; test_m5_schema.py.) The DDL is rolled back.
     with migrator.transaction(force_rollback=True):
         migrator.execute(
             "ALTER TABLE agentpay.purchase_requests DISABLE TRIGGER purchase_requests_forbid_reopen"
@@ -753,7 +755,6 @@ def test_the_decision_status_check_rejects_on_its_own(migrator: psycopg.Connecti
         w = _build_world(migrator)
         for decision, status in [
             ("AUTHORIZE", "PENDING_APPROVAL"),
-            ("AUTHORIZE", "DENIED"),
             ("DENY", "PENDING_APPROVAL"),
             ("DENY", "APPROVED"),
         ]:
@@ -1049,9 +1050,10 @@ def test_the_m4_indexes_are_exactly_these(migrator: psycopg.Connection) -> None:
         ("idempotency_records_human_scope_key", "CREATE UNIQUE INDEX"
          " idempotency_records_human_scope_key ON agentpay.idempotency_records USING btree"
          " (tenant_id, human_principal_id, operation, idempotency_key)"),
+        # AUTHORIZED added when 3ce4f2d51d45 re-created it (ADR-128).
         ("purchase_requests_open_expiry_idx", "CREATE INDEX purchase_requests_open_expiry_idx ON"
          " agentpay.purchase_requests USING btree (expires_at, id) WHERE (status = ANY"
-         " (ARRAY['PENDING_APPROVAL'::text, 'APPROVED'::text]))"),
+         " (ARRAY['PENDING_APPROVAL'::text, 'APPROVED'::text, 'AUTHORIZED'::text]))"),
         ("purchase_requests_pending_queue_idx", "CREATE INDEX purchase_requests_pending_queue_idx"
          " ON agentpay.purchase_requests USING btree (tenant_id, expires_at, id) WHERE"
          " (status = 'PENDING_APPROVAL'::text)"),
@@ -1181,7 +1183,7 @@ ILLEGAL_GRANTED = [
     ("purchase", "status = 'AUTHORIZED'"),
     ("purchase", "status = 'SUCCEEDED'"),
     ("authorized", "status = 'PENDING_APPROVAL'"),
-    ("authorized", "status = 'DENIED'"),
+    # APPROVED -> DENIED is legal from 3ce4f2d51d45 (ADR-127, boundary re-evaluation).
     ("authorized", "status = 'APPROVED'"),
     ("authorized", "updated_at = updated_at"),
 ]
