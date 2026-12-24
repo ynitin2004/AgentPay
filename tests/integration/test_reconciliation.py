@@ -1,5 +1,6 @@
 """Reconciliation queries (DATA_MODEL §17.9, task M3-12) against real PostgreSQL. Queries (c)
-and (d) (§18.10, M4-12) are tested in ``test_reconciliation_m4.py``.
+and (d) (§18.10, M4-12) are tested in ``test_reconciliation_m4.py``; (c'), (d'), (e) and (f)
+(§19.13, M5-12) in ``test_reconciliation_m5.py``.
 
 ``assert_reconciled`` is the helper later concurrency and property tests call once their
 threads have joined: the queries, run as ``agentpay_app`` in one read-only snapshot, must
@@ -34,10 +35,11 @@ from agentpay.infrastructure.db.engine import create_app_engine
 from agentpay.infrastructure.db.reconciliation import (
     BucketDiscrepancy,
     DecisionDiscrepancy,
-    approval_discrepancies,
+    approval_discrepancies_m5,
     bucket_discrepancies,
     decision_discrepancies,
-    request_reservation_discrepancies,
+    execution_discrepancies,
+    request_reservation_discrepancies_m5,
 )
 
 from .conftest import SCHEMA, PostgresInstance
@@ -62,14 +64,20 @@ def assert_reconciled(
     tenant_id: uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> None:
-    """Fail if a §17.9 or §18.10 query returns a row. ``since`` is when the code under test
-    started creating purchases; ``tenant_id`` narrows every check to one tenant.
+    """Fail if query (a), (b), (c'), (d') or (e) (§17.9, §19.13) returns a row. ``since`` is
+    when the code under test started creating purchases; ``tenant_id`` narrows every check to
+    one tenant.
 
-    Queries (a), (b) and (d) always run. Query (c) runs when ``now`` (the test's clock) is given:
-    M3 tests settle reservations with ``commit_reservation``/``release_reservation``, which leave
-    an unexpired ``APPROVED`` request without a ``HELD`` reservation, a state no M4 path reaches
-    (settle has no production caller until M5), so they cannot be held to AP-9. Every M4 test
-    passes ``now``."""
+    (c') and (d') replace the M4 forms (c) and (d) (§18.10): on a database with no M5 state they
+    accept every state an M4 path leaves, and they also accept the M5 states. (d') no longer
+    reports an approved request that ended ``DENIED``, a legal M5 outcome (ADR-127); the M4 form
+    stays tested on its own in ``test_reconciliation_m4.py``.
+
+    Queries (a), (b), (d') and (e) always run. Query (c') runs when ``now`` (the test's clock) is
+    given: M3 tests settle reservations with ``commit_reservation``/``release_reservation``,
+    which leave an ``APPROVED`` request with a settled reservation, a state no M4 or M5 path
+    reaches (M5 settles only an ``EXECUTING`` request), so they cannot be held to AP-9. Every M4
+    and M5 test passes ``now``."""
     with engine.connect().execution_options(
         isolation_level="REPEATABLE READ", postgresql_readonly=True
     ) as connection:
@@ -78,13 +86,15 @@ def assert_reconciled(
         requests = (
             []
             if now is None
-            else request_reservation_discrepancies(connection, now=now, tenant_id=tenant_id)
+            else request_reservation_discrepancies_m5(connection, now=now, tenant_id=tenant_id)
         )
-        outcomes = approval_discrepancies(connection, tenant_id=tenant_id)
+        outcomes = approval_discrepancies_m5(connection, tenant_id=tenant_id)
+        executions = execution_discrepancies(connection, tenant_id=tenant_id)
     assert buckets == [], buckets
     assert decisions == [], decisions
     assert requests == [], requests
     assert outcomes == [], outcomes
+    assert executions == [], executions
 
 
 # ---- fixtures --------------------------------------------------------------------------------
