@@ -803,6 +803,18 @@ def test_an_executing_request_is_never_a_candidate_however_late(
         "UPDATE agentpay.purchase_requests SET status = 'EXECUTING', updated_at = %s WHERE id = %s",
         (claimed_at, purchase.request_id),
     )
+    # A claim always inserts its execution (§19.9.2 step 10); without one the committed rows
+    # break reconciliation (e) for every later all-tenant check in the session database. Due
+    # in a century, so no worker sharing the database ever dispatches it.
+    tenant.conn.execute(
+        "INSERT INTO agentpay.execution_attempts (id, tenant_id, agent_id, purchase_request_id,"
+        " grant_id, merchant_id, amount_minor, currency, status, attempt_count, next_attempt_at,"
+        " outcome_uncertain, created_at, updated_at)"
+        " SELECT gen_random_uuid(), tenant_id, agent_id, purchase_request_id, id, merchant_id,"
+        " amount_minor, currency, 'PENDING', 0, %s, false, %s, %s"
+        " FROM agentpay.authorization_grants WHERE id = %s",
+        (claimed_at + timedelta(days=36_500), claimed_at, claimed_at, grant_id),
+    )
 
     result = run_pass(scoped(engine, tenant), NOW + timedelta(days=3))
 
@@ -827,12 +839,26 @@ def test_an_authorized_request_without_an_issued_grant_fails_and_changes_nothing
         (GRANT_ISSUED, purchase.request_id),
     )
 
-    with caplog.at_level(logging.ERROR, logger=LOGGER):
-        result = run_pass(scoped(engine, tenant), NOW)
+    try:
+        with caplog.at_level(logging.ERROR, logger=LOGGER):
+            result = run_pass(scoped(engine, tenant), NOW)
 
-    assert (result.expired, result.failed) == (0, 1)
-    assert FAILED_LOG in caplog.messages
-    assert tenant.request(purchase) == ("AUTHORIZED", GRANT_ISSUED)
-    assert tenant.hold(purchase) == ("HELD", None)
-    assert tenant.reserved() == 600
-    assert tenant.audit() == []
+        assert (result.expired, result.failed) == (0, 1)
+        assert FAILED_LOG in caplog.messages
+        assert tenant.request(purchase) == ("AUTHORIZED", GRANT_ISSUED)
+        assert tenant.hold(purchase) == ("HELD", None)
+        assert tenant.reserved() == 600
+        assert tenant.audit() == []
+    finally:
+        # Repair the broken invariant (give the request the ISSUED grant issue would have
+        # made): left as is, it fails every later all-tenant janitor pass and reconciliation
+        # (e) in the shared session database.
+        with tenant.conn.transaction():
+            _insert(tenant.conn, "authorization_grants", {
+                "id": uuid.uuid4(), "tenant_id": tenant.tenant_id, "agent_id": tenant.agent_id,
+                "purchase_request_id": purchase.request_id, "merchant_id": "acme",
+                "amount_minor": purchase.amount_minor, "currency": "INR",
+                "grant_hash": uuid.uuid4().bytes * 2, "hash_key_id": "local",
+                "status": "ISSUED", "expires_at": GRANT_ISSUED + timedelta(minutes=5),
+                "created_at": GRANT_ISSUED, "updated_at": GRANT_ISSUED,
+                "claimed_at": None, "closed_at": None})  # fmt: skip

@@ -379,11 +379,19 @@ def test_one_audit_row_per_created_request_in_the_same_transaction(env: Env) -> 
         assert event["metadata"]["reason_codes"] == list(row["reason_codes"])
 
 
-def test_no_purchase_row_anywhere_is_authorized(env: Env) -> None:
+def test_creating_a_purchase_never_authorizes_it(env: Env) -> None:
+    # Was "no purchase row anywhere is AUTHORIZED" (true until M5). From M5 grant issuance
+    # legitimately sets AUTHORIZED and beyond (ADR-079, API_SPEC §17.10) and other modules'
+    # rows share the session database, so the claim is checked for this tenant: creation alone
+    # never yields a post-approval status.
     env.put_policy()
     env.post(purchase())
     count = env.rows(
-        "SELECT count(*) AS n FROM agentpay.purchase_requests WHERE status NOT IN"
-        " ('DENIED', 'PENDING_APPROVAL', 'APPROVED', 'EXPIRED')"
+        "SELECT count(*) AS n FROM agentpay.purchase_requests WHERE tenant_id = %s"
+        " AND status NOT IN ('DENIED', 'PENDING_APPROVAL', 'APPROVED', 'EXPIRED')",
+        env.tenant_id,
     )
     assert count == [{"n": 0}]
+    assert len(env.rows(
+        "SELECT 1 FROM agentpay.purchase_requests WHERE tenant_id = %s", env.tenant_id
+    )) == 1  # fmt: skip

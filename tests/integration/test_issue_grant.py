@@ -255,8 +255,14 @@ def test_approved_past_the_deadline_gets_no_grant(
     assert world.request(request_id)["status"] == "EXPIRED"
     assert world.reservation(request_id)["status"] == "EXPIRED"
     assert world.reserved() == 0
+    # Both rows share one created_at, and UUIDv7s of one millisecond are unordered (ids.py),
+    # so the pair is compared as a set, then the request's row is picked by action.
     expired = world.audit("purchase_request.expired", "reservation.expired")
-    assert [row["action"] for row in expired] == ["purchase_request.expired", "reservation.expired"]
+    assert sorted(row["action"] for row in expired) == [
+        "purchase_request.expired",
+        "reservation.expired",
+    ]
+    expired.sort(key=lambda row: row["action"] != "purchase_request.expired")
     assert expired[0]["actor_type"] == "system"
     assert expired[0]["metadata"]["source"] == "issue_call"
     assert expired[0]["metadata"]["from_status"] == "APPROVED"
@@ -469,6 +475,18 @@ def test_issue_on_a_claimed_grant_is_not_approved(
         "UPDATE agentpay.purchase_requests SET status = 'EXECUTING', updated_at = %s WHERE id = %s",
         (claimed_at, request_id),
     )
+    # A claim always inserts its execution (§19.9.2 step 10); without one the committed rows
+    # break reconciliation (e) for every later all-tenant check in the session database. Due
+    # in a century, so no worker sharing the database ever dispatches it.
+    world.conn.execute(
+        "INSERT INTO agentpay.execution_attempts (id, tenant_id, agent_id, purchase_request_id,"
+        " grant_id, merchant_id, amount_minor, currency, status, attempt_count, next_attempt_at,"
+        " outcome_uncertain, created_at, updated_at)"
+        " SELECT gen_random_uuid(), tenant_id, agent_id, purchase_request_id, id, merchant_id,"
+        " amount_minor, currency, 'PENDING', 0, %s, false, %s, %s"
+        " FROM agentpay.authorization_grants WHERE purchase_request_id = %s",
+        (claimed_at + timedelta(days=36_500), claimed_at, claimed_at, request_id),
+    )
     before = world.grant(request_id)
 
     with pytest.raises(PurchaseRequestNotApprovedError) as refused:
@@ -569,6 +587,16 @@ def test_a_hold_that_is_not_held_is_an_invariant_violation_and_nothing_changes(
         "UPDATE agentpay.spending_reservations SET status = 'RELEASED', closed_at = %s"
         " WHERE purchase_request_id = %s",
         (NOW + timedelta(seconds=10), request_id),
+    )
+    # Release the counter with the hold, as a real release does: otherwise the committed
+    # corruption leaves a bucket discrepancy (a) in the shared session database that every
+    # later all-tenant reconciliation (test_reservation_janitor_qa's drain) reports.
+    world.conn.execute(
+        "UPDATE agentpay.budget_buckets b SET reserved_minor = b.reserved_minor - r.amount_minor"
+        "  FROM agentpay.spending_reservations r WHERE r.purchase_request_id = %s"
+        "   AND b.tenant_id = r.tenant_id AND b.agent_id = r.agent_id"
+        "   AND b.currency = r.currency AND b.budget_period = r.budget_period",
+        (request_id,),
     )
     world.clock.current = ISSUED_AT
 

@@ -243,8 +243,13 @@ def test_reissue_rekeys_the_same_grant_and_kills_the_old_token(world: World) -> 
 def test_reissue_is_impossible_once_claimed_revoked_or_expired(world: World) -> None:
     claimed = world.grant()
     assert world.execute(claimed, key=_key()).status_code == 202
-    body = problem(world.issue(claimed.request_id), 409, "grant_not_usable")
-    assert body["grant_status"] == "CLAIMED"
+    claimed_row = world.grant_row(claimed.request_id)
+    # A claim moves the request to EXECUTING, so step 4 answers on the request, not the grant
+    # (API_SPEC §17.3 step 4, DATA_MODEL §19.9.1 step 4: "any other status").
+    body = problem(world.issue(claimed.request_id), 409, "purchase_request_not_approved")
+    assert body["request_status"] == "EXECUTING"
+    assert "grant_token" not in body
+    assert world.grant_row(claimed.request_id) == claimed_row  # no re-key of a claimed grant
 
     revoked = world.grant()
     assert world.revoke(revoked.grant_id, revoked.agent.headers).status_code == 200
@@ -303,7 +308,8 @@ def test_a_wrong_token_or_another_grants_token_is_403_and_claims_nothing(world: 
     first, second = world.grant(), world.grant()
     state = (_grant_state(world, first), _grant_state(world, second))
 
-    for token in (_random_token(), second.token, first.token.swapcase()):
+    # Case-flip only the secret: flipping the prefix too would make the token malformed (422).
+    for token in (_random_token(), second.token, "grt_" + first.token[4:].swapcase()):
         response = world.execute(first, key=_key(), token=token)
         problem(response, 403, "invalid_grant")
         assert_absent(response.text, token, "the 403 body")
@@ -668,9 +674,10 @@ def test_revoke_at_the_request_deadline_expires_instead(world: World, by: str) -
     grant = world.grant()
     deadline = world.request_row(grant.request_id)["expires_at"]
     reserved = _reserved(world)
-    headers = grant.agent.headers if by == "agent" else world.human(world.approver)
     try:
         world.clock.freeze(deadline)  # now >= expires_at, the janitor has not run
+        # Minted after the freeze: a human JWT lives 10 minutes, the deadline is an hour away.
+        headers = grant.agent.headers if by == "agent" else world.human(world.approver)
 
         body = problem(world.revoke(grant.grant_id, headers), 409, "grant_not_revocable")
 
