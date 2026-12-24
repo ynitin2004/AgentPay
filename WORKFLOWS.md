@@ -71,6 +71,16 @@ Start every investigation by getting the `correlation_id` and reading `audit_eve
 3. If rows have high `attempt_count` and the same error, it is a poison event — fix the cause; do not delete the row.
 4. Business state is safe while the backlog exists; say so in the incident note.
 
+**Events in the DLQ (`agentpay_dlq_events_total` rising)**
+1. `uv run python scripts/replay_dlq.py list` (read-only; IDs, reasons and ages, never payloads).
+   `reason=handler_failed` lines carry `attempts=` and the consumer; the class name is in the
+   record's `dlq_error_class` header.
+2. Fix the cause first (database down, a handler bug). `invalid_envelope` records are never
+   replayable; `unsupported_schema_version` ones become replayable after the consumer upgrade.
+3. `uv run python scripts/replay_dlq.py replay --offset N` for one record, or `replay --all` from
+   the `agentpay-dlq-replay` group's position. Replaying twice is safe (inbox dedupe); records
+   older than `INBOX_RETENTION_DAYS - 1` days are refused (exit 1). ADR-142 (4).
+
 **Execution stuck in `EXECUTING`**
 1. Find the `execution_attempts` row: `attempt_count`, `last_error`, `started_at`.
 2. Ask the simulator for that `execution_id`. If it has a result, the worker died after success — re-run the worker; it must converge without a second effect.
