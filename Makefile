@@ -11,8 +11,11 @@ export AGENTPAY_POSTGRES_APP_PASSWORD ?= agentpay-local-only
 # refused by the API when AGENTPAY_ENVIRONMENT=hosted.
 export AGENTPAY_CREDENTIAL_PEPPER ?= agentpay-local-only
 export AGENTPAY_CREDENTIAL_PEPPER_ID ?= local
+# Merchant simulator operator token for host-run tools (`make demo` reads the simulator's record
+# with it). The same local-only literal as compose.yaml; not a secret.
+export SIMULATOR_ADMIN_TOKEN ?= agentpay-local-only-simulator-admin
 
-.PHONY: up down ps logs migrate migrate-check verify-db-roles test test-integration test-concurrency check ci-local bench
+.PHONY: up down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench demo
 
 up:
 	docker compose up -d --build --wait
@@ -41,6 +44,12 @@ migrate-check:
 # Needs a migrated database. Checks the application role can do DML but no DDL.
 verify-db-roles:
 	uv run python scripts/verify_db_roles.py
+
+# For a PostgreSQL volume created before M5, whose init scripts never ran the simulator
+# bootstrap. Idempotent; runs the mounted script inside the postgres container as the superuser.
+bootstrap-simulator:
+	docker compose exec postgres sh /docker-entrypoint-initdb.d/20-bootstrap-simulator.sh
+	docker compose restart merchant-simulator
 
 test:
 	uv run pytest tests
@@ -86,3 +95,17 @@ bench:
 	uv run python scripts/bench_seed.py --api http://127.0.0.1:18080 --private-key .local/bench-jwt/private.pem --out load/results/bench.env
 	$(BENCH_COMPOSE) --profile bench run --rm k6 || ($(BENCH_COMPOSE) down -v; exit 1)
 	$(BENCH_COMPOSE) down -v
+
+# One synthetic purchase end to end against the running stack (`make up` first): create,
+# approve, issue a grant, execute, poll until SUCCEEDED, then check the simulator's record shows
+# exactly one effect. Recreates the API with human tokens switched on (infra/compose.demo.yaml),
+# migrates, and creates a new synthetic tenant on every run. Secrets are never printed.
+DEMO_COMPOSE = docker compose -f compose.yaml -f infra/compose.demo.yaml
+demo: export AGENTPAY_HUMAN_JWT_ISSUER = agentpay-local-dev
+demo: export AGENTPAY_HUMAN_JWT_AUDIENCE = agentpay-api
+
+demo:
+	uv run python -c "import pathlib; pathlib.Path('.local/demo-jwt/private.pem').exists() or exit(1)" || uv run python scripts/dev_jwt.py generate-keys --dir .local/demo-jwt
+	$(DEMO_COMPOSE) up -d --wait api
+	uv run alembic upgrade head
+	uv run python scripts/demo.py --api http://127.0.0.1:8080 --simulator http://127.0.0.1:8090 --private-key .local/demo-jwt/private.pem
