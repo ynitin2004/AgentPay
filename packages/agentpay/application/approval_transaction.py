@@ -46,6 +46,7 @@ from agentpay.application.errors import (
     PurchaseRequestNotPendingError,
 )
 from agentpay.application.expire_purchase_request import ExpirySource, expire_purchase_request
+from agentpay.application.outbox import record_event
 from agentpay.application.ports import Clock, IdGenerator
 from agentpay.application.purchase_views import ApprovalView, PurchaseRequestView, RevalidationView
 from agentpay.application.repositories import (
@@ -69,6 +70,11 @@ from agentpay.domain.approval import ApprovalAction, ApprovalOutcome, validate_n
 from agentpay.domain.canonical import approval_request_hash
 from agentpay.domain.purchase import PurchaseStatus
 from agentpay.domain.reservation import ReservationStatus, SettleOutcome
+from agentpay.events.payloads import (
+    EventDraft,
+    purchase_request_approved,
+    purchase_request_denied,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +128,8 @@ class _Call:
     now: datetime
     claim: HumanIdempotencyRecordRow
     approval_id: uuid.UUID
+    event_id: uuid.UUID
+    """The outbox event of a decided action (DATA_MODEL §20.5); unused on any other path."""
 
 
 class ApprovalTransaction:
@@ -180,6 +188,7 @@ class ApprovalTransaction:
                 expires_at=now + IDEMPOTENCY_RETENTION,
             ),
             approval_id=approval_id,
+            event_id=self._ids.new_id(),
         )
         try:
             return self._transact(call, lock_agent, decide)
@@ -294,6 +303,13 @@ class ApprovalTransaction:
         )
         # Step 9.
         uow.audit_events.add(self._audit(call, request.id, decision, reservation))
+        record_event(
+            uow,
+            _event(call, request, decision, reservation),
+            event_id=call.event_id,
+            now=call.now,
+            correlation_id=call.context.correlation_id,
+        )
         # Step 10.
         view = uow.purchase_requests.get(tenant_id, request.id, agent_id=None)
         if view is None:
@@ -399,6 +415,41 @@ class ApprovalTransaction:
                 uow.commit()
         except Exception:
             logger.exception("approval.rejection_not_recorded")
+
+
+def _event(
+    call: _Call,
+    request: LockedPurchaseRequest,
+    decision: ApprovalDecision,
+    reservation: SpendingReservationRow,
+) -> EventDraft:
+    """DATA_MODEL §20.4/§20.5: ``purchase_request.approved``, or ``purchase_request.denied``
+    from a deny (``approval_deny``) or an approve whose revalidation denied
+    (``approval_revalidation``). A pending request never has a grant."""
+    revalidation = decision.revalidation
+    if decision.outcome is ApprovalOutcome.APPROVED:
+        if revalidation is None or revalidation.policy_version_id is None:
+            raise InvariantViolationError("an approved request without its judged version")
+        return purchase_request_approved(
+            tenant_id=call.context.tenant_id,
+            purchase_request_id=request.id,
+            agent_id=request.agent_id,
+            approval_id=call.approval_id,
+            revalidation_decision=revalidation.decision,
+            revalidation_policy_version_id=revalidation.policy_version_id,
+        )
+    return purchase_request_denied(
+        tenant_id=call.context.tenant_id,
+        purchase_request_id=request.id,
+        agent_id=request.agent_id,
+        from_status=PurchaseStatus.PENDING_APPROVAL,
+        source="approval_deny" if revalidation is None else "approval_revalidation",
+        approval_id=call.approval_id,
+        reason_codes=() if revalidation is None else revalidation.reason_codes,
+        policy_version_id=None if revalidation is None else revalidation.policy_version_id,
+        reservation_id=reservation.id,
+        grant_id=None,
+    )
 
 
 def _claim(uow: UnitOfWork, call: _Call) -> ApprovalResult | None:

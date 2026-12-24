@@ -435,9 +435,19 @@ def _status(value: object) -> str:
     return str(value)
 
 
-def _amount_members(amount: PurchaseAmount) -> dict[str, JsonValue]:
-    if not isinstance(amount, PurchaseAmount):
-        raise InvalidPayload("an amount must be a PurchaseAmount")
+@dataclass(frozen=True, slots=True)
+class RequestedAmount:
+    """A purchase request's amount as stored. A ``DENY`` may carry a currency no budget
+    supports (``CURRENCY_NOT_ALLOWED``), which ``PurchaseAmount`` refuses, so
+    ``purchase_request.created`` also takes this; the member rules still check both values."""
+
+    amount_minor: int
+    currency: str
+
+
+def _amount_members(amount: PurchaseAmount | RequestedAmount) -> dict[str, JsonValue]:
+    if not isinstance(amount, PurchaseAmount | RequestedAmount):
+        raise InvalidPayload("an amount must be a PurchaseAmount or a RequestedAmount")
     return {"amount_minor": amount.amount_minor, "currency": amount.currency}
 
 
@@ -481,7 +491,7 @@ def purchase_request_created(
     purchase_request_id: UUID,
     agent_id: UUID,
     merchant_id: str,
-    amount: PurchaseAmount,
+    amount: PurchaseAmount | RequestedAmount,
     decision: Decision,
     reason_codes: Sequence[ReasonCode],
     policy_version_id: UUID | None,

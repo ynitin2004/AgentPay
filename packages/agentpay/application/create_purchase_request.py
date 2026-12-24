@@ -54,6 +54,7 @@ from agentpay.application.errors import (
     InvalidPurchaseRequestError,
     InvariantViolationError,
 )
+from agentpay.application.outbox import record_event
 from agentpay.application.ports import Clock, IdGenerator
 from agentpay.application.purchase_views import PurchaseRequestView, ReservationView
 from agentpay.application.repositories import (
@@ -73,6 +74,11 @@ from agentpay.domain.money import MAX_WIRE_AMOUNT_MINOR, Money, PurchaseAmount
 from agentpay.domain.purchase import Decision, ReasonCode, initial_status
 from agentpay.domain.reservation import INITIAL_STATUS as INITIAL_RESERVATION_STATUS
 from agentpay.domain.text import ControlCharacterError, refuse_control_characters
+from agentpay.events.payloads import (
+    CreatedReservation,
+    RequestedAmount,
+    purchase_request_created,
+)
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason
 from agentpay.identity.rejections import AuthFailureReason
@@ -285,8 +291,9 @@ class CreatePurchaseRequest:
             budget_period=budget_period_for(now),
             expires_at=expiry_for(now, self._reservation_ttl_seconds),
         )
+        event_id = self._ids.new_id()
         try:
-            return self._create(context, record, purchase, now, audit_id, budget)
+            return self._create(context, record, purchase, now, audit_id, budget, event_id)
         except CredentialNoLongerValidError as refusal:
             reason = refusal.reason
             self._record(lambda: self._auth_rejected(context, reason, now))
@@ -304,6 +311,7 @@ class CreatePurchaseRequest:
         now: datetime,
         audit_id: uuid.UUID,
         budget: _BudgetPlan,
+        event_id: uuid.UUID,
     ) -> PurchaseCreation:
         tenant_id, agent_id = context.tenant_id, context.agent_id
         with self._uow_factory() as uow:
@@ -416,6 +424,32 @@ class CreatePurchaseRequest:
                         ),
                     },
                 )
+            )
+            record_event(
+                uow,
+                purchase_request_created(
+                    tenant_id=tenant_id,
+                    purchase_request_id=row.id,
+                    agent_id=agent_id,
+                    merchant_id=row.merchant_id,
+                    amount=RequestedAmount(row.amount_minor, row.currency),
+                    decision=row.decision,
+                    reason_codes=row.reason_codes,
+                    policy_version_id=row.policy_version_id,
+                    status=row.status,
+                    expires_at=row.expires_at,
+                    reservation=(
+                        None
+                        if reservation is None
+                        else CreatedReservation(
+                            reservation_id=reservation.id,
+                            budget_period=reservation.budget_period,
+                        )
+                    ),
+                ),
+                event_id=event_id,
+                now=now,
+                correlation_id=context.correlation_id,
             )
             body = self._render(
                 _view(row, None if current is None else current.version, reservation)
