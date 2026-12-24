@@ -8,6 +8,15 @@ classification and must stay: ``trust_env=False`` (no environment proxy that cou
 connection and lose the request upstream) and no transport-level retry (``retries=0``: the
 worker's schedule is the only retry). The service token is sent only in the ``Authorization``
 header and never logged; simulator text is never logged or stored.
+
+The same client also implements ``agentpay.application.resolve_execution.SimulatorRecordReader``
+for the operator's ``resolve-execution`` (DATA_MODEL §20.9, ADR-144): ``read_record`` is the
+read-only ``GET /v1/executions/{id}``, classified by ``agentpay.execution.classify_record``, and a
+re-send is ``execute``. The caller holds no transaction during either call.
+
+The startup probe (ADR-136 (1), M6-00c) leaves its outcome to the dispatcher's one
+``execution.simulator_probe_*`` line: httpx's own ``HTTP Request: GET ... 404`` line is dropped
+for the probe request only, and the client logs the answer it saw at DEBUG.
 """
 
 from __future__ import annotations
@@ -15,6 +24,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
+from contextvars import ContextVar
 from typing import Final
 
 import httpx2
@@ -24,8 +34,11 @@ from agentpay.application.dispatch_executions import ProbeResult
 from agentpay.domain.execution import AttemptErrorCode
 from agentpay.execution.outcome import (
     Answer,
+    RecordReading,
+    RecordRefusal,
     SentExecution,
     TransportFailure,
+    classify_record,
     classify_response,
     classify_transport_failure,
 )
@@ -41,6 +54,23 @@ MIN_SERVICE_TOKEN_BYTES: Final = 32
 # The connection was never established, so no request byte was sent (ADR-135). Tested before
 # the timeout family: ConnectTimeout and PoolTimeout are TimeoutException subclasses.
 _NOT_CONNECTED: Final = (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout)
+
+# The logger httpx2 writes ``HTTP Request: ...`` to (one INFO line per response).
+_HTTP_REQUEST_LOGGER: Final = "httpx2"
+_probing: ContextVar[bool] = ContextVar("agentpay_simulator_probing", default=False)
+
+
+class _ProbeRequestLogFilter(logging.Filter):
+    """Drops httpx2's request line while this context is sending the startup probe. The probe
+    asks for a random ID on purpose, so its ``404`` reads as a failure to anyone scanning the
+    logs (M6-00c); the dispatcher's ``execution.simulator_probe_*`` line names the decision.
+    Context-local, so a concurrent call in another thread keeps its line."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not _probing.get()
+
+
+_PROBE_REQUEST_LOG_FILTER: Final = _ProbeRequestLogFilter()
 
 
 class SimulatorConfigurationError(RuntimeError):
@@ -73,6 +103,8 @@ class HttpMerchantSimulator:
         metrics: ExecutionWorkerMetrics | None = None,
     ) -> None:
         self._metrics = metrics
+        # addFilter is a no-op when the filter is already installed.
+        logging.getLogger(_HTTP_REQUEST_LOGGER).addFilter(_PROBE_REQUEST_LOG_FILTER)
         self._client = httpx2.Client(
             base_url=base_url,
             timeout=httpx2.Timeout(timeout_seconds),
@@ -151,18 +183,42 @@ class HttpMerchantSimulator:
             )
         return answer
 
+    def read_record(self, sent: SentExecution) -> RecordReading:
+        """``GET /v1/executions/{id}`` (API_SPEC §17.12.3), read-only, so a transport failure is
+        simply ``unreachable``: nothing it could have done needs classifying. Never raises."""
+        try:
+            response = self._client.get(
+                f"/v1/executions/{sent.execution_id}", headers=outgoing_trace_headers()
+            )
+        except httpx2.TransportError as error:
+            logger.warning(
+                "execution.simulator_record_read_failed",
+                extra={"execution_id": str(sent.execution_id), "error_type": type(error).__name__},
+            )
+            return RecordReading.refused(RecordRefusal.UNREACHABLE)
+        reading = classify_record(response.status_code, response.content, sent=sent)
+        if reading.refusal is RecordRefusal.AUTH_REJECTED:
+            logger.error(
+                "execution.simulator_auth_rejected",
+                extra={"execution_id": str(sent.execution_id), "status": response.status_code},
+            )
+        return reading
+
     def probe(self) -> ProbeResult:
+        """ADR-136 (1). The decision is logged once, by the dispatcher; this logs only the
+        answer it saw, at DEBUG, and keeps httpx2's request line out (M6-00c)."""
+        token = _probing.set(True)
         try:
             response = self._client.get(f"/v1/executions/{uuid.uuid4()}")
         except httpx2.TransportError as error:
-            logger.warning(
-                "execution.simulator_probe_failed", extra={"error_type": type(error).__name__}
+            logger.debug(
+                "simulator_client.probe_answer", extra={"error_type": type(error).__name__}
             )
             return ProbeResult.UNREACHABLE
+        finally:
+            _probing.reset(token)
+        logger.debug("simulator_client.probe_answer", extra={"status": response.status_code})
         if response.status_code in (401, 403):
-            logger.error(
-                "execution.simulator_auth_rejected", extra={"status": response.status_code}
-            )
             return ProbeResult.AUTH_REJECTED
         return ProbeResult.ACCEPTED
 

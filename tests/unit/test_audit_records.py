@@ -78,6 +78,8 @@ def test_catalogue_matches_data_model() -> None:
         "execution.succeeded",
         "execution.failed",
         "execution.reconciliation_required",
+        # M6-00b (DATA_MODEL §20.15): the platform operator's resolve-execution.
+        "execution.reconciliation_resolved",
     }
     assert METADATA_KEYS[AuditAction.GRANT_REJECTED] == {"grant_id", "reason", "fields"}
     assert METADATA_KEYS[AuditAction.EXECUTION_REQUESTED] == {
