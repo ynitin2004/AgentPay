@@ -4175,13 +4175,23 @@ other error → `DELIVERY_REJECTED` (ERROR log with event ID and the librdkafka 
 
 ### 20.7 Consumer transaction (M6-04; ADR-142)
 
-`application/consume_event.py` `process(envelope, consumer_name, handler, store)`: one
+`application/consume_event.py` `process(envelope, consumer_name, handler, store, *, now)`: one
 transaction, `INSERT INTO agentpay.consumer_inbox (consumer_name, event_id, event_type,
 processed_at) VALUES (...) ON CONFLICT ON CONSTRAINT consumer_inbox_pkey DO NOTHING RETURNING
 event_id`; no row → rollback, `DUPLICATE`; a row → `handler.apply(envelope, tx)` → `COMMIT` →
 `PROCESSED`. The handler's effect uses the same transaction and takes its locks after the inbox
 row (§20.12). The broker offset is committed by the consumer base after this returns (or after a
 DLQ ack), synchronously, never before.
+
+As built (M6-04): the consumer base is `EventConsumer` in the same module (`handle(message)`,
+`poll_once(timeout)`, `run(poll_timeout_seconds=)`), over the ports `MessageSource`
+(`infrastructure/broker/consumer.py` `BrokerConsumer`; group ID = consumer name),
+`DeadLetterSink` (`infrastructure/broker/dlq.py` `DlqWriter`) and `InboxStore`
+(`infrastructure/db/inbox.py` `SqlInboxStore`, whose transaction object exposes `connection` to
+the handler and sets the 2 s lock timeout). An unsupported version of a type the consumer does
+not handle is `ignored`, not dead-lettered. A stop request during a retry or DLQ wait leaves the
+offset uncommitted (redelivered after restart). A failed offset commit after the DB commit or
+DLQ ack is logged and not retried: the redelivery is a `DUPLICATE`.
 
 | # | Crash or failure point | Durable state | Recovery | Result |
 | --- | --- | --- | --- | --- |
