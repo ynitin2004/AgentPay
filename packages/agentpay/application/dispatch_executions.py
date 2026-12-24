@@ -28,7 +28,7 @@ from typing import Final, Protocol
 from agentpay.application.errors import InvariantViolationError
 from agentpay.application.outbox import record_event
 from agentpay.application.ports import Clock, IdGenerator
-from agentpay.application.repositories import SettledExecution
+from agentpay.application.repositories import DispatchedExecution, SettledExecution
 from agentpay.application.settle_reservation import commit_reservation, release_reservation
 from agentpay.application.unit_of_work import UnitOfWork
 from agentpay.audit.actions import AuditAction, ResourceType
@@ -204,11 +204,19 @@ class ExecutionDispatcher:
         if result is ProbeResult.AUTH_REJECTED:
             logger.error("execution.simulator_probe_auth_rejected")
             return False
+        # One line per probe (M6-00c): unreachable still lets dispatch proceed, but is not
+        # reported as accepted.
         if result is ProbeResult.UNREACHABLE:
             logger.warning("execution.simulator_probe_unreachable")
+        else:
+            logger.info("execution.simulator_probe_accepted", extra={"probe": result.value})
         self._simulator_accepted = True
-        logger.info("execution.simulator_probe_accepted", extra={"probe": result.value})
         return True
+
+    @property
+    def simulator_accepted(self) -> bool:
+        """Whether a probe has already let dispatch proceed (no further probe is made)."""
+        return self._simulator_accepted
 
     def finalize_exhausted(self, should_stop: Callable[[], bool] = lambda: False) -> FinalizeResult:
         """The finalize scan (§19.10): due ``PENDING`` rows at the bound get ``NO_ANSWER``.
@@ -263,7 +271,12 @@ class ExecutionDispatcher:
             return None
         if claimed is None:
             return None
+        return self.dispatch_claimed(claimed)
 
+    def dispatch_claimed(self, claimed: DispatchedExecution) -> DispatchOutcome:
+        """The call, then TX-R or TX-B, for a row TX-A has leased and committed: the queue
+        head from ``dispatch_one``, or one execution claimed by ID in the ``execution-dispatch``
+        inbox transaction (ADR-143). The caller holds no transaction."""
         # No transaction or connection is held from here until TX-R or TX-B (ADR-031).
         answer = self._simulator.execute(
             SentExecution(

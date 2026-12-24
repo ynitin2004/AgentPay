@@ -4234,6 +4234,22 @@ TX-B of §19.10, unchanged. The loop: `poll(timeout = EXECUTION_POLL_INTERVAL_SE
 the broker down the worker behaves exactly as in M5. Crash after the inbox commit and before the
 call → W2 (lease expiry, poll re-dispatch); the redelivered event is a `DUPLICATE`.
 
+As built (M6-05): the handler is `application/handle_execution_requested.py`
+`ExecutionRequestedHandler` (the claim through `ExecutionClaimTransaction.claim_execution`,
+implemented by `infrastructure/db/execution_dispatch.py` `SqlExecutionInboxStore`, which is
+`SqlInboxStore`'s transaction plus the statement above). The leased row is handed to
+`ExecutionDispatcher.dispatch_claimed` only after a `PROCESSED` outcome, so after the offset
+commit; `dispatch_one` is TX-A on the queue head followed by the same method. The loop is
+`apps/worker/main.py` `ExecutionEventLoop`: the consumer is not polled until the startup probe
+has accepted (a refused token claims nothing); the poll timeout is `0` right after any work
+(M5's "immediately again after a dispatch") and the poll interval otherwise; and the M5 iteration
+also runs once per poll interval during a steady stream of messages, so TX-R retries and rows
+whose event was lost are never starved. The consumer is opened in a background thread retried
+every 30 s, so a broker that is down at start never delays the poll path (F-108). The consumer
+group is the consumer name `execution-dispatch` (§20.7 as built: group ID = consumer name).
+Every 30 s the worker refreshes `agentpay_executions_awaiting_reconciliation` (§20.9; also with
+`EXECUTION_CONSUME_EVENTS=false`) and, with events on, `agentpay_consumer_lag_messages`.
+
 ### 20.9 Resolving `RECONCILIATION_REQUIRED` (M6-00b; ADR-144, accepted)
 
 `application/resolve_execution.py`, run by `scripts/agentpay_admin.py resolve-execution
