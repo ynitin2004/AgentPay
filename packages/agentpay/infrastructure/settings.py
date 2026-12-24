@@ -35,6 +35,8 @@ DATABASE_DRIVER = "postgresql+psycopg"
 
 Environment = Literal["local", "test", "hosted"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+RateLimitBackend = Literal["redis", "memory", "disabled"]
+"""ADR-145 (5): ``memory`` is process-local; ``disabled`` is the ``test`` default."""
 
 
 def parse_broker_list(value: str) -> tuple[tuple[str, int], ...]:
@@ -160,6 +162,43 @@ class Settings(BaseSettings):
     simulator_base_url: str | None = None
     simulator_timeout_seconds: float = Field(default=5.0, ge=1, le=60)
     simulator_service_token: SecretStr | None = None
+
+    # ---- M6 events, rate limits, reconciliation (DATA_MODEL §20.13; ADR-141 to ADR-146) ----
+    # Values are settings, not performance claims. Batch sizes, backoff bases and caps, topic
+    # partition counts and producer settings are code constants. The broker and Redis
+    # addresses are REDPANDA_BOOTSTRAP_SERVERS, REDIS_HOST and REDIS_PORT above.
+    outbox_poll_interval_seconds: float = Field(default=0.5, ge=0.05, le=60)
+    # The claim lease (P1). Its minimum is the producer's 10 s delivery timeout (a code
+    # constant, §20.6) + 5 s, so a second publisher never re-claims a row whose delivery is
+    # still pending (ADR-141).
+    outbox_lease_seconds: int = Field(default=30, ge=15, le=600)
+    outbox_retention_days: int = Field(default=7, ge=1, le=90)
+    # Also the DLQ topic retention and the replay age limit (ADR-142 (4)).
+    inbox_retention_days: int = Field(default=30, ge=7, le=365)
+    consumer_max_attempts: int = Field(default=5, ge=1, le=20)
+    # ADR-143: a host-run execution worker without Redpanda sets this false and polls only.
+    execution_consume_events: bool = True
+    # ADR-145 (5). Default by environment (redis for local and hosted, disabled for test);
+    # hosted refuses anything but redis.
+    rate_limit_backend: RateLimitBackend = "redis"
+    rate_limit_redis_timeout_seconds: float = Field(default=0.2, ge=0.01, le=2)
+    reconciliation_interval_seconds: int = Field(default=900, ge=60, le=86400)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_rate_limit_backend(cls, data: object) -> object:
+        # The default depends on another field, so it is filled in before field validation;
+        # an explicit value (argument, environment or .env) is kept and checked below.
+        if isinstance(data, dict) and data.get("rate_limit_backend") is None:
+            environment = data.get("environment", "local")
+            return {**data, "rate_limit_backend": "disabled" if environment == "test" else "redis"}
+        return data
+
+    @model_validator(mode="after")
+    def _validate_rate_limit_backend(self) -> Settings:
+        if self.environment == "hosted" and self.rate_limit_backend != "redis":
+            raise ValueError("rate_limit_backend must be redis in the hosted environment")
+        return self
 
     @model_validator(mode="after")
     def _validate_execution_timing(self) -> Settings:
