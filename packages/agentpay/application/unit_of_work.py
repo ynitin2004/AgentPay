@@ -22,6 +22,7 @@ from agentpay.application.repositories import (
     ExecutionAttemptRepository,
     HumanPrincipalRepository,
     IdempotencyRecordRepository,
+    OutboxEventRepository,
     PolicyVersionRepository,
     PurchaseRequestRepository,
     SecurityEventRepository,
@@ -104,6 +105,13 @@ class UnitOfWork(Protocol):
 
     @property
     def execution_attempts(self) -> ExecutionAttemptRepository: ...
+
+    # ---- M6 (DATA_MODEL §20.5) ----
+
+    @property
+    def outbox_events(self) -> OutboxEventRepository:
+        """Written only through ``agentpay.application.outbox.record_event``."""
+        ...
 
 
 UnitOfWorkFactory = Callable[[], UnitOfWork]
