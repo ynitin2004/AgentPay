@@ -18,7 +18,7 @@ export SIMULATOR_ADMIN_TOKEN ?= agentpay-local-only-simulator-admin
 export AGENTPAY_GRANT_HASH_KEY ?= agentpay-local-only
 export AGENTPAY_GRANT_HASH_KEY_ID ?= local
 
-.PHONY: up obs-up obs-down down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench demo
+.PHONY: up obs-up obs-down down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench bench-m6 demo
 
 # Migrates first: the one-shot `migrate` service must exit 0 before the API and workers start
 # (ADR-148).
@@ -113,6 +113,12 @@ bench:
 	uv run python scripts/bench_seed.py --api http://127.0.0.1:18080 --private-key .local/bench-jwt/private.pem --out load/results/bench.env
 	$(BENCH_COMPOSE) --profile bench run --rm k6 || ($(BENCH_COMPOSE) down -v; exit 1)
 	$(BENCH_COMPOSE) down -v
+
+# M6 benchmark (docs/BENCHMARK.md run 3): the full M6 stack as project agentpay-bench-m6 with
+# the rate limiter disabled; hot path at 10/25/50 VUs, duplicate storm, grant contention, outbox
+# drain; then down -v. Raw output in load/results/m6/ (git-ignored).
+bench-m6:
+	uv run python scripts/bench_m6.py
 
 # One synthetic purchase end to end against the running stack (`make up` first): create,
 # approve, issue a grant, execute, poll until SUCCEEDED, then check the simulator's record shows

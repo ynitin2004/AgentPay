@@ -28,6 +28,33 @@ from the `Makefile` in order with the variables it exports. The target:
 
 `AGENTPAY_BENCH_VUS` (default 10) and `AGENTPAY_BENCH_DURATION` (default `30s`) change the load.
 
+### M6 benchmark (`make bench-m6`, run 3 onward)
+
+```sh
+make bench-m6            # or: uv run python scripts/bench_m6.py [--vus 10,25,50] [--duration 30s]
+                         #       [--fill 2000] [--wait-for-backlog-alert SECONDS] [--keep-stack]
+```
+
+`scripts/bench_m6.py` runs these steps:
+
+1. Starts every `compose.yaml` service plus Prometheus as project `agentpay-bench-m6`
+   (`compose.yaml` + `load/compose.bench.yaml`, image `agentpay-api:bench`) on host ports
+   15632, 16480, 19292, 18180, 18190 and 19490. The rate limiter is set to
+   `AGENTPAY_RATE_LIMIT_BACKEND=disabled`.
+2. Records the environment: commit, Docker, the applied container limits, image ID, limiter
+   backend, PostgreSQL settings and Redpanda arguments.
+3. Seeds the stack (`scripts/bench_seed.py`).
+4. Runs `load/hot_path.js` at each VU level, sampling `docker stats` during each scenario.
+5. Runs `load/contention.js` (duplicate storm and grant contention) and checks the row counts
+   those must produce.
+6. Times the outbox drain (`load/outbox_fill.js` with Redpanda stopped, then the publisher
+   restarted against a healthy broker).
+7. Runs `down -v` and removes the image.
+
+Raw k6 output and summaries go to `load/results/m6/` (git-ignored); the credential stays in the
+git-ignored `load/results/bench.env`. Since run 3, `make bench` builds `agentpay-api:bench` too,
+so neither target replaces the development image `agentpay-api:local`.
+
 ## Workload (`load/hot_path.js`)
 
 Two `constant-vus` scenarios, run one after the other (5 s apart) so their latencies do not mix.
@@ -313,4 +340,191 @@ latency measurement:
     http_req_failed.........................: 93.72% 18829 out of 20089
       { endpoint:agents_me }................: 88.35% 9106 out of 10306
       { endpoint:purchase_requests }........: 99.38% 9723 out of 9783
+```
+
+## Run 3 — M6, committed script, 2026-12-24 (task M6-10)
+
+Run by `scripts/bench_m6.py --wait-for-backlog-alert 420 --keep-stack` (`make bench-m6` is the
+same command without the two flags). The two flags let the outbox-count alert fire during the
+drain step and leave the stack up for the M6-12 drills (`docs/OBSERVABILITY.md` §6), which ran
+next on the same stack. The stack was then torn down with `down -v` and the image was removed.
+Run 2 is unchanged above.
+
+| Item | Value |
+| --- | --- |
+| Code | Commit `1cd46afcf73c30314676a0faf8221f9c7d0a898a` plus the uncommitted benchmark files of this task (`scripts/bench_m6.py`, `load/contention.js`, `load/outbox_fill.js`, `load/compose.bench.yaml`, the `bench_seed.py` scope change, `Makefile`, this file). No application code differed from the commit |
+| Run window | Stack up 12:26:31Z; hot path 12:26:57Z–12:30:18Z; contention 12:30:18Z–12:30:51Z; outbox fill and drain 12:31:02Z–12:36:43Z; drills until 12:44:12Z; teardown 12:44:12Z |
+| Docker | Engine 29.10.1, Compose 5.8.1, WSL2 kernel 5.15.167.4; 28 CPUs and 8162816000 bytes reported. **No other project's container was running** |
+| Container limits, as applied (`docker inspect`) | postgres 1073741824 B; redpanda 1610612736 B; api 536870912 B; worker, execution-worker, outbox-publisher, merchant-simulator, redis and prometheus 268435456 B each; k6 256 MiB. `NanoCpus=0` on every container: **no CPU limits** |
+| API | One uvicorn process. Image `agentpay-api:bench` `sha256:cf060944f368c66e9cfa6f7a3a5a56fe1bfc6723e513cec546a3065803e00ead`. **`AGENTPAY_RATE_LIMIT_BACKEND=disabled`** (read back from the container) |
+| PostgreSQL | 16.14, `postgres:16.14-alpine@sha256:57c72fd2…`, image defaults: `max_connections=100`, `shared_buffers=16384×8kB` (128 MB), `work_mem=4096kB`, `synchronous_commit=on`, `fsync=on`, `wal_level=replica`, `checkpoint_timeout=300s`, `max_wal_size=1024MB`, `lock_timeout=0`, `statement_timeout=0`. Fresh volume, Alembic head `083e20abea67` |
+| Broker | Redpanda `v26.3.2`, args `--mode=dev-container --smp=1 --memory=1G --reserve-memory=0M --overprovisioned`; `auto_create_topics_enabled=false`; the four ADR-139 topics (3/3/1/1 partitions) |
+| Running throughout | The janitor, the execution worker (consumer on), the outbox publisher, the simulator, and Prometheus scraping every 5 s |
+| k6 | `grafana/k6:1.7.0@sha256:ae824aa6…`, on the project network |
+
+### Hot path (`load/hot_path.js`, 30 s per scenario)
+
+RPS is the request count divided by 30 s.
+
+| VUs | Endpoint | Requests | RPS | p50 | p95 | p99 | max | Errors |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 10 | `GET /v1/agents/me` | 13526 | ≈ 451 | 21.45 ms | 30.3 ms | 38.06 ms | 66.66 ms | 0.00 % (0 / 13526) |
+| 10 | `POST /v1/purchase-requests` | 2543 | ≈ 85 | 123.17 ms | 209.52 ms | 258.32 ms | 342.44 ms | 0.00 % (0 / 2543) |
+| 25 | `GET /v1/agents/me` | 10944 | ≈ 365 | 66.98 ms | 92.22 ms | 108.59 ms | 143.63 ms | 0.00 % (0 / 10944) |
+| 25 | `POST /v1/purchase-requests` | 2684 | ≈ 89 | 305.1 ms | 407.12 ms | 479.07 ms | 586.45 ms | 0.00 % (0 / 2684) |
+| 50 | `GET /v1/agents/me` | 11037 | ≈ 368 | 133.6 ms | 172.1 ms | 198.17 ms | 259.11 ms | 0.00 % (0 / 11037) |
+| 50 | `POST /v1/purchase-requests` | 2685 | ≈ 90 | 586.59 ms | 709.8 ms | 804.51 ms | 969.13 ms | 0.00 % (0 / 2685) |
+
+All checks passed (18612, 16312, 16407). The outbox had 0 unpublished rows after each level: the
+publisher kept up with about 90 creations/s.
+
+`docker stats` was sampled mid-scenario:
+- At +15 s (agents_me): api 136.55 %, 198.72 % and 172.94 % CPU at 10, 25 and 50 VUs;
+  postgres 44.23 %, 118.72 % and 93.20 %.
+- At +50 s (purchase_requests): api 113.14 %, 112.83 % and 110.70 %; postgres 29.61 %, 26.95 %
+  and 27.72 %; publisher 4.02 %, 6.98 % and 7.61 %.
+- 100 % is one CPU. Memory peaked at api 106.2 MiB and postgres 137.9 MiB.
+
+**Observations (cause not proven).** As in run 2, throughput did not rise with VUs and latency
+grew with them.
+- During purchase creation, the API used about 1.1 CPUs at every level while PostgreSQL used
+  about 0.3. CPU was not saturated, so the plateau is consistent with a serialisation point.
+- That point could be the one budget bucket row every request locks, or the single API process.
+  This run does not separate the two.
+- Run 2's higher `agents_me` p50 at 10 VUs (26.91 ms against 21.45 ms) coincided with another
+  project's container on the host. That container was absent here.
+
+### Duplicate storm and grant contention (`load/contention.js`)
+
+| Workload | Requests | Result | p50 | p95 | p99 | max |
+| --- | --- | --- | --- | --- | --- | --- |
+| Duplicate storm: 50 VUs × 20, one `Idempotency-Key`, one body | 1000 | **1 first use (201), 999 replays (201, `Idempotency-Replayed: true`)**, 0 `idempotency_in_progress`, 0 other. Database: **+1 purchase** | 329.62 ms | 475.79 ms | 563.14 ms | 662.46 ms |
+| Grant contention: 5 grants, 50 VUs each execute every grant once, each with its own key | 250 | **exactly 1 × 202 per grant (5)**, 245 × `409 grant_not_usable`, 0 × 503, 0 other. Database: **+5 executions**, all `SUCCEEDED` | 302.13 ms | 413.91 ms | 454.28 ms | 514.34 ms |
+
+The script checked the purchase rows: +6 (1 storm purchase and 5 setup purchases, as expected).
+All 1250 checks passed. k6 counts the 245 `409`s in `http_req_failed` (19.44 %); they are the
+expected refusals, not errors.
+
+### Outbox drain (`load/outbox_fill.js`)
+
+**Fill.** With Redpanda stopped, 10 VUs created 2000 purchases in 18.6 s (107.46/s). Latency was
+p50 97.25 ms, p95 122.52 ms, p99 134.77 ms. 0 errors; all 2000 checks passed. Unpublished rows:
+2000.
+
+**Alert.** `AgentPayOutboxBacklogCount` went `pending` at 12:31:38Z and `firing` at 12:36:28Z,
+after 5 minutes above 1000 rows (`AgentPayOutboxBacklogOldestAge` was `pending` by then). See
+`docs/OBSERVABILITY.md` §6.
+
+**Drain.** The publisher was stopped, Redpanda was started (healthy), then the publisher was
+started again.
+
+| Measure | Value |
+| --- | --- |
+| Rows drained | 2000, unpublished 0 afterwards. All alerts cleared |
+| From the start command to the last `published_at` (script output) | 4.42 s → 453 rows/s. This includes about 2.9 s of `docker compose start`, which also re-ran the `migrate` and `redpanda-config` one-shots, and process start-up |
+| Publisher process log `publisher.started` | 12:36:41.479Z |
+| First row marked `published_at` | 12:36:41.570Z |
+| Last row marked | 12:36:42.964Z |
+| First to last mark | **1.39 s → about 1435 rows/s** |
+
+The first and last marks were read with psql on the same stack before teardown, not by the
+script. After the run the script was changed to report both spans and to start the publisher
+with `up --no-deps`. **That changed drain code has not been run yet.**
+
+### Caveats
+
+- The caveats of runs 1 and 2 apply: a laptop, not the hosted target; k6 on the same machine;
+  no CPU limits; one run per level, so no variance.
+- The rate limiter was disabled. With it on, one agent gets at most 60 creations and 600 reads
+  per minute (run 2's extra run).
+- One agent and one currency: every purchase contends on one bucket row.
+- The storm and the contention test each ran once. A different interleaving could produce
+  `idempotency_in_progress` or `503 purchase_request_busy`; both are counted and were 0 here.
+- The drain ran against one broker on the same host, and the rows were small
+  (`purchase_request.created`).
+- Two earlier attempts at this run were stopped before any number was recorded. One hit a
+  script error reading `alembic_version`. The other found that the bench agent lacked the
+  `execution:*` scopes. Both were fixed before this run. In the second, the Docker-slot helper
+  exited early, so that stack ran for a few minutes without holding a slot.
+
+### Raw output (k6 end-of-test summaries, verbatim excerpts; full files in `load/results/m6/`, git-ignored)
+
+Hot path, 10 VUs:
+
+```text
+    checks_succeeded...: 100.00% 18612 out of 18612
+      { decision:AUTHORIZE }................: 1538   23.6396/s
+      { decision:DENY }.....................: 506    7.777398/s
+      { decision:REQUIRE_HUMAN_APPROVAL }...: 499    7.669805/s
+      { endpoint:agents_me }................: avg=22.11ms  min=8.75ms  med=21.45ms  p(90)=27.56ms  p(95)=30.3ms   p(99)=38.06ms  max=66.66ms
+      { endpoint:purchase_requests }........: avg=117.91ms min=15.51ms med=123.17ms p(90)=182.67ms p(95)=209.52ms p(99)=258.32ms max=342.44ms
+    http_req_failed.........................: 0.00%  0 out of 16069
+      { endpoint:agents_me }................: 13526  207.899369/s
+      { endpoint:purchase_requests }........: 2543   39.086803/s
+```
+
+Hot path, 25 VUs:
+
+```text
+    checks_succeeded...: 100.00% 16312 out of 16312
+      { decision:AUTHORIZE }................: 1592   24.426743/s
+      { decision:DENY }.....................: 538    8.254766/s
+      { decision:REQUIRE_HUMAN_APPROVAL }...: 554    8.500261/s
+      { endpoint:agents_me }................: avg=68.47ms  min=26.32ms med=66.98ms p(90)=84.32ms  p(95)=92.22ms  p(99)=108.59ms max=143.63ms
+      { endpoint:purchase_requests }........: avg=280.14ms min=63.38ms med=305.1ms p(90)=377.48ms p(95)=407.12ms p(99)=479.07ms max=586.45ms
+    http_req_failed.........................: 0.00%  0 out of 13628
+      { endpoint:agents_me }................: 10944  167.918515/s
+      { endpoint:purchase_requests }........: 2684   41.18177/s
+```
+
+Hot path, 50 VUs:
+
+```text
+    checks_succeeded...: 100.00% 16407 out of 16407
+      { decision:AUTHORIZE }................: 1641   25.043061/s
+      { decision:DENY }.....................: 519    7.920383/s
+      { decision:REQUIRE_HUMAN_APPROVAL }...: 525    8.011948/s
+      { endpoint:agents_me }................: avg=135.96ms min=51.43ms med=133.6ms  p(90)=160.85ms p(95)=172.1ms  p(99)=198.17ms max=259.11ms
+      { endpoint:purchase_requests }........: avg=563.01ms min=58.38ms med=586.59ms p(90)=680.69ms p(95)=709.8ms  p(99)=804.51ms max=969.13ms
+    http_req_failed.........................: 0.00%  0 out of 13722
+      { endpoint:agents_me }................: 11037  168.434044/s
+      { endpoint:purchase_requests }........: 2685   40.975393/s
+```
+
+Duplicate storm and grant contention:
+
+```text
+    checks_succeeded...: 100.00% 1250 out of 1250
+    execute_responses.................: 250    7.875564/s
+      { category:accepted }...........: 5      0.157511/s
+      { category:busy }...............: 0      0/s
+      { category:not_usable }.........: 245    7.718053/s
+      { category:other }..............: 0      0/s
+      { grant:0,category:accepted }...: 1      0.031502/s
+      { grant:1,category:accepted }...: 1      0.031502/s
+      { grant:2,category:accepted }...: 1      0.031502/s
+      { grant:3,category:accepted }...: 1      0.031502/s
+      { grant:4,category:accepted }...: 1      0.031502/s
+    storm_responses...................: 1000   31.502256/s
+      { category:first_use }..........: 1      0.031502/s
+      { category:in_progress }........: 0      0/s
+      { category:other }..............: 0      0/s
+      { category:replay }.............: 999    31.470754/s
+      { scenario:duplicate_storm }....: avg=331.43ms min=19.21ms med=329.62ms p(90)=429.78ms p(95)=475.79ms p(99)=563.14ms max=662.46ms
+      { scenario:grant_contention }...: avg=298.39ms min=78.96ms med=302.13ms p(90)=391.51ms p(95)=413.91ms p(99)=454.28ms max=514.34ms
+    http_req_failed...................: 19.44% 245 out of 1260
+```
+
+Outbox fill, and the script's own drain lines:
+
+```text
+    checks_succeeded...: 100.00% 2000 out of 2000
+    http_req_duration..............: avg=92.78ms min=30.95ms med=97.25ms p(90)=116.52ms p(95)=122.52ms p(99)=134.77ms max=178.59ms
+    http_req_failed................: 0.00%  0 out of 2000
+    http_reqs......................: 2000   107.45878/s
+unpublished after the fill: 2000
+  12:36:28Z unpublished=2000 alerts={'AgentPayOutboxBacklogOldestAge': 'pending', 'AgentPayOutboxBacklogCount': 'firing'}
+== drain: 2000 unpublished; publisher started at 2026-12-24 12:36:38.544973+00 (database clock)
+drained 2000 rows, last published_at 2026-12-24 12:36:42.964418+00: 4.42 s after the publisher start, 453 rows/s; unpublished now 0
+alerts after the drain: none
 ```

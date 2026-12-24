@@ -1,4 +1,5 @@
-# Benchmark overlay for compose.yaml (docs/BENCHMARK.md). Used only by `make bench`:
+# Benchmark overlay for compose.yaml (docs/BENCHMARK.md). Used only by `make bench` and by
+# `make bench-m6` (scripts/bench_m6.py, own project name and ports):
 #
 #   docker compose -p agentpay-bench -f compose.yaml -f load/compose.bench.yaml ...
 #
@@ -10,7 +11,21 @@
 # git-ignored .local/bench-jwt/; only the public key is mounted into the API.
 
 services:
+  # Its own image tag: a benchmark build never replaces the development stack's
+  # agentpay-api:local. scripts/bench_m6.py removes the image at the end.
+  migrate:
+    image: agentpay-api:bench
+  worker:
+    image: agentpay-api:bench
+  merchant-simulator:
+    image: agentpay-api:bench
+  execution-worker:
+    image: agentpay-api:bench
+  outbox-publisher:
+    image: agentpay-api:bench
+
   api:
+    image: agentpay-api:bench
     environment:
       AGENTPAY_HUMAN_JWT_PUBLIC_KEY_FILE: /run/agentpay/bench-jwt-public.pem
       AGENTPAY_HUMAN_JWT_ISSUER: ${AGENTPAY_HUMAN_JWT_ISSUER:-agentpay-local-dev}

@@ -200,7 +200,7 @@ docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint promtool prom/prometh
 docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint promtool prom/prometheus:v2.54.1 test rules alerts.test.yml
 ```
 
-**Live drills (two of five), 2026-12-24.** These ran on a separate Compose project
+**Live drills, 2026-12-24: all five rules fired.** The first two ran on a separate Compose project
 (`agentpay-m615`) with the observability profile's Prometheus.
 
 - Discrepancy: as the local superuser,
@@ -215,9 +215,31 @@ docker run --rm -v "$PWD:/rules:ro" -w /rules --entrypoint promtool prom/prometh
   `pending` at 326 s, `firing` at 387 s. After `docker compose start redpanda` the 6 rows were
   published within 30 s and the alert cleared.
 
-Not drilled live yet:
-- The backlog count: it needs more than 1000 rows.
-- The DLQ alert and the awaiting-reconciliation alert. On `66b8bab` the execution worker
-  exports both series, `agentpay_executions_awaiting_reconciliation` = 0 and every
-  `agentpay_dlq_events_total` series at 0. Creating their conditions on a live stack (a poison
-  event, an ambiguous simulator answer) was not done.
+The other three ran on the benchmark stack (`agentpay-bench-m6`, commit `1cd46af`, Prometheus of
+the observability profile), right after `docs/BENCHMARK.md` run 3:
+
+- **Backlog count.** During the run-3 outbox drain, Redpanda was stopped and 2000 purchases were
+  created. `AgentPayOutboxBacklogCount` went `pending` at 12:31:38Z and `firing` at 12:36:28Z,
+  after 5 minutes above 1000. It cleared once the publisher drained all 2000 rows.
+- **DLQ.** A non-envelope message went to a consumed topic:
+  `echo not-an-envelope | docker compose exec -T redpanda rpk topic produce agentpay.executions.v1 -k dlq-drill`.
+  - The execution-dispatch consumer dead-lettered it with reason `invalid_envelope`.
+  - `agentpay_dlq_events_total{consumer="execution-dispatch",reason="invalid_envelope"}` = 1, and
+    `agentpay_consumer_events_total{outcome="dead_lettered"}` = 1.
+  - `AgentPayDeadLetteredEvents` was `firing` 40 s after the produce.
+  - `scripts/replay_dlq.py list` showed the record with `reason=invalid_envelope replayable=no`.
+- **Awaiting reconciliation.** This drill used the real F-86 path, not a database edit:
+  1. Set the simulator scenario `TIMEOUT` for one call.
+  2. Create an `AUTHORIZE` purchase, issue its grant and execute it (202).
+  3. Wait until the simulator recorded the call (it stores the outcome first, then holds the
+     reply 30 s).
+  4. `docker compose kill merchant-simulator` while that reply was in flight.
+  5. The worker saw a lost answer, then `CONNECT_FAILED` on attempts 2–5, and logged
+     `execution.reconciliation_required` after attempt 5 (about 20 s).
+  6. Start the simulator again.
+
+  The gauge read 1 from 12:38:06Z, and `AgentPayExecutionsAwaitingReconciliation` was `firing`
+  at 12:43:16Z (5 minutes).
+  `scripts/agentpay_admin.py resolve-execution <id>` then printed
+  `resolved: SUCCEEDED … (evidence simulator_record)` with exit 0 (ADR-144). The gauge went back
+  to 0, the alert cleared, and `scripts/reconcile.py` printed `outcome=clean exit=0`.
