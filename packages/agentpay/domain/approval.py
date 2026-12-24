@@ -5,11 +5,12 @@ Pure: standard library and ``agentpay.domain`` only.
 - ``action`` is the route the human called; ``outcome`` is what happened to the request. An
   ``APPROVE`` can end ``DENIED`` (re-evaluation), a ``DENY`` always ends ``DENIED``.
 - Note rules are the API_SPEC §1.4 string rules applied to ``purpose`` (ADR-089), with the §16.3
-  bounds: NFC first, then 1-500 code points, no control character, no whitespace or invisible
-  character (``Zs``, ``Zl``, ``Zp``, ``Cf``) at either end, no ``agp_`` in any letter case
-  (judged by ``contains_credential_prefix``). Surrogates are refused because they cannot be
-  stored as UTF-8. The error never carries the value: a note is shown to humans only and never
-  logged (ADR-104).
+  bounds: NFC first, then 1-500 code points, no control character (Unicode ``Cc``, plus, as a
+  defensive choice, the invisible U+2028, U+2029 and U+FFF9-U+FFFB), no whitespace
+  or invisible character (``Zs``, ``Zl``, ``Zp``, ``Cf``) at either end, no ``agp_`` in any
+  letter case (judged by ``contains_credential_prefix``). Surrogates are refused because they
+  cannot be stored as UTF-8. The error never carries the value: a note is shown to humans only
+  and never logged (ADR-104).
 """
 
 from __future__ import annotations
@@ -25,6 +26,12 @@ NOTE_MIN_LENGTH: Final = 1
 NOTE_MAX_LENGTH: Final = 500
 
 _EDGE_CATEGORIES: Final = frozenset({"Zs", "Zl", "Zp", "Cf"})
+
+# Invisible line and format controls refused anywhere in a note (M5-00a): the line and
+# paragraph separators (Zl, Zp) and the interlinear annotation marks (Cf) would break or hide
+# text a reviewer reads. A defensive choice: the database's [[:cntrl:]] matches only Cc on the
+# PostgreSQL 16.14 images probed (musl and glibc), so it accepts them.
+_INVISIBLE_CONTROL_CHARACTERS: Final = frozenset("\u2028\u2029\ufff9\ufffa\ufffb")
 
 
 class ApprovalAction(StrEnum):
@@ -65,13 +72,17 @@ def validate_note(value: str | None) -> str | None:
     text = unicodedata.normalize("NFC", value)
     if not NOTE_MIN_LENGTH <= len(text) <= NOTE_MAX_LENGTH:
         raise InvalidNoteError(f"Must be {NOTE_MIN_LENGTH} to {NOTE_MAX_LENGTH} characters long.")
-    if any(unicodedata.category(char) == "Cc" for char in text):
+    if any(_is_control(char) for char in text):
         raise InvalidNoteError("Must not contain control characters.")
     if _blank(text[0]) or _blank(text[-1]):
         raise InvalidNoteError("Must not start or end with whitespace or an invisible character.")
     if contains_credential_prefix(text):
         raise InvalidNoteError("Must not contain a credential-shaped value.")
     return text
+
+
+def _is_control(char: str) -> bool:
+    return unicodedata.category(char) == "Cc" or char in _INVISIBLE_CONTROL_CHARACTERS
 
 
 def _blank(char: str) -> bool:
