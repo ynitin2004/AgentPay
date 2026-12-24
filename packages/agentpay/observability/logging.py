@@ -93,23 +93,40 @@ What is redacted, and where:
    d. the userinfo of a ``scheme://user:pass@host`` URL becomes ``scheme://[REDACTED]@host``;
    e. a URL query or fragment parameter (after ``?``, ``&``, ``;`` or ``#``) is decided by
       rule 4 on its name: ``?access_token=[REDACTED]&page=2``, ``#access_token=[REDACTED]``.
-      A redacted value runs to the next ``&``, ``;``, ``#`` or whitespace;
+      A redacted value runs to the next ``&``, ``;``, ``#`` or whitespace. The same holds for
+      a percent-encoded query inside a value (``?next=%2Fcb%3Ftoken%3D[REDACTED]``): ``%3F``,
+      ``%26``, ``%3B``, ``%23`` before the name and ``%3D`` after it, each possibly encoded
+      again up to four times (``%253F``); such a value also ends at an encoded ``%26``,
+      ``%3B`` or ``%23``;
    f. a quoted ``"name": value`` / ``'name': value`` pair (JSON, a Python ``dict`` repr) is
-      decided by rule 4 on its name; a quoted value keeps its quotes;
+      decided by rule 4 on its name; a quoted value keeps its quotes. Escaped JSON (a JSON
+      document inside a string, ``{\\"password\\": \\"S\\"}``, up to eight backslashes) is
+      read the same way: the value runs to the same backslashes and quote not preceded by
+      another backslash, and keeps them;
    g. a bare ``name=value`` pair (libpq conninfo, ``key=value`` log text, keyword-argument
       reprs), with optional spaces around ``=``, is decided by rule 4 on its name;
    h. a command-line flag ``-name value``, ``--name value`` or ``--name=value`` is decided by
       rule 4 on its name (``--password S``, ``--api-key=S``). A sensitive flag loses the next
       word even when the flag takes no value: over-redaction, accepted;
    i. a header or YAML line ``Name: value`` (unquoted name, optional spaces around ``:``, not
-      ``://``) is decided by rule 4 on its name (``password: S``, ``X-Api-Key: S``). A name
+      ``://``) is decided by rule 4 on its name (``password: S``, ``X-Api-Key: S``), also
+      inside a quoted string (``{"note": "password: S"}``, ``note='X-Api-Key: S'``). A name
       containing ``cookie`` (``Cookie``, ``Set-Cookie``) loses the rest of its line whatever
       the cookie names inside are, so ``Cookie: sid=S`` is scrubbed.
 
-   In e-i a quoted value (``password='a b\\'c'``) is redacted up to its closing quote, and an
-   unquoted value runs to the next whitespace (``,``, ``}`` or ``]`` too in f), so trailing
-   punctuation is redacted with it. A value already in redacted form (``[REDACTED]``,
-   ``Bearer [REDACTED]``) is left as it is.
+   In e-i a quoted value (``password='a b\\'c'``) is redacted up to its closing quote; a quoted
+   value with no closing quote (often because the size cap below cut it) is redacted to the
+   end of the text. An unquoted value runs to the next whitespace (``,``, ``}`` or ``]`` too
+   in f), so trailing punctuation is redacted with it. A value already in redacted form
+   (``[REDACTED]``, ``Bearer [REDACTED]``) is left as it is.
+
+   **Status words.** An unquoted value that is exactly one word of ``_STATUS_WORD``
+   (``expired``, ``missing``, ``invalid``, ``revoked``, ``none``, ``not``, ``set``, ...; any
+   letter case), optionally followed by punctuation, is kept as a kept name's value is:
+   ``token: expired`` and ``session: not found`` are logged as written. Anything else glued
+   to the word (``expired.<jwt>``, ``not-S``), or a quoted value, is still redacted. Rules
+   5a-5c run first, so an ``agp_`` / ``grt_`` token or a ``Bearer`` credential never reaches
+   this check.
 
    **How e-i scan.** Each rule makes one left-to-right pass over the text and never calls
    itself. A redacted value is consumed. A pair whose name is kept is *not* consumed: the pass
@@ -136,8 +153,8 @@ What is redacted, and where:
    ``[log arguments could not be formatted]``.
 
 Over-redaction is accepted where a name is ambiguous; a leaked credential is not. Every
-spelling the rule decides, in both directions, is pinned by ``tests/unit/test_logging.py`` and
-``tests/unit/test_log_scrubbing_robustness.py``.
+spelling the rule decides, in both directions, is pinned by ``tests/unit/test_logging.py``,
+``tests/unit/test_log_scrubbing_robustness.py`` and ``tests/unit/test_log_scrubbing_polish.py``.
 """
 
 from __future__ import annotations
@@ -296,16 +313,38 @@ _ASCII_LETTER = re.compile(r"[A-Za-z]")
 # Rules 5e-5i match only the head (separator, name, '=' or ':'); the value is read afterwards,
 # and only when the name needs it, so a kept pair's value is scanned once, by the same pass.
 _QUERY_HEAD = re.compile(r"[?&;#](?P<name>[^=&;#?\s]++)=")
-_QUOTED_HEAD = re.compile(r"(?P<kq>[\"'])(?P<name>[A-Za-z_][\w.\-]*+)(?P=kq)[ \t]*+:[ \t]*+")
+# Rule 5e, percent-encoded: '?', '&', ';', '#' and '=' as %3F, %26, %3B, %23 and %3D, each
+# possibly encoded again (%253F). The repeat is bounded so a run of '%25' costs constant work
+# per position.
+_ENCODED_QUERY_HEAD = re.compile(
+    r"%(?:25){0,4}+(?:3F|26|3B|23)(?P<name>[^%=&;#?\s]++)%(?:25){0,4}+3D", re.IGNORECASE
+)
+# Rule 5f. ``esc`` is the backslashes of an escaped JSON document (``\"password\": ...``); it
+# is bounded so a long run of backslashes costs constant work per position.
+_QUOTED_HEAD = re.compile(
+    r"(?P<esc>\\{0,8})(?P<kq>[\"'])(?P<name>[A-Za-z_][\w.\-]*+)(?P=esc)(?P=kq)[ \t]*+:[ \t]*+"
+)
 # Names right after ?, &, ; or # are query parameters (5e); after '-' they are flags (5h).
 _BARE_HEAD = re.compile(r"(?<![\w.\-?&;#])(?P<name>[A-Za-z_][\w.\-]*+)[ \t]*+=[ \t]*+")
 _FLAG_HEAD = re.compile(r"(?<![\w.\-])--?+(?P<name>[A-Za-z_][\w.\-]*+)(?:[ \t]*+=[ \t]*+|[ \t]++)")
-_HEADER_HEAD = re.compile(r"(?<![\w.\-\"'])(?P<name>[A-Za-z_][\w.\-]*+)[ \t]*+:(?!//)[ \t]*+")
+# A quote before the name is allowed (``"note": "password: S"``): a quoted JSON key cannot
+# match, because its closing quote stands between the name and the ':'.
+_HEADER_HEAD = re.compile(r"(?<![\w.\-])(?P<name>[A-Za-z_][\w.\-]*+)[ \t]*+:(?!//)[ \t]*+")
 
 _SINGLE_QUOTED = re.compile(r"'(?:[^'\\]|\\.)*+'")
 _DOUBLE_QUOTED = re.compile(r'"(?:[^"\\]|\\.)*+"')
 _UNQUOTED_VALUE = re.compile(r"\S++")
 _QUERY_VALUE = re.compile(r"[^&;#\s]*+")
+_ENCODED_QUERY_VALUE = re.compile(r"(?:[^%&;#\s]++|%(?!(?:25){0,4}+(?:26|3B|23)))*+", re.IGNORECASE)
+# An ordinary word that says what state a secret is in, not the secret (``token: expired``,
+# ``session: not found``). Kept only as a whole unquoted value, with trailing punctuation.
+_STATUS_WORD = re.compile(
+    r"(?:absent|consumed|denied|disabled|empty|expired|failed|invalid|locked|malformed"
+    r"|mismatch|missing|no|none|not|null|ok|pending|present|provided|refused|rejected"
+    r"|required|revoked|set|unknown|unset|unsupported|valid|verified)"
+    r"[\"'.,;:!?)\]}]*+",
+    re.IGNORECASE,
+)
 _JSON_UNQUOTED_VALUE = re.compile(r"(?![\[{(])[^\s,}\]]++")
 _REST_OF_LINE = re.compile(r"[^\r\n]++")
 _NON_SPACE_RUN = re.compile(r"\S*+")
@@ -459,8 +498,30 @@ _ValueReader = Callable[[str, int, re.Match[str]], _Span | None]
 def _read_quoted(text: str, pos: int) -> _Span | None:
     quote = text[pos : pos + 1]
     pattern = _SINGLE_QUOTED if quote == "'" else _DOUBLE_QUOTED if quote == '"' else None
-    match = pattern.match(text, pos) if pattern is not None else None
-    return None if match is None else (match.end(), pos + 1, match.end() - 1)
+    if pattern is None:
+        return None
+    match = pattern.match(text, pos)
+    if match is None:
+        # No closing quote: the value runs past the end of this text (often the size cap
+        # cut it), so all of the rest belongs to it.
+        return (len(text), pos + 1, len(text))
+    return (match.end(), pos + 1, match.end() - 1)
+
+
+def _read_escaped_quoted(text: str, pos: int, escape: str) -> _Span | None:
+    """A value quoted as ``\\"...\\"`` in escaped JSON, closed by the same escape and quote."""
+    opening = pos + len(escape)
+    quote = text[opening : opening + 1]
+    if quote not in ("'", '"') or not text.startswith(escape, pos):
+        return None
+    closing = escape + quote
+    search = opening + 1
+    while (found := text.find(closing, search)) != -1:
+        # A closing preceded by another backslash is an escaped quote inside the value.
+        if text[found - 1] != "\\":
+            return (found + len(closing), opening + 1, found)
+        search = found + 1
+    return (len(text), opening + 1, len(text))
 
 
 def _read_word(text: str, pos: int, pattern: re.Pattern[str] = _UNQUOTED_VALUE) -> _Span | None:
@@ -476,7 +537,13 @@ def _read_query_value(text: str, pos: int, head: re.Match[str]) -> _Span | None:
     return _read_word(text, pos, _QUERY_VALUE)
 
 
+def _read_encoded_query_value(text: str, pos: int, head: re.Match[str]) -> _Span | None:
+    return _read_word(text, pos, _ENCODED_QUERY_VALUE)
+
+
 def _read_json_value(text: str, pos: int, head: re.Match[str]) -> _Span | None:
+    if head["esc"] and (escaped := _read_escaped_quoted(text, pos, head["esc"])):
+        return escaped
     if text[pos : pos + 1] in ("b", "B") and (quoted := _read_quoted(text, pos + 1)):
         return quoted
     return _read_quoted(text, pos) or _read_word(text, pos, _JSON_UNQUOTED_VALUE)
@@ -516,10 +583,17 @@ def _scrub_pairs(
             continue
         if verdict is _Verdict.URL and _URL_SHAPED.fullmatch(text, value_start, value_end):
             continue
+        if value_start == start and _STATUS_WORD.fullmatch(text, value_start, value_end):
+            continue
         parts.append(text[copied_to:start])
         if keep_quotes and value_start > start:
             quote = text[value_start - 1]
-            parts.append(f"{quote}{REDACTED}{quote}")
+            escape = head.groupdict().get("esc") or ""
+            if not text.startswith(escape, value_start - 1 - len(escape)):
+                escape = ""
+            # An unterminated value (it ran to the end of the text) gets no closing quote.
+            closing = f"{escape}{quote}" if value_end < end else ""
+            parts.append(f"{escape}{quote}{REDACTED}{closing}")
         else:
             parts.append(REDACTED)
         copied_to = end
@@ -537,6 +611,7 @@ def _scrub(text: str) -> str:
     text = _BASIC_CREDENTIAL.sub(_scrub_basic_credential, text)
     text = _URL_USERINFO.sub(_scrub_userinfo, text)
     text = _scrub_pairs(text, _QUERY_HEAD, _read_query_value)
+    text = _scrub_pairs(text, _ENCODED_QUERY_HEAD, _read_encoded_query_value)
     text = _scrub_pairs(text, _QUOTED_HEAD, _read_json_value, keep_quotes=True)
     text = _scrub_pairs(text, _BARE_HEAD, _read_bare_value)
     text = _scrub_pairs(text, _FLAG_HEAD, _read_bare_value)
