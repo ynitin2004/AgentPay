@@ -14,7 +14,7 @@ that depends on them is provisional.
 Contents: 1 Principles · 2 Topology · 3 Module map · 4 Layer contracts · 5 Trust boundaries ·
 6 Request path · 7 Approval path · 8 Grant and execution path · 9 Event path ·
 10 Lock order · 11 Cross-cutting rules · 12 HLD vs plan differences · 13 Plan gaps · 14 Build map ·
-15 Identity (M1)
+15 Identity (M1) · 16 Events (M6) · 17 Rate limiting (M6) · 18 Recovery and reconciliation (M6)
 
 ---
 
@@ -98,9 +98,9 @@ flowchart LR
 | Process | Entry point | Does | Talks to | Built in |
 | --- | --- | --- | --- | --- |
 | API | `apps/api` | Authenticates agents and humans; runs synchronous use cases; returns decisions; claims executions and returns 202 | PostgreSQL, Redis | M0 (health), M1–M5 (features) |
-| Execution worker | `apps/worker`, role `execution-worker` | Dispatches claimed executions to the simulator, retries, settles results | PostgreSQL, simulator; Redpanda from M6 | M5 |
+| Execution worker | `apps/worker`, role `execution-worker` (`python -m apps.worker execution`) | Dispatches claimed executions to the simulator, retries, settles results; from M6 also consumes `execution.requested` as a wake-up (§16.5, ADR-143) | PostgreSQL, simulator; Redpanda from M6 | M5 |
 | Janitor | `apps/worker`, role `janitor` | Idempotency retention (M2), reservation and request expiry (M3, M4), grant expiry and stale-execution sweep (M5, ADR-051) | PostgreSQL | M2 (M2-11): `python -m apps.worker`, Compose service `worker` |
-| Outbox publisher | `apps/worker`, role `outbox-publisher` | Publishes unpublished outbox rows, marks them after broker ack | PostgreSQL, Redpanda | M6 |
+| Outbox publisher | `apps/worker`, role `publisher` (`python -m apps.worker publisher`, Compose service `outbox-publisher`) | Claims due outbox rows with a lease, publishes them with no transaction open, marks them after broker ack (§16.3, ADR-141) | PostgreSQL, Redpanda | M6 |
 | Webhook sender | `apps/worker`, role `webhook-sender` | Signed customer webhooks | PostgreSQL | M8, only if M8-05 says yes |
 | Merchant simulator | `apps/merchant_simulator` (G3) | Simulated purchase; one durable result per `execution_id`; admin-only scenario config | Its own database and role in the same PostgreSQL (ADR-116, ADR-131) | M5 |
 | Agent demo | `apps/agent-demo` | Deterministic scripted agent; optional LLM extraction; trusted tool adapter | API over HTTP only | M8 |
@@ -443,7 +443,7 @@ sequenceDiagram
   participant W as Execution worker
   participant DB as PostgreSQL
   participant MS as Merchant simulator
-  Note over W,DB: Trigger: poll of dispatchable attempts (M5); from M6 the execution.requested event wakes the worker and the poll remains as recovery (ADR-051)
+  Note over W,DB: Trigger: poll of dispatchable attempts (M5); from M6 the execution.requested event wakes the worker and claims in its inbox transaction, and the poll remains as recovery (ADR-051, ADR-143, §16.5)
   W->>DB: TX-A: claim attempt with FOR UPDATE SKIP LOCKED, mark in flight, attempt_count + 1, lease deadline; COMMIT
   W->>MS: POST execute (execution_id, merchant, amount, currency); no DB transaction open
   alt crash before the call
@@ -479,19 +479,20 @@ sequenceDiagram
 
 ## 9. Event path (outbox and inbox)
 
-**Built in:** M6. Event catalogue, schemas, retry and DLQ policy: task M6-01.
+**Built in:** M6. Designed in M6-01: §16 here, [DATA_MODEL §20](DATA_MODEL.md), ADR-138 to ADR-143.
 
-- Every business transaction that changes state writes its `outbox_events` row in the same
-  transaction (M6-02 retrofits M2–M5 use cases).
-- The publisher selects unpublished rows `ORDER BY created_at LIMIT n FOR UPDATE SKIP LOCKED`,
-  publishes with `event_id`, `aggregate_id` as key, schema version, and correlation ID, and
-  sets `published_at` only after broker acknowledgement. A crash after ack and before the update
-  republishes; consumers dedupe.
+- Every business transaction that changes a purchase, grant, execution or policy status writes
+  exactly one `outbox_events` row in the same transaction (M6-02 retrofits M2–M5 use cases).
+- The publisher does **not** hold `FOR UPDATE` across the broker call (that would be a network
+  call inside an open transaction): it claims due rows with `FOR UPDATE SKIP LOCKED` and a lease
+  in one short transaction, produces with no transaction open, then marks acked rows published.
+  A crash at any point republishes after the lease with the same `event_id`; consumers dedupe.
 - Consumers insert `(consumer_name, event_id)` into `consumer_inbox` and apply their effect in
   one transaction, then commit the broker offset (`enable.auto.commit=false`).
-- The execution worker is the exception to "effect in the same transaction", because its
-  effect is a network call; ADR-051 records how it stays safe.
-- Exhausted events go to a DLQ with reason and replay metadata; `scripts/replay_dlq.py`
+- The execution worker's network call stays outside the inbox transaction: its inbox
+  transaction holds the dispatch claim (a lease), and lease expiry plus the poll recover a crash
+  after it (ADR-051, ADR-143).
+- Exhausted events go to the DLQ topic with reason and replay metadata; `scripts/replay_dlq.py`
   republishes with the same `event_id`.
 - Audit is not derived from events. Audit rows are written in the business transaction, so a
   broker outage cannot lose or delay audit.
@@ -625,7 +626,7 @@ an ADR is proposed.
 | G10 | The simulator needs durable storage to dedupe on `execution_id` across restarts; plan does not say where | Must not share tables or a DB role with the core | M5-04 |
 | G11 | Relationship between request `expires_at`, reservation `expires_at`, and the retry window; the janitor must never expire a reservation whose purchase is `EXECUTING` | Rule stated in §8.2; values not set | M3-01, M5-02 |
 | G12 | Authentication failures with an unknown credential have no tenant, but `audit_events.tenant_id` is tenant-owned | Resolved: `security_events` (ADR-058); table in `docs/DATA_MODEL.md` §3.7 | — |
-| G13 | No task builds request-size limits, or alert rules for outbox backlog age (A20) | Request-size limit built in M1-11 (API_SPEC §1.3, `apps/api/request_size.py`); backlog alert not resolved | M6-12 |
+| G13 | No task builds request-size limits, or alert rules for outbox backlog age (A20) | Request-size limit built in M1-11 (API_SPEC §1.3, `apps/api/request_size.py`); backlog alert sources designed in M6-01 (§16.3, §18.3; ADR-141, ADR-146), rules built in M6-12 | M6-12 |
 | G14 | The janitor job exists from M2-11, but the worker process enters Compose only at M5-10 | Resolved: M2-11 adds the worker process to Compose (service `worker`) | — |
 | G15 | `approvals.idempotency_key` column vs the shared `idempotency_records` table for approval idempotency | Not resolved | M4-01, M4-02 |
 | G16 | Policy re-evaluation is required "at approval and execution"; grant issuance sits between. §8.1 re-evaluates at both issuance and execute claim | Confirm | M5-02 |
@@ -642,7 +643,7 @@ an ADR is proposed.
 | M3 | `spending`, bucket lock and reservation in the request path, reservation expiry, lock order |
 | M4 | `approvals`, approver role checks on the M1 human authentication, approval path, request expiry |
 | M5 | `authorization`, `execution`, grant issuance, execute claim, execution worker, merchant simulator, stale-execution sweep |
-| M6 | `events`, outbox publisher, consumer base, inbox, DLQ, Redis rate limiting, OpenTelemetry and metrics |
+| M6 | `events`, outbox writes in every state-changing transaction, outbox publisher, consumer base, inbox, DLQ and replay, event-woken execution dispatch, operator resolution of `RECONCILIATION_REQUIRED`, reconciliation command, Redis rate limiting, OpenTelemetry and metrics (§16–§18) |
 | M7 | `apps/web` |
 | M8 | `agent_runtime`, `apps/agent-demo`, trust boundary for the LLM; webhooks only if M8-05 says yes |
 | M9 | Hosted topology (EC2, Compose, Caddy TLS, SSM secrets) |
@@ -724,3 +725,196 @@ sequenceDiagram
 | Credential pepper(s) | `AGENTPAY_CREDENTIAL_PEPPER*` settings; secret manager when hosted (M9) | Logged, stored in PostgreSQL, given a code default |
 | Human JWT verification key | Public key file (M1); Supabase JWKS (M9) | A private signing key: the API cannot mint human tokens |
 | Raw agent secrets | Generated per issue, returned once | Stored, logged, put in an idempotency record or an audit row |
+
+---
+
+## 16. Events (M6)
+
+**Built in:** M6 (M6-02 to M6-05). Tables, SQL and crash tables: [DATA_MODEL §20](DATA_MODEL.md).
+ADR-138 to ADR-143, all *Proposed*.
+
+### 16.1 Event catalogue
+
+One event per business transaction that changes a status (ADR-138); the event names the
+resulting fact and carries the resulting statuses of every row the transaction moved. Payload
+members: DATA_MODEL §20.4. Version 1 for all.
+
+| Event type | Written by (use case → transition) | Topic | Key |
+| --- | --- | --- | --- |
+| `policy.version_created` | `PUT` policy → new version | `agentpay.policies.v1` | spending policy ID |
+| `purchase_request.created` | Create purchase → `DENIED` / `PENDING_APPROVAL` / `APPROVED` (+ reservation `HELD`) | `agentpay.purchase-requests.v1` | purchase request ID |
+| `purchase_request.approved` | Approve → `PENDING_APPROVAL → APPROVED` | same | same |
+| `purchase_request.denied` | Deny; approve with revalidation deny; issue/re-issue or execute boundary B1/B2 → `DENIED`, hold `RELEASED` (+ grant `REVOKED`) | same | same |
+| `purchase_request.cancelled` | Revoke; issue/re-issue or execute boundary B4 → `CANCELLED`, hold `RELEASED`, grant `REVOKED` | same | same |
+| `purchase_request.expired` | Janitor; approve/deny, issue or revoke past the deadline → `EXPIRED`, hold `EXPIRED` (+ grant `EXPIRED`) | same | same |
+| `grant.issued` | Issue → `APPROVED → AUTHORIZED`, grant `ISSUED` | same | same |
+| `execution.requested` | Execute claim → `AUTHORIZED → EXECUTING`, grant `CLAIMED`, execution `PENDING` | `agentpay.executions.v1` | purchase request ID |
+| `execution.succeeded` | Worker TX-B or operator resolution → `SUCCEEDED`, hold `COMMITTED`, grant `CONSUMED` | same | same |
+| `execution.failed` | Worker TX-B or operator resolution → `FAILED`, hold `RELEASED`, grant `CONSUMED` | same | same |
+| `execution.reconciliation_required` | Worker TX-B at the bound with an uncertain outcome | same | same |
+
+No event: replays, conflicts, rejections, re-issue (no status change), dispatch bookkeeping
+(TX-A, TX-R), idempotency purge, identity use cases. DLQ topic: `agentpay.dlq.v1`.
+
+Envelope (JSON value; headers repeat the first four members plus `traceparent`):
+
+```json
+{
+  "event_id": "01941a2b-7c3d-7e4f-8a5b-6c7d8e9f0a1b",
+  "event_type": "execution.requested",
+  "schema_version": 1,
+  "tenant_id": "0194...",
+  "aggregate_type": "purchase_request",
+  "aggregate_id": "0194...",
+  "occurred_at": "2026-12-24T10:21:03.123456Z",
+  "correlation_id": "c0ffee-42",
+  "payload": {"agent_id": "0194...", "execution_id": "0194...", "grant_id": "0194...",
+              "merchant_id": "merchant-flipkart-demo", "amount_minor": 6499900, "currency": "INR"}
+}
+```
+
+Never in an event: grant tokens, any hash, idempotency keys, `purpose`, `description`, approval
+notes, human identities, simulator free text. Ordering is best effort per key (ADR-139); no
+consumer depends on it.
+
+### 16.2 Flow
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant UC as Use case (API, janitor, worker TX-B, operator CLI)
+  participant DB as PostgreSQL
+  participant P as Outbox publisher
+  participant RP as Redpanda
+  participant C as Consumer (execution-dispatch)
+  UC->>DB: BEGIN; business change; audit; INSERT outbox_events; COMMIT
+  loop every 0.5 s
+    P->>DB: P1: claim due rows FOR UPDATE SKIP LOCKED, attempt_count + 1, lease; COMMIT
+    P->>RP: P2: produce (key = aggregate_id), flush; no transaction open
+    P->>DB: P3: mark acked rows published / P4: back off failed rows; COMMIT
+  end
+  RP-->>C: deliver (at least once)
+  C->>DB: BEGIN; INSERT consumer_inbox ON CONFLICT DO NOTHING; effect; COMMIT
+  C->>RP: commit offset (after the DB commit)
+```
+
+### 16.3 Publisher (ADR-141)
+
+Claim, produce, mark are three steps with no transaction spanning the broker call; the lease
+(`next_attempt_at`) makes a claim survive a crash, and the 10 s delivery timeout is shorter than
+the 30 s lease, so a row is not re-claimed while its first delivery is pending. Broker down: rows
+back off, the loop backs off, the API and reservations keep working (A20), and
+`agentpay_outbox_unpublished_events` / `agentpay_outbox_oldest_unpublished_age_seconds` rise; the
+backlog drains in due order when the broker returns. The publisher never drops a row; the database
+refuses to delete an unpublished one. Crash table: DATA_MODEL §20.6.
+
+### 16.4 Consumer base, retry, DLQ, replay (ADR-142)
+
+Per message: strict decode → handled type? → inbox insert + effect in one transaction → offset
+commit. Invalid envelope or unknown version → DLQ at once. Handler failure → in-process retry with
+backoff, then DLQ. The source offset is committed only after the DLQ ack. `scripts/replay_dlq.py`
+lists (read-only) and replays DLQ records to their source topic with the same `event_id`, refusing
+records too old for the inbox to dedupe. Crash table: DATA_MODEL §20.7.
+
+### 16.5 Execution dispatch on the event path (M6-05, ADR-143)
+
+The `execution-worker` loop waits on the broker instead of sleeping: an `execution.requested`
+message is handled by inserting the inbox row and running TX-A for that execution in the same
+transaction; a poll timeout runs the M5 iteration unchanged. PostgreSQL (`execution_attempts`)
+stays the durable command (ADR-051). With the broker down the worker is exactly the M5 worker.
+
+---
+
+## 17. Rate limiting (M6)
+
+**Built in:** M6-06. ADR-145 (*Proposed*, needs the user: numbers and fail-closed set). Contract
+text: API_SPEC §18 (M6-01b).
+
+```mermaid
+sequenceDiagram
+  participant C as Caller
+  participant D as Auth dependency (apps/api)
+  participant RL as RateLimiter (infrastructure)
+  participant R as Redis
+  C->>D: request
+  D->>D: authenticate (its own transaction, committed)
+  D->>RL: check(class of the matched route, principal kind, principal id)
+  RL->>R: MULTI INCR key; EXPIRE key 120 NX; EXEC (timeout 0.2 s)
+  alt under the limit
+    D->>D: access checks, body validation, use case
+  else over the limit
+    D-->>C: 429 rate_limited, Retry-After = seconds to window end
+  else Redis unavailable
+    D-->>C: authority_grant: 503 rate_limit_unavailable, Retry-After: 1
+    D->>D: other classes: continue (fail open), counter + WARNING
+  end
+```
+
+| Class | Routes | Per principal per 60 s | Redis unavailable |
+| --- | --- | --- | --- |
+| `authority_grant` | approve; issue grant; execute; `POST /v1/agents`; `PATCH /v1/agents/{id}`; `POST /v1/tenants`; `PUT .../policies` | 60 | **fail closed** (`503`) |
+| `authority_removal` | deny; revoke grant; revoke agent; rotate credential | 60 | fail open |
+| `purchase_create` | `POST /v1/purchase-requests` | 60 | fail open |
+| `read` | every `GET /v1/...` | 600 | fail open |
+
+- Key: `agentpay:rl:v1:{class}:{agent|human}:{principal_id}:{window}`; agent ID or human principal
+  ID from the verified credential only (T-23). Nothing the client sends picks the bucket.
+- The check runs after authentication and before access checks, outside any transaction; a
+  `429` writes no audit row.
+- Backends: `redis` (Compose and hosted), `memory` (host-run local development), `disabled`
+  (tests by default; local benchmarks, recorded). Hosted refuses anything but `redis`.
+- Not limited: `/healthz`, `/readyz`, `/metrics`, the simulator, workers. Unauthenticated requests
+  are not limited in M6 (DATA_MODEL DM-25).
+
+---
+
+## 18. Recovery and reconciliation (M6)
+
+**Built in:** M6-00b, M6-14. ADR-144 (*Proposed*, needs the user), ADR-146.
+
+### 18.1 Resolving `RECONCILIATION_REQUIRED`
+
+```mermaid
+sequenceDiagram
+  participant O as Operator (scripts/agentpay_admin.py resolve-execution)
+  participant DB as PostgreSQL
+  participant MS as Merchant simulator
+  O->>DB: read execution (no lock); must be RECONCILIATION_REQUIRED
+  O->>MS: GET /v1/executions/{id} (no transaction open)
+  alt record SUCCEEDED or DECLINED, binding equal
+    Note over O: evidence = simulator_record
+  else no record or outcome null
+    alt --send-if-unknown
+      O->>MS: POST /v1/executions (same execution_id and binding; deduplicated)
+      Note over O: only SUCCEEDED or DECLINED counts: evidence = simulator_resend
+    else
+      Note over O: refuse, nothing changed (absence of a record never releases budget)
+    end
+  end
+  O->>DB: BEGIN; lock request, grant, execution (status RECONCILIATION_REQUIRED), reservation, bucket
+  O->>DB: SUCCEEDED → commit hold, grant CONSUMED; DECLINED → FAILED MERCHANT_DECLINED, release hold, grant CONSUMED
+  O->>DB: audit execution.reconciliation_resolved (operator); outbox execution.succeeded/failed (settled_by operator); COMMIT
+```
+
+The operator is the platform operator with shell access and the worker's simulator settings, as
+for the other CLI commands (ADR-064). The core API never calls the simulator, so there is no
+route. Alert: gauge `agentpay_executions_reconciliation_required` > 0 (M6-12).
+
+### 18.2 Reconciliation command
+
+`scripts/reconcile.py`: read-only; runs the invariant queries (a), (b), (c′), (d′), (e) and the
+reports (f) (executions needing attention) and (g) (outbox rows undelivered for more than 5 min);
+exit 0 clean, 1 invariant rows, 3 report rows only. The recovery drill (M6-09) records its output.
+The janitor runs the invariant queries every 15 min and exports
+`agentpay_reconciliation_discrepancies{check}` for the M6-12 alert.
+
+### 18.3 What each failure costs (summary; rows in FAILURE_MATRIX §9)
+
+| Component down | Business state | What stops | What keeps working |
+| --- | --- | --- | --- |
+| Redpanda | Safe (outbox in PostgreSQL) | Event delivery; backlog gauges rise | Every API call; execution dispatch (poll) |
+| Publisher | Safe | Event delivery | Everything else |
+| Execution worker | Safe (leases expire) | Dispatch and settlement | API, approvals, issue, claim (`202`) |
+| Redis | Safe (no business state) | `authority_grant` calls (`503`) | Purchases, reads, revocations (unlimited while down) |
+| Simulator | Safe (holds kept) | Settlement; refused connections end `FAILED MERCHANT_UNAVAILABLE` at the bound, ambiguous answers `RECONCILIATION_REQUIRED` | API |
+| PostgreSQL | Source of truth | Everything (fail closed) | Nothing that needs a decision |

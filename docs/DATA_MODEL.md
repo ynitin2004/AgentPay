@@ -29,12 +29,18 @@ execute / revoke transactions, the execution worker and its recovery per crash p
 text validator and the `grt_` rule. It follows ADR-113 to ADR-123 (the M5-01 contract) and
 ADR-124 to ADR-132. §19.17 supersedes §18.12 as the one global lock order.
 
+**M6 (task M6-01, 2026-12-24)** adds §20: `outbox_events`, `consumer_inbox`, the event payloads,
+the outbox write in every state-changing transaction, the publisher and consumer transactions,
+event-path dispatch, the operator resolution of `RECONCILIATION_REQUIRED`, retention, and
+reconciliation (g). It follows ADR-138 to ADR-148 (all *Proposed*). §20.12 extends §19.17.
+
 Contents: 1 Conventions · 2 Identity invariants · 3 Tables · 4 Privileges · 5 Agent credential
 hashing · 6 Human token verification · 7 Authentication-path writes · 8 State machines ·
 9 Transaction boundaries · 10 Lock order · 11 Audit and security-event catalogue ·
 12 Constraint-to-error mapping · 13 Settings · 14 Layer placement · 15 Open items ·
 16 M2: policies, purchase requests, idempotency · 17 M3: budget buckets and reservations ·
-18 M4: approvals and request expiry · 19 M5: grants, execution, simulator store
+18 M4: approvals and request expiry · 19 M5: grants, execution, simulator store ·
+20 M6: outbox, inbox, events, recovery
 
 ---
 
@@ -3835,8 +3841,530 @@ Values are recorded as ADR-130 so they are not re-argued; none is a performance 
 | # | Item | Handling |
 | --- | --- | --- |
 | DM-16 | EX-6 and GR-6 are cross-table | Same-transaction writes; reconciliation (e) after every M5 test |
-| DM-17 | `RECONCILIATION_REQUIRED` has no exit; its hold stays `HELD` indefinitely | M6 recovery (OQ-M5-8): reads the simulator record, then settles through a new trigger body |
+| DM-17 | `RECONCILIATION_REQUIRED` has no exit; its hold stays `HELD` indefinitely | M6 recovery (OQ-M5-8): reads the simulator record, then settles through a new trigger body. **Designed in §20.9 (ADR-144, Proposed)** |
 | DM-18 | A `REQUIRE_HUMAN_APPROVAL` request whose approval was recorded `AUTHORIZE`-covered (A14) is treated as covered at the boundaries by its `APPROVED` approval row | Intended (ADR-117); no extra column |
 | DM-19 | The finalize scan and TX-A use the worker's clock; a worker whose clock runs fast expires leases early | Only costs an extra attempt (the simulator dedupes); hosts run NTP, as §17.10 |
 | DM-20 | The scope backfill (ADR-133) widens live credentials without retiring their secrets and without audit rows, so a credential leaked before M5 gains grant use for its agent's approved requests; and the downgrade refuses once any credential was backfilled | Accepted by the user (ADR-133). Mitigation available: rotate any credential suspected of exposure; the migration's printed count is the deploy record. Downgrade path is a restore |
-| DM-21 | `401`/`403` are ambiguous (ADR-135), so a wrong `SIMULATOR_SERVICE_TOKEN` drives every dispatched execution to `RECONCILIATION_REQUIRED`, which has no exit in M5 (DM-17) | ERROR log `execution.simulator_auth_rejected` on the first answer; M5-10's `make demo` exercises the real token; M6 recovery resolves the rows from the simulator record |
+| DM-21 | `401`/`403` are ambiguous (ADR-135), so a wrong `SIMULATOR_SERVICE_TOKEN` drives every dispatched execution to `RECONCILIATION_REQUIRED`, which has no exit in M5 (DM-17) | ERROR log `execution.simulator_auth_rejected` on the first answer; M5-10's `make demo` exercises the real token; M6 recovery resolves the rows from the simulator record (§20.9, ADR-144) once the token is fixed |
+
+## 20. M6: outbox, inbox, events, recovery (M6-01)
+
+Sources: plan §2 A18, A20, A21, A25; §4 (worker roles, event path); §6 "Transactional outbox and
+inbox"; §10 failure list; §11 metrics; ADR-005, 012, 033, 034, 038, 051, 052, 119; this section's
+decisions are ADR-138 to ADR-148 (*Proposed*; ADR-144 and ADR-145 need the user). Skill applied:
+`supabase-postgres-best-practices` (explicit constraint names; one partial index per hot predicate,
+with `INCLUDE` for the metric query; `SKIP LOCKED` work queue; short transactions with no network
+call; least-privilege column grants; no FK index where the parent is never deleted, stated).
+
+### 20.1 Conventions added in M6
+
+| Item | Rule | Source |
+| --- | --- | --- |
+| Outbox write | Every transaction in §20.5's table inserts exactly one `outbox_events` row, through the same Unit of Work as its audit rows, after them and before the stored-response update and `COMMIT`. A transaction that commits no status change writes none | ADR-138 |
+| No broker call in a transaction | The publisher and every consumer call the broker only with no transaction open and no connection checked out (AGENTS.md); the rate limiter calls Redis only outside a transaction | ADR-031, ADR-141, ADR-145 |
+| Event time | `occurred_at` = `outbox_events.created_at` = the use case's `now` (the same value its audit rows carry) | ADR-138 |
+| Event ID | UUIDv7 from `IdGenerator`, generated before `BEGIN` with the other IDs | ADR-062 |
+| Platform-level rows | `outbox_events` reads by the publisher and the purge, and every `consumer_inbox` statement, are cross-tenant by design (worker jobs, like the expiry janitor); no API path reads either table | ARCHITECTURE §4 review rule |
+| Lock timeout | `SET LOCAL lock_timeout = '2s'` in every M6 transaction (code constant), as §19.1 | ADR-087 |
+
+### 20.2 Invariants and what enforces them
+
+| ID | Invariant | Database | Application |
+| --- | --- | --- | --- |
+| OB-1 (INV-9) | A state change commits if and only if its event row commits | Same transaction | §20.5 |
+| OB-2 | An unpublished event is never deleted, and a published one never changes | Trigger `outbox_events_forbid_rewrite` (§20.3); no `TRUNCATE` for the app role (ADR-054) | Purge selects `published_at IS NOT NULL` only |
+| OB-3 | An event row is born unpublished, undispatched, and its content never changes | Same trigger; column grants | §20.6 |
+| OB-4 | No secret-shaped text and no float leave in an event | `outbox_events_payload_valid` (`agp_`/`grt_`, object, size); `outbox_events_correlation_id_format` | `agentpay.events` builders (allow-listed keys per type, integers only for amounts) |
+| OB-5 | Event type, aggregate type and topic agree with the catalogue | `outbox_events_type_valid`, `outbox_events_topic_matches_type` | `agentpay.events.catalogue` |
+| IN-1 (INV-9) | A consumer applies a given `event_id` at most once | `consumer_inbox_pkey (consumer_name, event_id)` | Inbox insert and effect in one transaction (§20.7) |
+| RS-1 | A `RECONCILIATION_REQUIRED` execution moves only to `SUCCEEDED` or `FAILED MERCHANT_DECLINED`, once, without new dispatch state | Trigger `execution_attempts_forbid_reopen` (new body, §20.3 step 3); `execution_attempts_unavailable_is_certain` | §20.9 evidence rules (ADR-144) |
+
+### 20.3 Tables and changes to existing tables
+
+One Alembic revision (`*_m6_outbox_inbox.py`), `down_revision = "3ce4f2d51d45"`, owned by M6-02a
+(ADR-147). Statement order in `upgrade()`:
+
+1. `CREATE TABLE outbox_events`, its partial index, `forbid_outbox_rewrite()` and its trigger.
+2. `CREATE TABLE consumer_inbox`.
+3. `forbid_execution_reopen()` body replaced (`CREATE OR REPLACE`; trigger unchanged).
+4. `CREATE INDEX execution_attempts_reconciliation_idx`.
+5. Privileges (§20.10), `REVOKE EXECUTE ... FROM PUBLIC` on the new function.
+
+`downgrade()` first **stops** (raises, nothing changed) when any `outbox_events` row has
+`published_at IS NULL` (dropping the table would lose an undelivered event), or any
+`audit_events` row has action `execution.reconciliation_resolved` (that execution left
+`RECONCILIATION_REQUIRED` by an exit the M5 schema and code treat as impossible); otherwise it
+reverses 5 → 1, restoring the M5
+function body exactly as `3ce4f2d51d45` wrote it. `KNOWN_SCHEMA_REVISIONS` gains the revision.
+Indexes are built non-concurrently inside the migration transaction (DM-15).
+
+#### `outbox_events` (new)
+
+Plan §6 columns with changes (ADR-140): `last_error` becomes the fixed `last_error_code` (broker
+error text is never stored); `topic`, `correlation_id`, `trace_context` and `next_attempt_at` are
+added; `published_at`, `attempt_count` as plan; `created_at` is the event's `occurred_at`.
+
+```sql
+CREATE TABLE agentpay.outbox_events (
+  event_id         uuid        NOT NULL,   -- UUIDv7; the envelope's event_id
+  tenant_id        uuid        NOT NULL,
+  aggregate_type   text        NOT NULL,
+  aggregate_id     uuid        NOT NULL,   -- the Kafka key
+  event_type       text        NOT NULL,
+  schema_version   smallint    NOT NULL,
+  topic            text        NOT NULL,
+  correlation_id   text        NOT NULL,
+  trace_context    text        NULL,       -- W3C traceparent; NULL until M6-07 wires OTel
+  payload          jsonb       NOT NULL,
+  created_at       timestamptz NOT NULL,   -- = occurred_at
+  next_attempt_at  timestamptz NOT NULL,   -- due instant; the claim lease while claimed (§20.6)
+  attempt_count    integer     NOT NULL,   -- claims so far
+  last_error_code  text        NULL,
+  published_at     timestamptz NULL,       -- set once, after a broker ack
+  CONSTRAINT outbox_events_pkey PRIMARY KEY (event_id),
+  CONSTRAINT outbox_events_tenant_fkey FOREIGN KEY (tenant_id)
+      REFERENCES agentpay.tenants (id) ON DELETE RESTRICT,
+  CONSTRAINT outbox_events_type_valid CHECK (event_type IN (
+      'policy.version_created',
+      'purchase_request.created', 'purchase_request.approved', 'purchase_request.denied',
+      'purchase_request.cancelled', 'purchase_request.expired', 'grant.issued',
+      'execution.requested', 'execution.succeeded', 'execution.failed',
+      'execution.reconciliation_required')),
+  CONSTRAINT outbox_events_topic_matches_type CHECK (
+      CASE WHEN event_type = 'policy.version_created'
+             THEN topic = 'agentpay.policies.v1' AND aggregate_type = 'spending_policy'
+           WHEN event_type LIKE 'execution.%'
+             THEN topic = 'agentpay.executions.v1' AND aggregate_type = 'purchase_request'
+           ELSE topic = 'agentpay.purchase-requests.v1' AND aggregate_type = 'purchase_request' END),
+  CONSTRAINT outbox_events_schema_version_positive CHECK (schema_version >= 1),
+  CONSTRAINT outbox_events_correlation_id_format CHECK (
+      correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$'
+      AND correlation_id !~* 'agp_' AND correlation_id !~* 'grt_'),          -- ADR-069, ADR-120
+  CONSTRAINT outbox_events_trace_context_format CHECK (
+      trace_context ~ '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'),          -- NULL passes
+  CONSTRAINT outbox_events_payload_valid CHECK (
+      jsonb_typeof(payload) = 'object'
+      AND octet_length(payload::text) <= 16384
+      AND payload::text !~* 'agp_' AND payload::text !~* 'grt_'),            -- OB-4 backstop
+  CONSTRAINT outbox_events_attempt_count_nonnegative CHECK (attempt_count >= 0),
+  CONSTRAINT outbox_events_last_error_code_valid CHECK (last_error_code IN (
+      'BROKER_UNAVAILABLE', 'DELIVERY_TIMEOUT', 'DELIVERY_REJECTED')),        -- NULL passes
+  CONSTRAINT outbox_events_timestamps CHECK (
+      isfinite(created_at) AND isfinite(next_attempt_at)
+      AND (published_at IS NULL OR published_at >= created_at))
+);
+-- Claim queue and backlog metrics (§20.6): due unpublished rows in due order; created_at is
+-- included so the oldest-age metric is an index-only scan. Small unless the broker is down.
+CREATE INDEX outbox_events_unpublished_idx
+  ON agentpay.outbox_events (next_attempt_at, event_id) INCLUDE (created_at)
+  WHERE published_at IS NULL;
+```
+
+No index for `outbox_events_tenant_fkey`: tenants are never deleted (§3 precedent). The purge
+walks the primary key (UUIDv7, so oldest first) with `published_at <= :cutoff`; no
+`published_at` index (one more index write on every mark, for a job that runs every five
+minutes). `payload::text` in the `CHECK` is the canonical `jsonb` text, so the `agp_`/`grt_` test
+sees every key and string value.
+
+**Trigger** `outbox_events_forbid_rewrite BEFORE INSERT OR UPDATE OR DELETE`, function
+`agentpay.forbid_outbox_rewrite()` (`SECURITY INVOKER`, binds every role including the owner,
+raises `check_violation` with a named `CONSTRAINT`):
+
+```sql
+CREATE FUNCTION agentpay.forbid_outbox_rewrite() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.published_at IS NOT NULL OR NEW.attempt_count <> 0 OR NEW.last_error_code IS NOT NULL
+       OR NEW.next_attempt_at <> NEW.created_at THEN
+      RAISE EXCEPTION 'outbox event % must be created unpublished and unclaimed', NEW.event_id
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'outbox_events_created_unpublished';
+    END IF;
+    RETURN NEW;
+  ELSIF TG_OP = 'DELETE' THEN
+    IF OLD.published_at IS NULL THEN
+      RAISE EXCEPTION 'outbox event % is unpublished', OLD.event_id
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'outbox_events_unpublished_kept';
+    END IF;
+    RETURN OLD;
+  ELSIF OLD.published_at IS NOT NULL THEN
+    RAISE EXCEPTION 'outbox event % is published', OLD.event_id
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'outbox_events_published_final';
+  ELSIF (NEW.event_id, NEW.tenant_id, NEW.aggregate_type, NEW.aggregate_id, NEW.event_type,
+         NEW.schema_version, NEW.topic, NEW.correlation_id, NEW.trace_context, NEW.payload,
+         NEW.created_at)
+        IS DISTINCT FROM
+        (OLD.event_id, OLD.tenant_id, OLD.aggregate_type, OLD.aggregate_id, OLD.event_type,
+         OLD.schema_version, OLD.topic, OLD.correlation_id, OLD.trace_context, OLD.payload,
+         OLD.created_at)
+        OR NEW.attempt_count NOT IN (OLD.attempt_count, OLD.attempt_count + 1) THEN
+    RAISE EXCEPTION 'outbox event % content or claim count cannot change that way', OLD.event_id
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'outbox_events_content_immutable';
+  END IF;
+  RETURN NEW;
+END $$;
+```
+
+Not covered (accepted, ADR-097 precedent): the owner can drop the trigger or `TRUNCATE`.
+
+#### `consumer_inbox` (new)
+
+```sql
+CREATE TABLE agentpay.consumer_inbox (
+  consumer_name  text        NOT NULL,
+  event_id       uuid        NOT NULL,
+  event_type     text        NOT NULL,
+  processed_at   timestamptz NOT NULL,
+  CONSTRAINT consumer_inbox_pkey PRIMARY KEY (consumer_name, event_id),            -- IN-1
+  CONSTRAINT consumer_inbox_consumer_name_format CHECK (consumer_name ~ '^[a-z][a-z0-9-]{0,62}$'),
+  CONSTRAINT consumer_inbox_event_type_format CHECK (event_type ~ '^[a-z_]{1,64}\.[a-z_]{1,64}$'),
+  CONSTRAINT consumer_inbox_processed_finite CHECK (isfinite(processed_at))
+);
+```
+
+Format checks, not a catalogue: a consumer only records the types it handles, and integration
+tests need a test consumer name. No `tenant_id` (platform-level dedupe; the event's tenant is in
+the outbox and the broker), no FK to `outbox_events` (published rows are purged after 7 days,
+inbox rows after 30). The purge walks the primary key; no other index.
+
+#### `execution_attempts` (trigger body and one index; ADR-144)
+
+```sql
+CREATE OR REPLACE FUNCTION agentpay.forbid_execution_reopen() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    -- unchanged from §19.4
+  ELSIF OLD.status = 'RECONCILIATION_REQUIRED' THEN
+    -- The one exit (M6-00b): settled from the simulator's record, nothing else changes.
+    IF NEW.status NOT IN ('SUCCEEDED', 'FAILED')
+       OR NEW.attempt_count <> OLD.attempt_count OR NEW.next_attempt_at <> OLD.next_attempt_at
+       OR NEW.lease_expires_at IS NOT NULL OR NOT NEW.outcome_uncertain
+       OR NEW.last_error_code IS DISTINCT FROM OLD.last_error_code THEN
+      RAISE EXCEPTION 'execution % is %', OLD.id, OLD.status
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'execution_attempts_terminal';
+    END IF;
+  ELSIF OLD.status <> 'PENDING' THEN
+    -- SUCCEEDED, FAILED: unchanged from §19.4 (execution_attempts_terminal)
+  ELSIF ... -- the dispatch_monotonic branch, unchanged
+  END IF;
+  RETURN NEW;
+END $$;
+
+-- The reconciliation gauge (§20.9) and report (f): rows awaiting an operator.
+CREATE INDEX execution_attempts_reconciliation_idx
+  ON agentpay.execution_attempts (id) WHERE status = 'RECONCILIATION_REQUIRED';
+```
+
+Every update of a `RECONCILIATION_REQUIRED` row that is not the resolution keeps the M5
+constraint name `execution_attempts_terminal`, so the M5 trigger cases (`status = 'PENDING'`,
+`status = status`, `attempt_count + 1`, `updated_at` or `next_attempt_at` writes) still refuse by
+that name. `FAILED` from there can only carry `MERCHANT_DECLINED`: `MERCHANT_UNAVAILABLE` with
+`outcome_uncertain` is refused by `execution_attempts_unavailable_is_certain`. The shape `CHECK`s
+(`execution_attempts_result_iff`, `_completed_iff`, `_failure_code_iff`) apply as for TX-B.
+
+### 20.4 Event payloads (version 1; `agentpay.events`)
+
+Envelope: ADR-138 (2). Every payload has `agent_id`. Status values are the stored ones; IDs are
+lower-case hyphenated UUID strings; instants use the envelope format; `null` where stated.
+
+| Event type | Aggregate | Payload members (besides `agent_id`) |
+| --- | --- | --- |
+| `policy.version_created` | `spending_policy` (policy ID) | `policy_id`, `policy_version_id`, `version`, `effective_at` |
+| `purchase_request.created` | `purchase_request` | `merchant_id`, `amount_minor`, `currency`, `decision`, `reason_codes`, `policy_version_id` (null for `POLICY_NOT_CONFIGURED`), `status`, `expires_at` (null for `DENY`), `reservation` (`{reservation_id, status: "HELD", budget_period}` or null) |
+| `purchase_request.approved` | `purchase_request` | `approval_id`, `from_status` (`PENDING_APPROVAL`), `status` (`APPROVED`), `revalidation_decision`, `revalidation_policy_version_id` |
+| `purchase_request.denied` | `purchase_request` | `from_status`, `status` (`DENIED`), `source` (`approval_deny` \| `approval_revalidation` \| `issue_revalidation` \| `execute_revalidation`), `approval_id` (or null), `reason_codes` (`[]` for a deny action), `policy_version_id` (or null), `reservation_id`, `reservation_status` (`RELEASED`), `grant_id`, `grant_status` (`REVOKED`; both null when no grant existed) |
+| `purchase_request.cancelled` | `purchase_request` | `from_status`, `status` (`CANCELLED`), `source` (`grant_revoke` \| `issue_approval_required` \| `execute_approval_required`), `revoked_by` (`agent` \| `human`, `grant_revoke` only, else null), `grant_id`, `grant_status` (`REVOKED`, or both null), `reservation_id`, `reservation_status` (`RELEASED`) |
+| `purchase_request.expired` | `purchase_request` | `from_status`, `status` (`EXPIRED`), `source` (the `ExpirySource` values: `janitor` \| `approval_call` \| `issue_call` \| `revoke_call`), `reservation_id`, `reservation_status` (`EXPIRED`, or the found status for a pre-M4 row; both null for an M2-era request), `grant_id`, `grant_status` (`EXPIRED`, or both null) |
+| `grant.issued` | `purchase_request` | `grant_id`, `from_status` (`APPROVED`), `status` (`AUTHORIZED`), `expires_at`, `merchant_id`, `amount_minor`, `currency` |
+| `execution.requested` | `purchase_request` | `execution_id`, `grant_id`, `merchant_id`, `amount_minor`, `currency` |
+| `execution.succeeded` | `purchase_request` | `execution_id`, `grant_id`, `attempt_count`, `simulator_reference`, `reservation_id`, `reservation_status` (`COMMITTED`), `settled_by` (`worker` \| `operator`) |
+| `execution.failed` | `purchase_request` | `execution_id`, `grant_id`, `attempt_count`, `failure_code`, `reservation_id`, `reservation_status` (`RELEASED`), `settled_by` |
+| `execution.reconciliation_required` | `purchase_request` | `execution_id`, `grant_id`, `attempt_count`, `last_error_code` |
+
+Builders refuse any member not listed for the type, any `float`, and any string containing
+`agp_`/`grt_` (ADR-090 folding), raising before the insert; the database `CHECK` is the backstop
+(a bug, mapped to `500`). Decoding (`agentpay.events.envelope.decode`) is strict: UTF-8 JSON
+object, `json.loads` with `parse_float`/`parse_constant` raising and duplicate keys refused,
+exactly the nine envelope members, known `event_type`; anything else raises `InvalidEnvelope`.
+
+### 20.5 Outbox writes per use case (M6-02)
+
+Inserted by `application/outbox.py` `record_event(uow, event)` (the builder output plus
+`event_id`, `correlation_id`, `trace_context`, `created_at = next_attempt_at = now`,
+`attempt_count = 0`). The step column names where the insert goes, beside the audit row.
+
+| Use case (file) | Outcome that writes | Event | Step |
+| --- | --- | --- | --- |
+| `PUT` policy (`create_policy_version.py`) | New version (not the identical-document `200`) | `policy.version_created` | with `policy.version_created` audit (§16.9) |
+| Create purchase (`create_purchase_request.py`) | First use of the key, any decision | `purchase_request.created` | before the stored response (§16.8, §17.5) |
+| Approve (`approval_transaction.py`) | `APPROVED` | `purchase_request.approved` | with the approval audit (§18.8) |
+| Approve | Revalidation `DENIED` | `purchase_request.denied` (`approval_revalidation`) | same |
+| Deny | `DENIED` | `purchase_request.denied` (`approval_deny`) | same |
+| Approve, deny, issue past the deadline; janitor; late revoke (`expire_purchase_request.py`) | `EXPIRED` | `purchase_request.expired` (its `source`) | E4 (§18.9, §19.12) |
+| Issue (`issue_grant.py`) | `AUTHORIZED` (8a) | `grant.issued` | step 8a |
+| Issue / re-issue boundary, execute boundary (`boundary_reevaluation.py`) | B1/B2 `DENIED`, B4 `CANCELLED` | `purchase_request.denied` / `.cancelled` (`issue_*`, `execute_*`) | step 7 (§19.9.1), step 9 (§19.9.2) |
+| Execute claim (`execute_grant.py`) | `EXECUTING` (step 10) | `execution.requested` | step 10 |
+| Revoke (`revoke_grant.py`) | `CANCELLED` (step 5) | `purchase_request.cancelled` (`grant_revoke`) | step 5 |
+| Worker TX-B (`dispatch_executions.py`) | `SUCCEEDED`, `FAILED`, `RECONCILIATION_REQUIRED` | `execution.*` (`settled_by: worker`) | step 4 (§19.10) |
+| Resolve (`resolve_execution.py`) | `SUCCEEDED`, `FAILED` | `execution.succeeded` / `.failed` (`settled_by: operator`) | §20.9 step 7 |
+
+Never: replays, conflicts, rejections, re-issue, TX-A, TX-R, idempotency purge, identity use cases.
+The insert is a fresh row (no lock wait), so lock order is unchanged; a failed insert rolls back
+the whole business transaction (OB-1, F-97).
+
+### 20.6 Publisher transactions (M6-03; ADR-141)
+
+Process `python -m apps.worker publisher`, as `agentpay_app`. Loop: P1; if rows were claimed, P2
+then P3/P4 and loop at once; if none, wait `OUTBOX_POLL_INTERVAL_SECONDS`. After a batch with any
+failure, wait `uniform(0, min(60, 2^(k−1)))` s, `k` = consecutive failed batches, before the next
+P1. Every 5 s it refreshes the backlog gauges (one statement, index-only).
+
+**P1 claim** (one statement, its own transaction; locks only outbox rows):
+
+```sql
+UPDATE agentpay.outbox_events o
+   SET attempt_count = o.attempt_count + 1,
+       next_attempt_at = :now + make_interval(secs => :lease)
+ WHERE o.event_id IN (SELECT event_id FROM agentpay.outbox_events
+                       WHERE published_at IS NULL AND next_attempt_at <= :now
+                       ORDER BY next_attempt_at, event_id
+                       LIMIT 100
+                       FOR UPDATE SKIP LOCKED)
+RETURNING o.event_id, o.tenant_id, o.aggregate_type, o.aggregate_id, o.event_type,
+          o.schema_version, o.topic, o.correlation_id, o.trace_context, o.payload,
+          o.created_at, o.attempt_count;
+```
+
+`COMMIT`. The publisher sorts the returned rows by `(created_at, event_id)` before producing.
+
+**P2 produce** (no transaction, no connection): encode each envelope (`agentpay.events`), produce
+to `topic` with key `str(aggregate_id)` and the ADR-138 headers, then `flush(timeout = 12 s)`.
+Producer: `enable.idempotence=true`, `acks=all`, `message.timeout.ms=10000`, `linger.ms=5`,
+`partitioner=murmur2_random`. Each delivery report is an ack or an error code.
+
+**P3 mark published** (one statement): `UPDATE agentpay.outbox_events SET published_at =
+GREATEST(created_at, :now), last_error_code = NULL WHERE event_id = ANY(:acked) AND published_at
+IS NULL`. Not fenced on `attempt_count`: any ack proves a copy is on the broker, whoever claimed.
+
+**P4 schedule retry** (one statement, same transaction as P3 when both apply):
+
+```sql
+UPDATE agentpay.outbox_events o
+   SET next_attempt_at = :now + make_interval(secs => f.delay), last_error_code = f.code
+  FROM unnest(:ids::uuid[], :counts::int[], :delays::float8[], :codes::text[])
+       AS f(event_id, attempt_count, delay, code)
+ WHERE o.event_id = f.event_id AND o.attempt_count = f.attempt_count AND o.published_at IS NULL;
+```
+
+`delay = uniform(0, min(60, 2^(attempt_count−1)))`. Codes: librdkafka `_TRANSPORT`,
+`_ALL_BROKERS_DOWN`, `_RESOLVE` → `BROKER_UNAVAILABLE`; `_MSG_TIMED_OUT` → `DELIVERY_TIMEOUT`; any
+other error → `DELIVERY_REJECTED` (ERROR log with event ID and the librdkafka code name only).
+
+| # | Crash or failure point | Durable state | Recovery | Result |
+| --- | --- | --- | --- | --- |
+| P-1 | Before P1 commits | Rows unclaimed | Next P1 | Same as no crash |
+| P-2 | After P1, before produce | Rows claimed, `next_attempt_at` = lease deadline | Due again when the lease expires; re-claimed with `attempt_count + 1` | Delay ≤ lease; no duplicate |
+| P-3 | During produce or flush (no ack yet) | As P-2; broker may hold some messages | As P-2 | Possible duplicate (same `event_id`) |
+| P-4 | After the ack, before P3 commits (F-04) | As P-2; broker holds the messages | As P-2 | Duplicate delivered; consumers dedupe |
+| P-5 | Broker down or timing out | Rows claimed | P4 backoff; loop backoff; gauges rise | Drains in due order once the broker returns (F-03) |
+| P-6 | PostgreSQL down | Whatever committed | Loop logs and waits one interval | No loss |
+| P-7 | Two publishers | Disjoint claims (`SKIP LOCKED`); a row is re-claimed only after its lease | — | Duplicates only after P-2…P-4 |
+
+### 20.7 Consumer transaction (M6-04; ADR-142)
+
+`application/consume_event.py` `process(envelope, consumer_name, handler, store)`: one
+transaction, `INSERT INTO agentpay.consumer_inbox (consumer_name, event_id, event_type,
+processed_at) VALUES (...) ON CONFLICT ON CONSTRAINT consumer_inbox_pkey DO NOTHING RETURNING
+event_id`; no row → rollback, `DUPLICATE`; a row → `handler.apply(envelope, tx)` → `COMMIT` →
+`PROCESSED`. The handler's effect uses the same transaction and takes its locks after the inbox
+row (§20.12). The broker offset is committed by the consumer base after this returns (or after a
+DLQ ack), synchronously, never before.
+
+| # | Crash or failure point | Durable state | Recovery | Result |
+| --- | --- | --- | --- | --- |
+| C-a | Before the DB commit (F-23) | Nothing | Redelivered (offset not committed) | Processed once |
+| C-b | After the DB commit, before the offset commit (F-05) | Inbox row + effect | Redelivered; inbox conflict → `DUPLICATE`; offset committed | Effect once |
+| C-c | Handler error (transient) | Nothing | In-process retries; after `CONSUMER_MAX_ATTEMPTS`, DLQ then offset commit | DLQ record; replayable |
+| C-d | Envelope invalid or unsupported version | Nothing | DLQ at once, then offset commit | DLQ record |
+| C-e | DLQ produce fails | Nothing | No offset commit; retry the DLQ produce with backoff | Never dropped |
+
+### 20.8 Event-path dispatch (M6-05; ADR-143)
+
+Consumer `execution-dispatch`, group `agentpay.execution-dispatch`, topic
+`agentpay.executions.v1`, handles `execution.requested` v1 only (the other `execution.*` types are
+`ignored`). Its effect is TX-A for the event's `execution_id`, in the inbox transaction:
+
+```sql
+UPDATE agentpay.execution_attempts e
+   SET attempt_count = e.attempt_count + 1, lease_expires_at = :now + :lease,
+       next_attempt_at = :now + :lease,
+       outcome_uncertain = e.outcome_uncertain OR e.lease_expires_at IS NOT NULL,
+       last_error_code = CASE WHEN e.lease_expires_at IS NOT NULL THEN 'LEASE_EXPIRED'
+                              ELSE e.last_error_code END,
+       updated_at = GREATEST(e.updated_at, :now)
+ WHERE e.id = (SELECT id FROM agentpay.execution_attempts
+                WHERE id = :execution_id AND tenant_id = :tenant_id
+                  AND status = 'PENDING' AND next_attempt_at <= :now AND attempt_count < :max
+                FOR UPDATE SKIP LOCKED)
+RETURNING ...;   -- the §19.10 TX-A columns
+```
+
+0 rows (already dispatched, settled, leased by another worker, or not yet due) → the inbox row
+still commits; nothing else. 1 row → `COMMIT`, offset commit, then the simulator call and TX-R /
+TX-B of §19.10, unchanged. The loop: `poll(timeout = EXECUTION_POLL_INTERVAL_SECONDS)`; a message
+→ the above; no message → one M5 iteration (finalize scan, queue-head TX-A, call, settle). So with
+the broker down the worker behaves exactly as in M5. Crash after the inbox commit and before the
+call → W2 (lease expiry, poll re-dispatch); the redelivered event is a `DUPLICATE`.
+
+### 20.9 Resolving `RECONCILIATION_REQUIRED` (M6-00b; ADR-144, Proposed)
+
+`application/resolve_execution.py`, run by `scripts/agentpay_admin.py resolve-execution
+EXECUTION_ID [--send-if-unknown]` as `agentpay_app`, with `SIMULATOR_BASE_URL`,
+`SIMULATOR_SERVICE_TOKEN`, `SIMULATOR_TIMEOUT_SECONDS`.
+
+| Step | Action | Outcome |
+| --- | --- | --- |
+| 1 | Unlocked read by primary key (platform operator; cross-tenant by design): `tenant_id`, `purchase_request_id`, `grant_id`, binding, `status` | No row → exit 1 `refused: no such execution`. Status `SUCCEEDED`/`FAILED` → exit 0 `unchanged` (already settled). `PENDING` → exit 1 `refused: still being dispatched` |
+| 2 | No transaction open: simulator `GET /v1/executions/{id}` (service token) | `200` with `outcome` `SUCCEEDED`/`DECLINED` and equal binding → evidence `simulator_record`, go to 4 |
+| 3 | `404`, or `200` with `outcome: null`: without `--send-if-unknown` → exit 1 `refused: the simulator has no outcome`. With it: one `POST /v1/executions` (same ID and binding), classified by §19.10.1 | `SUCCEEDED` or `DECLINED` → evidence `simulator_resend`, go to 4. Any other answer → exit 1, nothing changed |
+| — | Binding differs in the record or the answer; `401`/`403`; transport error; schema failure | exit 1, nothing changed, ERROR log (IDs only, never the token) |
+| 4 | `BEGIN; SET LOCAL lock_timeout = '2s'`; request `FOR UPDATE` (`tenant_id`, `id`) | Not `EXECUTING` → `InvariantViolationError`, exit 1 |
+| 5 | Grant `FOR UPDATE` | Not `CLAIMED` → `InvariantViolationError`, exit 1 |
+| 6 | `UPDATE execution_attempts SET status = :to, failure_code, simulator_reference, result_recorded_at, completed_at = :now, updated_at = GREATEST(updated_at, :now) WHERE tenant_id = :t AND id = :e AND status = 'RECONCILIATION_REQUIRED'` | 0 rows → rollback, exit 0 `unchanged` (another resolver won) |
+| 7 | `SUCCEEDED`: request `→ SUCCEEDED`, grant `→ CONSUMED`, `commit_reservation` (must be `TRANSITIONED`). `DECLINED`: request `→ FAILED`, grant `→ CONSUMED`, `release_reservation` (`TRANSITIONED`), `failure_code = 'MERCHANT_DECLINED'`. Audit `execution.reconciliation_resolved` (actor `operator`, no actor ID; resource the purchase request; metadata ADR-144 (3)); outbox `execution.succeeded` / `.failed` with `settled_by: operator` | Each 1-row conditional update; else `InvariantViolationError` |
+| 8 | `COMMIT`; print `resolved: <outcome> execution <id>`; exit 0 | |
+
+Lock order = TX-B (§20.12). Crash between step 2/3 and step 8 → nothing in the core changed; the
+simulator record (if step 3 sent) is now definitive, so a re-run takes step 2's path. Two
+resolvers: the second blocks at step 4, then step 6 matches 0 rows. Repository methods needed
+(added by M6-02c): `ExecutionAttemptRepository.get_for_operator(execution_id)` and
+`.resolve_reconciliation(...)`. Gauge: the execution worker sets
+`agentpay_executions_reconciliation_required` from `SELECT count(*) FROM
+agentpay.execution_attempts WHERE status = 'RECONCILIATION_REQUIRED'` (over the §20.3 partial
+index) at most every 30 s.
+
+### 20.10 Privileges and retention
+
+```sql
+REVOKE UPDATE ON agentpay.outbox_events, agentpay.consumer_inbox FROM agentpay_app;
+GRANT  UPDATE (attempt_count, next_attempt_at, last_error_code, published_at)
+       ON agentpay.outbox_events TO agentpay_app;
+```
+
+| Table | SELECT | INSERT | UPDATE | DELETE |
+| --- | --- | --- | --- | --- |
+| `outbox_events` | yes | yes | the four columns above | yes (published rows only, by the trigger) |
+| `consumer_inbox` | yes | yes | no | yes |
+| Every other table | unchanged | | | |
+
+**Retention** (janitor, as `agentpay_app`, each batch its own transaction, ADR-087 pattern):
+
+```sql
+DELETE FROM agentpay.outbox_events WHERE event_id IN (
+  SELECT event_id FROM agentpay.outbox_events
+   WHERE published_at IS NOT NULL AND published_at <= :now - make_interval(days => :outbox_days)
+   ORDER BY event_id LIMIT 500 FOR UPDATE SKIP LOCKED);
+DELETE FROM agentpay.consumer_inbox WHERE (consumer_name, event_id) IN (
+  SELECT consumer_name, event_id FROM agentpay.consumer_inbox
+   WHERE processed_at <= :now - make_interval(days => :inbox_days)
+   ORDER BY consumer_name, event_id LIMIT 500 FOR UPDATE SKIP LOCKED);
+```
+
+Repeated until a batch deletes fewer than 500, or the stop check fires. A crash mid-pass loses
+nothing (each batch commits alone; the next pass continues).
+
+### 20.11 Reconciliation (g) and the operator command (ADR-146)
+
+```sql
+-- (g) Outbox work not delivered in time (report, not an invariant): unpublished for longer
+--     than :stale. Normally empty; non-empty while the broker is down.
+SELECT tenant_id, event_id, event_type, created_at, attempt_count, last_error_code
+  FROM agentpay.outbox_events
+ WHERE published_at IS NULL AND created_at < :now - :stale;
+```
+
+Module function `undelivered_events(now=, stale=)` in `infrastructure/db/reconciliation.py`.
+`scripts/reconcile.py` and the janitor's periodic check run (a), (b), (c′), (d′), (e) (invariants),
+(f) and (g) (reports); exit codes and the gauge as ADR-146. The recovery drill (M6-09) passes when
+all seven are empty after the system settles.
+
+### 20.12 Lock order from M6 (extends §19.17)
+
+`consumer_inbox` takes position 5a (after `idempotency_records`, before `purchase_requests`): it is
+locked only by its own unique insert and is always the first row of a consumer transaction.
+`outbox_events` rows are fresh inserts in business transactions (never waited on there) and are
+locked only by the publisher's P1 (`SKIP LOCKED`) and the purge (`SKIP LOCKED`), which lock
+nothing else.
+
+| Use case | Locks, in order |
+| --- | --- |
+| Every §20.5 use case | unchanged; the outbox row is a fresh insert at the end |
+| Publisher P1, purge | outbox rows only (`SKIP LOCKED`) |
+| Consumer (`execution-dispatch`) | inbox insert → execution (`SKIP LOCKED`) |
+| Resolve execution | request → grant → execution → reservation → bucket (TX-B order) |
+
+### 20.13 Settings added in M6 (`AGENTPAY_` prefix)
+
+| Setting | Type, default, range | Used by |
+| --- | --- | --- |
+| `OUTBOX_POLL_INTERVAL_SECONDS` | `float`, 0.5, 0.05–60 | publisher |
+| `OUTBOX_LEASE_SECONDS` | `int`, 30, 15–600 (must exceed the 10 s delivery timeout + 5) | P1 |
+| `OUTBOX_RETENTION_DAYS` | `int`, 7, 1–90 | janitor |
+| `INBOX_RETENTION_DAYS` | `int`, 30, 7–365; also the DLQ topic retention and the replay age limit | janitor, `ensure_topics`, `replay_dlq.py` |
+| `CONSUMER_MAX_ATTEMPTS` | `int`, 5, 1–20 | consumer base |
+| `EXECUTION_CONSUME_EVENTS` | `bool`, true | execution worker (ADR-143) |
+| `RATE_LIMIT_BACKEND` | `redis` \| `memory` \| `disabled`; default `redis` (`local`, `hosted`), `disabled` (`test`); `hosted` requires `redis`; `disabled` refused in `hosted` | API (ADR-145) |
+| `RATE_LIMIT_REDIS_TIMEOUT_SECONDS` | `float`, 0.2, 0.01–2 | API |
+| `RECONCILIATION_INTERVAL_SECONDS` | `int`, 900, 60–86400 | janitor (ADR-146) |
+
+`REDPANDA_BOOTSTRAP_SERVERS`, `REDIS_HOST`, `REDIS_PORT` exist since M0. Batch sizes, backoff
+bases and caps, topic partition counts and the producer settings are code constants. None of these
+values is a performance claim.
+
+### 20.14 Metric families added in M6 (`observability/metrics.py`, M6-02b)
+
+| Name | Type, labels (closed sets) | Set by |
+| --- | --- | --- |
+| `agentpay_outbox_unpublished_events` | gauge | publisher |
+| `agentpay_outbox_oldest_unpublished_age_seconds` | gauge (0 when none) | publisher |
+| `agentpay_outbox_published_total` | counter, `topic` | publisher |
+| `agentpay_outbox_publish_failures_total` | counter, `cause` ∈ `broker_unavailable`, `delivery_timeout`, `delivery_rejected` | publisher |
+| `agentpay_consumer_events_total` | counter, `consumer`, `outcome` ∈ `processed`, `duplicate`, `ignored`, `retried`, `dead_lettered` | consumer base |
+| `agentpay_consumer_lag_messages` | gauge, `consumer`, `topic`, `partition` (bounded by the partition counts) | consumer base |
+| `agentpay_dlq_events_total` | counter, `consumer`, `reason` ∈ `invalid_envelope`, `unsupported_schema_version`, `handler_failed` | consumer base |
+| `agentpay_executions_reconciliation_required` | gauge | execution worker |
+| `agentpay_reconciliation_discrepancies` | gauge, `check` ∈ `a`, `b`, `c_prime`, `d_prime`, `e` | janitor |
+| `agentpay_rate_limited_total` | counter, `class`, `principal_type` | API |
+| `agentpay_rate_limit_unavailable_total` | counter, `class`, `outcome` ∈ `refused`, `allowed` | API |
+
+Every series is exported at zero from start (ADR-070 rule). No tenant, ID or path is a label.
+Exposure over HTTP and dashboards: M6-07; alert rules: M6-12.
+
+### 20.15 Audit catalogue addition (M6)
+
+| Action | Actor | `metadata` keys |
+| --- | --- | --- |
+| `execution.reconciliation_resolved` | `operator` (no actor ID) | `execution_id`, `grant_id`, `outcome` (`SUCCEEDED` \| `FAILED`), `failure_code` (or null), `simulator_reference` (or null), `evidence` (`simulator_record` \| `simulator_resend`), `reservation_id`, `reservation_status` (`COMMITTED` \| `RELEASED`) |
+
+Resource: the purchase request (§19.16 rule). No schema change (`operator` exists since M1).
+
+### 20.16 Layer placement (M6; adds to §19.20)
+
+| Layer | M6 content |
+| --- | --- |
+| `agentpay.events` (new, pure; purity contract) | `catalogue.py` (types, versions, topics, aggregate types), `envelope.py` (`Envelope`, `encode`, strict `decode`, `InvalidEnvelope`), `payloads.py` (one builder per type, §20.4) |
+| `agentpay.application` | `outbox.py` (`record_event`); `check_reconciliation.py` (ADR-146); `publish_outbox.py` (P1–P4 over an `OutboxStore` port and a `Producer` port); `purge_delivery_records.py`; `consume_event.py` (inbox + handler over an `InboxStore` port); `handle_execution_requested.py`; `resolve_execution.py` (`SimulatorRecordReader` port); repository protocol `OutboxEventRepository`; execution repository methods of §20.9 |
+| `agentpay.infrastructure` | `db/tables.py`; `db/repositories.py` (outbox insert); `db/outbox_store.py` (P1, P3, P4, gauges); `db/delivery_retention.py` (both §20.10 purges); `db/inbox.py` (inbox insert); `db/execution_dispatch.py` (event-path TX-A); `db/reconciliation.py` (g); `broker/config.py`, `broker/topics.py` (`ensure_topics`), `broker/producer.py`, `broker/consumer.py`, `broker/dlq.py`; `rate_limit.py` (Redis and memory backends); `simulator_client.py` (record read) |
+| `apps/api` | `rate_limits.py` (classes, limits, problem mapping); `auth.py` (the call after authentication) |
+| `apps/worker` | `publisher.py` (new role), `main.py` (janitor retention and reconciliation; execution loop with the consumer) |
+| `scripts` | `replay_dlq.py`, `reconcile.py`, `agentpay_admin.py resolve-execution` |
+
+### 20.17 Open items (M6)
+
+| # | Item | Handling |
+| --- | --- | --- |
+| DM-22 | Event order is best effort (ADR-139) | No consumer depends on it; each payload carries resulting statuses |
+| DM-23 | `scripts/replay_dlq.py` republishes to the source topic, so every consumer group of it sees the event again | Each dedupes by its inbox; only one group exists in M6 |
+| DM-24 | Inbox rows are kept 30 days; a DLQ record older than that is refused for replay | ADR-142 (4); the execution path never needs a replay (poll recovery) |
+| DM-25 | Unauthenticated floods are not rate limited (each writes a `security_events` row) | ADR-145 residual risk; proxy limit by client address in M9 |
+| DM-26 | `--send-if-unknown` may complete a purchase long after its claim (the request stays `EXECUTING`, which never expires, A19) | ADR-144: operator's explicit choice; needs the user's answer |
+| DM-27 | Outbox rows of a tenant are not tenant-filtered when read by the publisher | Platform worker job (§20.1); no API path reads the table |
