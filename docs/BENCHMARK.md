@@ -528,3 +528,44 @@ unpublished after the fill: 2000
 drained 2000 rows, last published_at 2026-12-24 12:36:42.964418+00: 4.42 s after the publisher start, 453 rows/s; unpublished now 0
 alerts after the drain: none
 ```
+
+### Run 3 confirmation (e21daaf)
+
+This run re-checked the drain step after it changed. It used the committed orchestrator unchanged
+at commit `e21daaf2aa3c690a3587cd50b1ccd7c7016d6895`, with no uncommitted changes:
+`uv run python scripts/bench_m6.py --wait-for-backlog-alert 420`. Stack up 12:52:17Z, teardown
+13:02:54Z, `bench_exit=0`. The environment matched run 3: the same limits, limiter `disabled`,
+PostgreSQL defaults, `auto_create_topics_enabled=false`, and 0 containers of other projects.
+
+The drain lines the script printed now cover both spans:
+
+```text
+== drain: 2000 unpublished; starting the publisher at 2026-12-24 13:02:50.923143+00 (database clock)
+drained 2000 rows: last published_at 2026-12-24 13:02:53.625553+00, 2.70 s after the start command (740 rows/s incl. process start); first row marked 2026-12-24 13:02:52.244231+00, first to last 1.38 s (1448 rows/s); unpublished now 0
+alerts after the drain: none
+```
+
+The 1.38 s first-to-last span (1448 rows/s) matches run 3's manual reading of 1.39 s
+(about 1435 rows/s). The start-command span fell from 4.42 s to 2.70 s because `up --no-deps`
+no longer re-runs the one-shot services. `AgentPayOutboxBacklogCount` was `firing` at 13:02:38Z.
+
+The other scenarios were in line with run 3:
+
+- **Hot path, requests in 30 s, 0 errors:**
+
+  | VUs | agents/me | p50 | purchases | p50 |
+  | --- | --- | --- | --- | --- |
+  | 10 | 12760 | 22.95 ms | 3079 | 108.52 ms |
+  | 25 | 11300 | 65.05 ms | 2865 | 288.56 ms |
+  | 50 | 11544 | 128.2 ms | 2790 | 564.1 ms |
+
+- **Duplicate storm:** 1 first use and 999 replays.
+- **Grant contention:** 5 accepted, one per grant, and 245 `not_usable`. Purchases +6 and
+  executions +5, all SUCCEEDED.
+
+One figure differs: the fill took longer. It ran at 78.71/s, against 107.46/s in run 3, with
+p50 123.23 ms (run 3: 97.25 ms), 0 errors. The fill only creates the backlog to drain, so this
+does not affect the drain figures. Each figure comes from a single run, so no variance is known.
+
+Raw output: the k6 summaries are in `load/results/m6/` (git-ignored; this run overwrote run 3's
+files there). The full console log was not kept in the repo.
