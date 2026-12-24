@@ -26,6 +26,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Final
 
@@ -91,9 +92,22 @@ def rate_limit_key(
     return f"{KEY_PREFIX}:{limit_class}:{principal_kind}:{principal_id}:{window}"
 
 
+MAX_REDIS_CALLS_IN_FLIGHT: Final = 4
+"""Worker threads per API process for the Redis step, and so the most calls that can be
+waiting on Redis at once (ADR-145 (4), M6 drill D-1)."""
+
+
 class RedisWindowCounter:
     """The ``redis`` backend. Any Redis or socket error, a reply that is not an integer, or
-    an answer slower than ``timeout_seconds`` from the start of the call is *unavailable*."""
+    an answer slower than ``timeout_seconds`` from the start of the call is *unavailable*.
+
+    The socket timeouts do not bound name resolution: with the Redis container gone, Docker
+    DNS took about 3.8 s to fail ``getaddrinfo`` (M6 drill D-1). So the Redis step runs on a
+    worker thread and the caller waits at most ``timeout_seconds`` for it; a call still
+    running then is unavailable, and its thread finishes or fails on its own (at worst one
+    more ``INCR`` on a disposable counter). Threads are bounded by ``max_in_flight``: a call
+    that finds every worker busy is unavailable at once, without queueing, so a stuck lookup
+    holds one worker and nothing piles up behind it."""
 
     def __init__(
         self,
@@ -101,11 +115,27 @@ class RedisWindowCounter:
         timeout_seconds: float,
         clock: EpochClock = time.time,
         monotonic: Callable[[], float] = time.monotonic,
+        max_in_flight: int = MAX_REDIS_CALLS_IN_FLIGHT,
     ) -> None:
+        if max_in_flight < 1:
+            raise ValueError("max_in_flight must be at least 1")
         self._client = client
         self._timeout = timeout_seconds
         self._clock = clock
         self._monotonic = monotonic
+        self._slots = threading.BoundedSemaphore(max_in_flight)
+        self._executor = ThreadPoolExecutor(
+            max_workers=max_in_flight, thread_name_prefix="agentpay-rate-limit"
+        )
+
+    def _execute(self, key: str) -> list[object]:
+        pipeline = self._client.pipeline(transaction=True)
+        pipeline.incr(key)
+        pipeline.expire(key, KEY_TTL_SECONDS, nx=True)
+        return list(pipeline.execute())
+
+    def _release_slot(self, _future: Future[list[object]]) -> None:
+        self._slots.release()
 
     def increment(
         self, limit_class: str, principal_kind: str, principal_id: uuid.UUID
@@ -113,12 +143,19 @@ class RedisWindowCounter:
         now = self._clock()
         key = rate_limit_key(limit_class, principal_kind, principal_id, window_of(now))
         started = self._monotonic()
+        if not self._slots.acquire(blocking=False):
+            return None
         try:
-            pipeline = self._client.pipeline(transaction=True)
-            pipeline.incr(key)
-            pipeline.expire(key, KEY_TTL_SECONDS, nx=True)
-            count, _ = pipeline.execute()
-        except (RedisError, OSError):
+            future = self._executor.submit(self._execute, key)
+        except RuntimeError:
+            self._slots.release()
+            return None
+        future.add_done_callback(self._release_slot)
+        try:
+            count, _ = future.result(timeout=self._timeout)
+        except (RedisError, OSError, ValueError):
+            # TimeoutError (the deadline) is an OSError; ValueError is a reply of the wrong
+            # length. All of them are a Redis that did not answer properly.
             return None
         # The socket timeouts bound each step; the whole call is bounded here, so a slow
         # connect followed by a slow reply also counts as down (ADR-145 (4)).
