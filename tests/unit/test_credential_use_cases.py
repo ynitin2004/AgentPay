@@ -181,7 +181,7 @@ def test_register_normalises_the_name_and_defaults_to_ninety_days(world: World) 
     ("kwargs", "error"),
     [
         ({"name": " padded"}, InvalidNameError),
-        ({"scopes": ["execution:create"]}, InvalidScopesError),
+        ({"scopes": ["execution:delete"]}, InvalidScopesError),
         ({"credential_expires_in_days": 366}, InvalidCredentialLifetimeError),
     ],
 )

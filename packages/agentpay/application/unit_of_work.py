@@ -16,8 +16,10 @@ from agentpay.application.repositories import (
     AgentRepository,
     ApprovalRepository,
     AuditEventRepository,
+    AuthorizationGrantRepository,
     BudgetBucketRepository,
     CredentialRepository,
+    ExecutionAttemptRepository,
     HumanPrincipalRepository,
     IdempotencyRecordRepository,
     PolicyVersionRepository,
@@ -94,6 +96,14 @@ class UnitOfWork(Protocol):
 
     @property
     def approvals(self) -> ApprovalRepository: ...
+
+    # ---- M5 (DATA_MODEL §19) ----
+
+    @property
+    def authorization_grants(self) -> AuthorizationGrantRepository: ...
+
+    @property
+    def execution_attempts(self) -> ExecutionAttemptRepository: ...
 
 
 UnitOfWorkFactory = Callable[[], UnitOfWork]

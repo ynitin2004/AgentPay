@@ -70,7 +70,7 @@ flowchart LR
   end
 
   subgraph MZ["Simulated external merchant"]
-    MS["apps/merchant-simulator: separate process, dedupes on execution_id (M5)"]
+    MS["apps/merchant_simulator: separate process, dedupes on execution_id (M5)"]
   end
 
   OBS["OTel collector, Prometheus, Grafana (M6)"]
@@ -102,7 +102,7 @@ flowchart LR
 | Janitor | `apps/worker`, role `janitor` | Idempotency retention (M2), reservation and request expiry (M3, M4), grant expiry and stale-execution sweep (M5, ADR-051) | PostgreSQL | M2 (M2-11): `python -m apps.worker`, Compose service `worker` |
 | Outbox publisher | `apps/worker`, role `outbox-publisher` | Publishes unpublished outbox rows, marks them after broker ack | PostgreSQL, Redpanda | M6 |
 | Webhook sender | `apps/worker`, role `webhook-sender` | Signed customer webhooks | PostgreSQL | M8, only if M8-05 says yes |
-| Merchant simulator | `apps/merchant-simulator` | Simulated purchase; one durable result per `execution_id`; admin-only scenario config | Its own durable store (see gap G10) | M5 |
+| Merchant simulator | `apps/merchant_simulator` (G3) | Simulated purchase; one durable result per `execution_id`; admin-only scenario config | Its own database and role in the same PostgreSQL (ADR-116, ADR-131) | M5 |
 | Agent demo | `apps/agent-demo` | Deterministic scripted agent; optional LLM extraction; trusted tool adapter | API over HTTP only | M8 |
 | Web console | `apps/web` | Approval queue, purchase detail, policy history, agent status, audit timeline | API over HTTP only | M7 |
 
@@ -401,7 +401,12 @@ sequenceDiagram
 ## 8. Grant and execution path, with crash recovery
 
 **Built in:** M5. Dispatch and recovery follow ADR-051; ambiguous simulator
-outcomes follow ADR-052.
+outcomes follow ADR-052. The diagrams are the M0 outline; the binding design is DATA_MODEL §19
+(ADR-113 to ADR-132): the owning agent's credential requests the grant (ADR-113); both boundaries
+re-evaluate with the §19.7 table (ADR-117); a lost issue response is recovered by re-issue
+(ADR-118); a definitive failure leaves the grant `CONSUMED` (ADR-119); the lease sweep is the
+dispatch predicate itself, with no separate job (ADR-125); retry classification and values are
+ADR-130; recovery per crash point is §19.11. M5 writes no outbox rows (M6-02).
 
 ### 8.1 Grant issuance and execution claim (API, synchronous)
 
@@ -515,10 +520,15 @@ locks rows in primary-key order with `SKIP LOCKED`.
 | Deny | idempotency key (human scope) → purchase request → reservation → bucket | M4 |
 | Expire request (janitor, or approve/deny past the deadline) | purchase request (janitor: `SKIP LOCKED`) → reservation → bucket | M4 |
 | Expire reservation (janitor) | reservation → bucket in M3 only (the application role could not lock `purchase_requests` before M4). From M4 replaced by "expire request" ([DATA_MODEL §18.9](DATA_MODEL.md), ADR-109) | M3 |
-| Issue grant | purchase request | M5 |
-| Execute claim | idempotency key → purchase request → grant | M5 |
-| Revoke grant | purchase request → grant (→ reservation → bucket if revocation releases; M5-02) | M5 |
+| Issue / re-issue grant | agent (share) → purchase request → [grant, re-issue] → reservation → bucket (re-evaluation B′ or a release) | M5 |
+| Execute claim | agent (share) → idempotency key → purchase request → grant → reservation → bucket; execution attempt inserted fresh | M5 |
+| Revoke grant | purchase request → grant → reservation → bucket (revocation releases, ADR-115) | M5 |
+| Worker dispatch claim (TX-A) and retry (TX-R) | execution attempt only (TX-A `SKIP LOCKED`) | M5 |
 | Settle execution (TX-B) | purchase request → grant → execution attempt → reservation → bucket | M5 |
+| Expire request (janitor), `AUTHORIZED` included | purchase request (`SKIP LOCKED`) → grant → reservation → bucket | M5 |
+
+From M5 the full list and the no-deadlock argument are in [DATA_MODEL §19.17](DATA_MODEL.md)
+(ADR-129).
 
 Starting every mutation of an existing purchase at the purchase-request row is what
 serializes expiry, approval, claim, and settlement against each other without deadlock.

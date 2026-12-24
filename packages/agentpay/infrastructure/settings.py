@@ -9,10 +9,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
+from agentpay.authorization.lifetime import (
+    DEFAULT_GRANT_TTL_SECONDS,
+    MAX_GRANT_TTL_SECONDS,
+    MIN_GRANT_TTL_SECONDS,
+)
 from agentpay.spending import RESERVATION_TTL_MAX_SECONDS, RESERVATION_TTL_MIN_SECONDS
 
 ENV_PREFIX = "AGENTPAY_"
@@ -117,6 +122,20 @@ class Settings(BaseSettings):
     # empty means none. Parsed and checked by credential_keyring_from_settings.
     credential_peppers_previous: SecretStr | None = None
 
+    # ---- M5 grants (DATA_MODEL §19.6, §19.19; ADR-114, ADR-124) ----
+    # Lifetime of a grant from issue, capped by the request deadline; out of range refuses to
+    # start.
+    grant_ttl_seconds: int = Field(
+        default=DEFAULT_GRANT_TTL_SECONDS, ge=MIN_GRANT_TTL_SECONDS, le=MAX_GRANT_TTL_SECONDS
+    )
+    # Grant hash keys: their own secret, never the credential pepper. No defaults; checked by
+    # agentpay.infrastructure.grant_keyring.grant_keyring_from_settings, which refuses to start
+    # the API when they are missing or weak. GRANT_HASH_KEYS_PREVIOUS: comma-separated
+    # key_id:key pairs still accepted for verification during a key change.
+    grant_hash_key: SecretStr | None = None
+    grant_hash_key_id: str | None = None
+    grant_hash_keys_previous: SecretStr | None = None
+
     # Human token verification (DATA_MODEL §6, §13; ADR-061). None of these is a secret: the
     # API holds only a public key and can never mint a token. Unset key: local and test start
     # and answer JWT requests with 503; hosted refuses to start. Checked by
@@ -127,6 +146,30 @@ class Settings(BaseSettings):
     # Widened only by an ADR.
     human_jwt_algorithm: Literal["ES256"] = "ES256"
     human_jwt_leeway_seconds: int = Field(default=30, ge=0, le=60)
+
+    # M5-06: the execution worker (DATA_MODEL §19.19, ADR-130). Values are settings, not
+    # performance claims. The simulator URL and service token have no default: the execution
+    # worker builds its client with
+    # agentpay.infrastructure.simulator_client.simulator_client_from_settings, which refuses to
+    # start without them; no other process needs them.
+    execution_max_attempts: int = Field(default=5, ge=1, le=20)
+    execution_retry_base_seconds: float = Field(default=1.0, ge=0.1, le=60)
+    execution_retry_max_seconds: float = Field(default=60.0, ge=1, le=3600)
+    execution_lease_seconds: int = Field(default=30, ge=10, le=600)
+    execution_poll_interval_seconds: float = Field(default=1.0, ge=0.1, le=60)
+    simulator_base_url: str | None = None
+    simulator_timeout_seconds: float = Field(default=5.0, ge=1, le=60)
+    simulator_service_token: SecretStr | None = None
+
+    @model_validator(mode="after")
+    def _validate_execution_timing(self) -> Settings:
+        if self.execution_retry_max_seconds < self.execution_retry_base_seconds:
+            raise ValueError("execution_retry_max_seconds must be at least the retry base")
+        # A lease shorter than one call plus margin would let a second worker re-dispatch a row
+        # whose call is still in flight on every attempt (§19.19).
+        if self.execution_lease_seconds < self.simulator_timeout_seconds + 5:
+            raise ValueError("execution_lease_seconds must be at least the simulator timeout + 5")
+        return self
 
     @field_validator("redpanda_bootstrap_servers")
     @classmethod

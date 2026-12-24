@@ -11,6 +11,7 @@ from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.credential_keyring import credential_keyring_from_settings
 from agentpay.infrastructure.db.engine import create_app_engine
 from agentpay.infrastructure.db.unit_of_work import sql_unit_of_work_factory
+from agentpay.infrastructure.grant_keyring import grant_keyring_from_settings
 from agentpay.infrastructure.jwt_verifier import (
     UnconfiguredTokenVerifier,
     human_token_verifier_from_settings,
@@ -21,6 +22,7 @@ from apps.api.app import (
     agent_auth_services,
     authentication_metrics,
     create_app,
+    grant_services,
     identity_admin_services,
     policy_services,
     purchase_services,
@@ -35,9 +37,11 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     Fails closed before serving anything: a missing or unsafe credential pepper raises
     ``CredentialPepperConfigurationError`` (ADR-060, FAILURE_MATRIX F-30); unusable human-token
     settings, or no key when hosted, raise ``HumanJwtConfigurationError`` (ADR-061,
-    DATA_MODEL §6); and a missing application-role password raises
-    ``MissingDatabaseCredentialError``. Without a key in ``local`` or ``test`` the process
-    starts, logs a WARNING, and answers every JWT ``503`` (DATA_MODEL §6, "Key missing").
+    DATA_MODEL §6); a missing application-role password raises
+    ``MissingDatabaseCredentialError``; and missing or unsafe grant hash keys raise
+    ``GrantKeyConfigurationError`` (ADR-124, F-92). Without a human-token key in ``local`` or
+    ``test`` the process starts, logs a WARNING, and answers every JWT ``503`` (DATA_MODEL §6,
+    "Key missing").
     """
     settings = settings or Settings()
     configure_logging(settings.log_level)
@@ -47,6 +51,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         # Agent authentication and /healthz are unaffected; operators look for this line.
         logger.warning("startup.human_authentication_unavailable")
     engine = create_app_engine(settings)
+    # Missing or unsafe grant hash keys refuse to start (ADR-124, F-92). Checked after the
+    # settings above so their refusals keep their order.
+    grant_keyring = grant_keyring_from_settings(settings)
     uow_factory = sql_unit_of_work_factory(engine)
     # One registry for the three authentication counters (ADR-070); /metrics is M6-07.
     metrics = authentication_metrics()
@@ -71,6 +78,13 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             metrics.rejection_record_failures,
             metrics.security_events,
             reservation_ttl_seconds=settings.reservation_ttl_seconds,
+        ),
+        grants=grant_services(
+            uow_factory,
+            grant_keyring,
+            metrics.rejection_record_failures,
+            metrics.security_events,
+            grant_ttl_seconds=settings.grant_ttl_seconds,
         ),
     )
 

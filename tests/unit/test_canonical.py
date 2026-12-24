@@ -15,16 +15,20 @@ from hypothesis import strategies as st
 
 from agentpay.domain.canonical import (
     APPROVAL_ACTION_HASH_PREFIX,
+    EXECUTION_REQUEST_HASH_PREFIX,
     POLICY_DOCUMENT_HASH_PREFIX,
     REQUEST_HASH_PREFIX,
     approval_request_hash,
     canonical_approval_action,
     canonical_bytes,
+    canonical_execution_request,
+    execution_request_hash,
     policy_content_hash,
     request_hash,
 )
 
 FIELDS = ("merchant_id", "amount_minor", "currency", "purpose", "description")
+EXECUTION_FIELDS = frozenset({"grant_id", "merchant_id", "amount_minor", "currency"})
 
 # Strings that validation would accept unchanged in their character content: no surrogates
 # (not UTF-8 encodable) and no control characters (API_SPEC §1.4).
@@ -370,3 +374,141 @@ def test_nfc_and_nfd_notes_hash_equal(request_id: uuid.UUID, note: str) -> None:
     assert approval_request_hash(request_id=request_id, note=nfd) == approval_request_hash(
         request_id=request_id, note=unicodedata.normalize("NFC", note)
     )
+
+
+# --- execution request hash (DATA_MODEL §19.3, ADR-126) ---------------------------------------
+
+_EXECUTION_PREFIX_LITERAL = b"agentpay.execution-request.v1\x00"
+GRANT_ID = "0b6f1c2e-3a4d-4e5f-8a9b-1c2d3e4f5a6b"
+
+
+def test_execution_prefix_is_the_documented_bytes_and_distinct() -> None:
+    assert _EXECUTION_PREFIX_LITERAL == EXECUTION_REQUEST_HASH_PREFIX
+    prefixes = {
+        EXECUTION_REQUEST_HASH_PREFIX,
+        APPROVAL_ACTION_HASH_PREFIX,
+        REQUEST_HASH_PREFIX,
+        POLICY_DOCUMENT_HASH_PREFIX,
+    }
+    assert len(prefixes) == 4
+
+
+def test_execution_hash_known_answer_api_example() -> None:
+    expected = _EXECUTION_PREFIX_LITERAL + (
+        b'{"amount_minor":6499900,"currency":"INR",'
+        b'"grant_id":"0b6f1c2e-3a4d-4e5f-8a9b-1c2d3e4f5a6b","merchant_id":"merchant-flipkart-demo"}'
+    )
+    digest = execution_request_hash(
+        grant_id=GRANT_ID,
+        merchant_id="merchant-flipkart-demo",
+        amount_minor=6499900,
+        currency="INR",
+    )
+    assert len(digest) == 32
+    assert digest == hashlib.sha256(expected).digest()
+    assert digest.hex() == "0fd22d4c6a9ec9dc9eefd895d655a33a2b1d74d6053659e4c21fba75b9e714e0"
+
+
+def test_execution_hash_known_answer_minimal() -> None:
+    digest = execution_request_hash(
+        grant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+        merchant_id="m",
+        amount_minor=1,
+        currency="usd",
+    )
+    assert digest.hex() == "aa4583d50ebd08a971c7c09508cd9e579867628c934f990f8627f60c2dac61f2"
+
+
+def test_execution_hash_has_exactly_the_four_keys_and_no_token() -> None:
+    obj = canonical_execution_request(
+        grant_id=GRANT_ID, merchant_id="m", amount_minor=1, currency="INR"
+    )
+    assert set(obj) == EXECUTION_FIELDS
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        GRANT_ID,
+        GRANT_ID.upper(),
+        GRANT_ID.replace("-", ""),
+        "{" + GRANT_ID + "}",
+        "urn:uuid:" + GRANT_ID,
+        uuid.UUID(GRANT_ID),
+    ],
+)
+@pytest.mark.parametrize("currency", ["INR", "inr", "Inr"])
+def test_uuid_spelling_and_currency_case_do_not_change_execution_hash(
+    spelling: str | uuid.UUID, currency: str
+) -> None:
+    assert execution_request_hash(
+        grant_id=spelling, merchant_id="m-1", amount_minor=5, currency=currency
+    ) == execution_request_hash(
+        grant_id=GRANT_ID, merchant_id="m-1", amount_minor=5, currency="INR"
+    )
+
+
+execution_bodies = st.fixed_dictionaries(
+    {
+        "grant_id": st.uuids(),
+        "merchant_id": merchant_ids,
+        "amount_minor": amounts,
+        "currency": currencies,
+    }
+)
+
+
+@given(execution_bodies, st.data())
+def test_key_order_and_whitespace_of_the_json_body_do_not_change_execution_hash(
+    body: dict[str, Any], data: st.DataObject
+) -> None:
+    # The transport parses the JSON body into these values; any key order or spacing parses alike.
+    members = {k: v for k, v in body.items() if k != "grant_id"}
+    keys = data.draw(st.permutations(list(members)))
+    ws = data.draw(st.sampled_from(["", " ", "\n  ", "\t"]))
+    text = "{" + ",".join(f'{ws}"{k}"{ws}:{ws}{json.dumps(members[k])}' for k in keys) + ws + "}"
+    parsed = json.loads(text)
+    assert execution_request_hash(grant_id=body["grant_id"], **parsed) == execution_request_hash(
+        **body
+    )
+
+
+@given(execution_bodies, execution_bodies, st.sampled_from(sorted(EXECUTION_FIELDS)))
+def test_changing_any_field_changes_execution_hash(
+    body: dict[str, Any], other: dict[str, Any], field: str
+) -> None:
+    changed = {**body, field: other[field]}
+    assert (execution_request_hash(**changed) == execution_request_hash(**body)) is (
+        changed[field] == body[field]
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "bad", "error"),
+    [
+        ("amount_minor", 1.0, TypeError),
+        ("amount_minor", True, TypeError),
+        ("amount_minor", Decimal(1), TypeError),
+        ("amount_minor", "1", TypeError),
+        ("currency", "IN", ValueError),
+        ("currency", "INRR", ValueError),
+        ("currency", "I\u0130R", ValueError),
+        ("currency", None, TypeError),
+        ("merchant_id", None, TypeError),
+        ("grant_id", "not-a-uuid", ValueError),
+        ("grant_id", GRANT_ID + "0", ValueError),
+        ("grant_id", 7, TypeError),
+    ],
+)
+def test_execution_hash_refuses_malformed_fields(
+    field: str, bad: object, error: type[Exception]
+) -> None:
+    body: dict[str, object] = {
+        "grant_id": GRANT_ID,
+        "merchant_id": "m",
+        "amount_minor": 1,
+        "currency": "INR",
+        field: bad,
+    }
+    with pytest.raises(error):
+        execution_request_hash(**body)  # type: ignore[arg-type]

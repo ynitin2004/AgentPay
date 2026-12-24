@@ -1,6 +1,7 @@
 """The API process refuses to start without safe credential peppers (QA-M1-04-1, ADR-060,
-FAILURE_MATRIX F-30) or with unusable human-token settings (ADR-061, DATA_MODEL §6, F-32), and
-runs uvicorn without proxy-header trust (ADR-068)."""
+FAILURE_MATRIX F-30), with unusable human-token settings (ADR-061, DATA_MODEL §6, F-32) or
+without a safe grant hash key (ADR-124, F-92), and runs uvicorn without proxy-header trust
+(ADR-068)."""
 
 from __future__ import annotations
 
@@ -16,6 +17,10 @@ from fastapi.testclient import TestClient
 from agentpay.infrastructure.credential_keyring import (
     LOCAL_ONLY_PEPPER,
     CredentialPepperConfigurationError,
+)
+from agentpay.infrastructure.grant_keyring import (
+    LOCAL_ONLY_GRANT_KEY,
+    GrantKeyConfigurationError,
 )
 from agentpay.infrastructure.jwt_verifier import HumanJwtConfigurationError
 from agentpay.infrastructure.settings import MissingDatabaseCredentialError, Settings
@@ -41,6 +46,8 @@ LOCAL: dict[str, Any] = {
     "credential_pepper": LOCAL_ONLY_PEPPER,
     "credential_pepper_id": "local",
     "postgres_app_password": "agentpay-local-only",
+    "grant_hash_key": LOCAL_ONLY_GRANT_KEY,
+    "grant_hash_key_id": "local",
 }
 
 
@@ -55,6 +62,9 @@ def _no_identity_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "AGENTPAY_HUMAN_JWT_PUBLIC_KEY_FILE",
         "AGENTPAY_HUMAN_JWT_ISSUER",
         "AGENTPAY_HUMAN_JWT_AUDIENCE",
+        "AGENTPAY_GRANT_HASH_KEY",
+        "AGENTPAY_GRANT_HASH_KEY_ID",
+        "AGENTPAY_GRANT_HASH_KEYS_PREVIOUS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -154,6 +164,55 @@ def test_the_process_verifies_tokens_with_the_configured_key(tmp_path: Path) -> 
     with TestClient(app) as client:
         response = client.get("/v1/agents", headers={"Authorization": f"Bearer {forged}"})
     assert (response.status_code, response.json()["code"]) == (401, "invalid_credential")
+
+
+@pytest.mark.parametrize("missing", ["grant_hash_key", "grant_hash_key_id"])
+def test_a_missing_grant_key_setting_stops_startup(missing: str) -> None:
+    """F-92, ADR-124: the API refuses to start without a grant key."""
+    values = dict(LOCAL)
+    del values[missing]
+    with pytest.raises(GrantKeyConfigurationError, match="AGENTPAY_GRANT_HASH_KEY"):
+        api_main.build_app(_settings(**values))
+
+
+HOSTED_HUMAN_KEY_SETTINGS = {"human_jwt_issuer": ISSUER, "human_jwt_audience": AUDIENCE}
+
+
+@pytest.mark.parametrize(
+    "grant_key",
+    [LOCAL_ONLY_GRANT_KEY, "g" * 31, HOSTED_PEPPER],
+    ids=["local-literal", "short", "equal-to-pepper"],
+)
+def test_a_hosted_process_refuses_a_weak_grant_key(tmp_path: Path, grant_key: str) -> None:
+    values = (
+        LOCAL
+        | HOSTED_HUMAN_KEY_SETTINGS
+        | {
+            "environment": "hosted",
+            "credential_pepper": HOSTED_PEPPER,
+            "human_jwt_public_key_file": _public_key_file(tmp_path),
+            "grant_hash_key": grant_key,
+        }
+    )
+    with pytest.raises(GrantKeyConfigurationError) as refused:
+        api_main.build_app(_settings(**values))
+    assert grant_key not in str(refused.value)
+
+
+def test_a_hosted_process_starts_with_its_own_strong_grant_key(tmp_path: Path) -> None:
+    values = (
+        LOCAL
+        | HOSTED_HUMAN_KEY_SETTINGS
+        | {
+            "environment": "hosted",
+            "credential_pepper": HOSTED_PEPPER,
+            "human_jwt_public_key_file": _public_key_file(tmp_path),
+            "grant_hash_key": "hosted-startup-test-grant-key-" + "z" * 24,
+        }
+    )
+    app = api_main.build_app(_settings(**values))
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
 
 
 def test_uvicorn_runs_without_proxy_header_trust(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -31,6 +31,11 @@ pytestmark = pytest.mark.integration
 
 M4 = "69a91957fb9a"
 M3 = "f86fd9327d90"
+# The M5 revision follows M4 (DATA_MODEL §19.3); the migration tests below pin M4.
+M5 = "3ce4f2d51d45"
+# Among M4 states, the one move M5 adds (ADR-127: boundary re-evaluation denies an approved
+# request); test_m5_schema.py owns it.
+M5_LEGAL = {("APPROVED", "DENIED")}
 NOW = datetime(2026, 12, 18, 9, 0, tzinfo=UTC)
 TTL = timedelta(minutes=15)
 DUE = NOW + TTL
@@ -300,11 +305,12 @@ def _probe_expiry_presence(w: World) -> None:
 # ---- the head ---------------------------------------------------------------------------------
 
 
-def test_m4_is_the_head_and_the_last_known_revision(postgres: PostgresInstance) -> None:
+def test_m4_follows_m3_and_precedes_the_m5_head(postgres: PostgresInstance) -> None:
+    # Was "M4 is the head"; M5 (3ce4f2d51d45) is the single next revision.
     heads = postgres.alembic("heads")
     assert heads.returncode == 0, heads.stderr
-    assert heads.stdout.split()[0] == M4
-    assert KNOWN_SCHEMA_REVISIONS[-2:] == (M3, M4)
+    assert heads.stdout.split()[0] == M5
+    assert KNOWN_SCHEMA_REVISIONS[-3:] == (M3, M4, M5)
 
 
 # ---- purchase_requests trigger (§18.4) ---------------------------------------------------------
@@ -356,7 +362,7 @@ def test_the_four_legal_transitions_are_accepted(
 
 @pytest.mark.parametrize(
     ("source", "target"),
-    [(s, t) for s in OPEN for t in M4_STATUSES if (s, t) not in LEGAL],
+    [(s, t) for s in OPEN for t in M4_STATUSES if (s, t) not in LEGAL | M5_LEGAL],
 )
 def test_every_other_open_transition_is_refused(any_world: World, source: str, target: str) -> None:
     w = any_world
@@ -842,9 +848,10 @@ def test_the_two_partial_indexes(migrator: psycopg.Connection) -> None:
     assert rows["purchase_requests_pending_queue_idx"].endswith(
         "USING btree (tenant_id, expires_at, id) WHERE (status = 'PENDING_APPROVAL'::text)"
     )
+    # AUTHORIZED added when M5 re-created the janitor index (ADR-128, DATA_MODEL §19.3).
     assert rows["purchase_requests_open_expiry_idx"].endswith(
-        "USING btree (expires_at, id)"
-        " WHERE (status = ANY (ARRAY['PENDING_APPROVAL'::text, 'APPROVED'::text]))"
+        "USING btree (expires_at, id) WHERE (status = ANY"
+        " (ARRAY['PENDING_APPROVAL'::text, 'APPROVED'::text, 'AUTHORIZED'::text]))"
     )
 
 
@@ -1044,7 +1051,7 @@ def test_backfill_on_pre_m4_rows_sets_only_expires_at(
             expected[row["id"]] = None
     with postgres.connect_migrator(db) as m:
         before = _snapshot(m)
-    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade head")
+    _ok(postgres.alembic("upgrade", M4, database=db), "upgrade M4")
     with postgres.connect_migrator(db) as m:
         assert _version(m) == [M4]
         assert _snapshot(m) == before  # no status, decision or updated_at change (F-73 part 1)
@@ -1064,7 +1071,7 @@ def test_downgrade_refuses_and_changes_nothing_while_m4_history_exists(
     postgres: PostgresInstance, fresh_database: str, kind: str
 ) -> None:
     db = fresh_database
-    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade head")
+    _ok(postgres.alembic("upgrade", M4, database=db), "upgrade M4")
     with postgres.connect_app(db) as a, a.transaction():
         w = _world(a)
         r = w.purchase()
@@ -1104,7 +1111,7 @@ def test_downgrade_with_only_open_requests_succeeds_and_upgrade_backfills_again(
     postgres: PostgresInstance, fresh_database: str
 ) -> None:
     db = fresh_database
-    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade head")
+    _ok(postgres.alembic("upgrade", M4, database=db), "upgrade M4")
     with postgres.connect_app(db) as a, a.transaction():
         w = _world(a)
         _bucket(a, w, NOW, reserved=250_000, committed=0)
@@ -1122,7 +1129,7 @@ def test_downgrade_with_only_open_requests_succeeds_and_upgrade_backfills_again(
             " AND table_name = 'purchase_requests' AND column_name = 'expires_at'"
         ).fetchone() == (0,)
         assert m.execute("SELECT to_regclass('agentpay.approvals')").fetchone() == (None,)
-    _ok(postgres.alembic("upgrade", "head", database=db), "upgrade head again")
+    _ok(postgres.alembic("upgrade", M4, database=db), "upgrade M4 again")
     with postgres.connect_migrator(db) as m:
         got = dict(m.execute("SELECT id, expires_at FROM agentpay.purchase_requests").fetchall())
     assert got[r["id"]] == DUE

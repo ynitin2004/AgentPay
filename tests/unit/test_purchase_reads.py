@@ -42,6 +42,14 @@ AGENT_A = uuid.UUID("00000000-0000-7000-8000-00000000000a")
 AGENT_B = uuid.UUID("00000000-0000-7000-8000-00000000000b")
 
 
+class _FixedClock:
+    def now(self) -> datetime:
+        return T1
+
+
+_CLOCK = _FixedClock()
+
+
 def _agent(agent_id: uuid.UUID, tenant_id: uuid.UUID = TENANT) -> AgentContext:
     return AgentContext(
         tenant_id=tenant_id, agent_id=agent_id, credential_id=uuid.uuid4(), correlation_id="c"
@@ -98,7 +106,7 @@ def test_agent_sees_only_its_own_requests() -> None:
     own = _seed(store, AGENT_A, T1)
     _seed(store, AGENT_B, T1 + timedelta(seconds=1))
     _seed(store, AGENT_A, T1, tenant_id=OTHER_TENANT)
-    page = ListPurchaseRequests(store.factory)(_agent(AGENT_A))
+    page = ListPurchaseRequests(store.factory, _CLOCK)(_agent(AGENT_A))
     assert _ids(page.items) == [own]
     assert not page.has_more
 
@@ -106,7 +114,7 @@ def test_agent_sees_only_its_own_requests() -> None:
 def test_agent_cannot_choose_the_agent_filter() -> None:
     store = IdentityStore()
     with pytest.raises(AgentFilterNotAllowedError):
-        ListPurchaseRequests(store.factory)(_agent(AGENT_A), agent_id=AGENT_B)
+        ListPurchaseRequests(store.factory, _CLOCK)(_agent(AGENT_A), agent_id=AGENT_B)
 
 
 def test_human_sees_the_tenant_and_may_filter_by_agent() -> None:
@@ -114,7 +122,7 @@ def test_human_sees_the_tenant_and_may_filter_by_agent() -> None:
     a = _seed(store, AGENT_A, T1)
     b = _seed(store, AGENT_B, T1 + timedelta(seconds=1))
     _seed(store, AGENT_A, T1, tenant_id=OTHER_TENANT)
-    use_case = ListPurchaseRequests(store.factory)
+    use_case = ListPurchaseRequests(store.factory, _CLOCK)
     assert _ids(use_case(_human()).items) == [b, a]
     assert _ids(use_case(_human(), agent_id=AGENT_B).items) == [b]
     assert _ids(use_case(_human(), agent_id=uuid.uuid4()).items) == []
@@ -124,7 +132,7 @@ def test_status_and_decision_filters() -> None:
     store = IdentityStore()
     denied = _seed(store, AGENT_A, T1)
     approved = _seed(store, AGENT_A, T1 + timedelta(seconds=1), decision=Decision.AUTHORIZE)
-    use_case = ListPurchaseRequests(store.factory)
+    use_case = ListPurchaseRequests(store.factory, _CLOCK)
     assert _ids(use_case(_human(), status=PurchaseStatus.DENIED).items) == [denied]
     assert _ids(use_case(_human(), decision=Decision.AUTHORIZE).items) == [approved]
     none = use_case(_human(), status=PurchaseStatus.APPROVED, decision=Decision.DENY)
@@ -136,7 +144,7 @@ def test_keyset_pages_newest_first_with_id_tiebreak() -> None:
     low = _seed(store, AGENT_A, T1, request_id=uuid.UUID(int=1))
     high = _seed(store, AGENT_A, T1, request_id=uuid.UUID(int=2))
     newest = _seed(store, AGENT_A, T1 + timedelta(microseconds=1))
-    use_case = ListPurchaseRequests(store.factory)
+    use_case = ListPurchaseRequests(store.factory, _CLOCK)
     first = use_case(_human(), limit=2)
     assert _ids(first.items) == [newest, high]
     assert first.has_more
@@ -149,13 +157,13 @@ def test_keyset_pages_newest_first_with_id_tiebreak() -> None:
 @pytest.mark.parametrize("limit", [0, 101, True])
 def test_limit_out_of_range_is_refused(limit: int) -> None:
     with pytest.raises(ValueError, match="limit"):
-        ListPurchaseRequests(IdentityStore().factory)(_human(), limit=limit)
+        ListPurchaseRequests(IdentityStore().factory, _CLOCK)(_human(), limit=limit)
 
 
 def test_detail_visibility() -> None:
     store = IdentityStore()
     rid = _seed(store, AGENT_A, T1)
-    get = GetPurchaseRequest(store.factory)
+    get = GetPurchaseRequest(store.factory, _CLOCK)
     assert get(_agent(AGENT_A), rid).request_id == rid
     assert get(_human(), rid).agent_id == AGENT_A
     for reader in (_agent(AGENT_B), _human(OTHER_TENANT), _agent(AGENT_A, OTHER_TENANT)):
@@ -168,8 +176,8 @@ def test_detail_visibility() -> None:
 def test_reads_write_no_audit() -> None:
     store = IdentityStore()
     rid = _seed(store, AGENT_A, T1)
-    ListPurchaseRequests(store.factory)(_human())
-    GetPurchaseRequest(store.factory)(_human(), rid)
+    ListPurchaseRequests(store.factory, _CLOCK)(_human())
+    GetPurchaseRequest(store.factory, _CLOCK)(_human(), rid)
     assert store.state.audit == []
 
 

@@ -1,5 +1,6 @@
 """Request expiry against real PostgreSQL as ``agentpay_app`` (DATA_MODEL §18.9, §18.11,
-§18.12; ADR-098, ADR-101, ADR-109; F-67 janitor side, F-72, F-73 part 2, F-75).
+§18.12, §19.12; ADR-098, ADR-101, ADR-109, ADR-128; F-67 janitor side, F-72, F-73 part 2,
+F-75).
 
 The janitor pass starts from open due requests, locks each with ``FOR UPDATE SKIP LOCKED`` in
 its own transaction, then the hold, then the bucket. The shared operation also runs inside a
@@ -35,6 +36,7 @@ from agentpay.application.expire_purchase_requests import (
     ExpiryResult,
     expire_purchase_requests,
 )
+from agentpay.audit.records import audit_timestamp
 from agentpay.domain.purchase import PurchaseStatus
 from agentpay.infrastructure.db.engine import create_app_engine
 from agentpay.infrastructure.db.reservation_janitor import SqlPurchaseRequestExpiryStore
@@ -317,7 +319,7 @@ def test_an_open_request_expires_exactly_at_its_deadline_with_its_hold_once(
          NOW, "req-expiry-on-time", {
              "from_status": status, "expires_at": "2026-12-18T12:00:00.000000Z",
              "reservation_id": str(at_deadline.reservation_id),
-             "reservation_status": "EXPIRED", "source": "janitor"}),
+             "reservation_status": "EXPIRED", "source": "janitor", "grant_id": None}),
         ("reservation.expired", "system", None, "spending_reservation",
          at_deadline.reservation_id, NOW, "req-expiry-on-time", {
              "purchase_request_id": str(at_deadline.request_id),
@@ -706,3 +708,157 @@ def test_the_operation_refuses_a_request_that_is_not_due_and_the_caller_rolls_ba
     assert tenant.request(later)[0] == "PENDING_APPROVAL"
     assert tenant.hold(later) == ("HELD", None)
     assert tenant.reserved() == 100
+
+
+# ---- M5: AUTHORIZED requests expire with their unclaimed grant (§19.12 G1, ADR-128) ----------
+
+GRANT_ISSUED = CREATED + timedelta(minutes=1)
+
+
+def _authorize(tenant: Tenant, purchase: Purchase, *, deadline: datetime = DUE) -> uuid.UUID:
+    """Move an ``APPROVED`` request to ``AUTHORIZED`` with an ``ISSUED`` grant, as issue does."""
+    grant_id = uuid.uuid4()
+    with tenant.conn.transaction():
+        _insert(tenant.conn, "authorization_grants", {
+            "id": grant_id, "tenant_id": tenant.tenant_id, "agent_id": tenant.agent_id,
+            "purchase_request_id": purchase.request_id, "merchant_id": "acme",
+            "amount_minor": purchase.amount_minor, "currency": "INR",
+            "grant_hash": uuid.uuid4().bytes * 2, "hash_key_id": "local", "status": "ISSUED",
+            "expires_at": min(GRANT_ISSUED + timedelta(minutes=5), deadline),
+            "created_at": GRANT_ISSUED, "updated_at": GRANT_ISSUED,
+            "claimed_at": None, "closed_at": None})  # fmt: skip
+        tenant.conn.execute(
+            "UPDATE agentpay.purchase_requests SET status = 'AUTHORIZED', updated_at = %s"
+            " WHERE id = %s",
+            (GRANT_ISSUED, purchase.request_id),
+        )
+    return grant_id
+
+
+def _grant(tenant: Tenant, grant_id: uuid.UUID) -> tuple[str, datetime | None]:
+    row = tenant.conn.execute(
+        "SELECT status, closed_at FROM agentpay.authorization_grants WHERE id = %s", (grant_id,)
+    ).fetchone()
+    assert row is not None
+    return row[0], row[1]
+
+
+def _grant_audit(tenant: Tenant) -> list[tuple[Any, ...]]:
+    return tenant.conn.execute(
+        "SELECT actor_type, resource_id, metadata FROM agentpay.audit_events"
+        " WHERE tenant_id = %s AND action = 'grant.expired'",
+        (tenant.tenant_id,),
+    ).fetchall()
+
+
+def test_an_authorized_request_expires_with_its_grant_and_hold_at_its_deadline(
+    engine: sa.Engine, tenant: Tenant
+) -> None:
+    tenant.bucket(reserved=400)
+    purchase = tenant.purchase(400, status="APPROVED", expires_at=NOW)
+    grant_id = _authorize(tenant, purchase, deadline=NOW)
+    store = scoped(engine, tenant)
+
+    early = run_pass(store, NOW - timedelta(microseconds=1))
+
+    assert early.expired == 0
+    assert _grant(tenant, grant_id) == ("ISSUED", None)
+    assert tenant.request(purchase)[0] == "AUTHORIZED"
+
+    result = run_pass(store, NOW)
+
+    assert (result.expired, result.failed) == (1, 0)
+    assert _grant(tenant, grant_id) == ("EXPIRED", NOW)
+    assert tenant.request(purchase) == ("EXPIRED", NOW)
+    assert tenant.hold(purchase) == ("EXPIRED", NOW)
+    assert tenant.reserved() == 0
+    [(actor_type, resource_id, metadata)] = _grant_audit(tenant)
+    assert (actor_type, resource_id) == ("system", purchase.request_id)
+    assert metadata == {
+        "grant_id": str(grant_id),
+        "expires_at": audit_timestamp(min(GRANT_ISSUED + timedelta(minutes=5), NOW)),
+    }
+    expired = {row[4]: row[7] for row in tenant.audit() if row[0] == "purchase_request.expired"}
+    assert expired[purchase.request_id]["from_status"] == "AUTHORIZED"
+    assert expired[purchase.request_id]["grant_id"] == str(grant_id)
+    assert expired[purchase.request_id]["source"] == "janitor"
+    reconciled(engine, tenant)
+    assert run_pass(store, NOW).expired == 0  # nothing left: counters and audit move once
+    assert len(_grant_audit(tenant)) == 1
+
+
+def test_an_executing_request_is_never_a_candidate_however_late(
+    engine: sa.Engine, tenant: Tenant
+) -> None:
+    tenant.bucket(reserved=500)
+    purchase = tenant.purchase(500, status="APPROVED", expires_at=DUE)
+    grant_id = _authorize(tenant, purchase)
+    claimed_at = GRANT_ISSUED + timedelta(seconds=10)
+    tenant.conn.execute(
+        "UPDATE agentpay.authorization_grants SET status = 'CLAIMED', claimed_at = %s,"
+        " updated_at = %s WHERE id = %s",
+        (claimed_at, claimed_at, grant_id),
+    )
+    tenant.conn.execute(
+        "UPDATE agentpay.purchase_requests SET status = 'EXECUTING', updated_at = %s WHERE id = %s",
+        (claimed_at, purchase.request_id),
+    )
+    # A claim always inserts its execution (§19.9.2 step 10); without one the committed rows
+    # break reconciliation (e) for every later all-tenant check in the session database. Due
+    # in a century, so no worker sharing the database ever dispatches it.
+    tenant.conn.execute(
+        "INSERT INTO agentpay.execution_attempts (id, tenant_id, agent_id, purchase_request_id,"
+        " grant_id, merchant_id, amount_minor, currency, status, attempt_count, next_attempt_at,"
+        " outcome_uncertain, created_at, updated_at)"
+        " SELECT gen_random_uuid(), tenant_id, agent_id, purchase_request_id, id, merchant_id,"
+        " amount_minor, currency, 'PENDING', 0, %s, false, %s, %s"
+        " FROM agentpay.authorization_grants WHERE id = %s",
+        (claimed_at + timedelta(days=36_500), claimed_at, claimed_at, grant_id),
+    )
+
+    result = run_pass(scoped(engine, tenant), NOW + timedelta(days=3))
+
+    assert (result.expired, result.skipped, result.failed) == (0, 0, 0)
+    assert tenant.request(purchase)[0] == "EXECUTING"
+    assert _grant(tenant, grant_id) == ("CLAIMED", None)
+    assert tenant.hold(purchase) == ("HELD", None)
+    assert tenant.reserved() == 500
+    assert _grant_audit(tenant) == []
+
+
+def test_an_authorized_request_without_an_issued_grant_fails_and_changes_nothing(
+    engine: sa.Engine, tenant: Tenant, caplog: pytest.LogCaptureFixture
+) -> None:
+    """G1 must update one row; an AUTHORIZED request with no ISSUED grant is a broken
+    invariant: the transaction rolls back and the row is reported every pass."""
+    tenant.bucket(reserved=600)
+    purchase = tenant.purchase(600, status="APPROVED", expires_at=DUE)
+    tenant.conn.execute(
+        "UPDATE agentpay.purchase_requests SET status = 'AUTHORIZED', updated_at = %s"
+        " WHERE id = %s",
+        (GRANT_ISSUED, purchase.request_id),
+    )
+
+    try:
+        with caplog.at_level(logging.ERROR, logger=LOGGER):
+            result = run_pass(scoped(engine, tenant), NOW)
+
+        assert (result.expired, result.failed) == (0, 1)
+        assert FAILED_LOG in caplog.messages
+        assert tenant.request(purchase) == ("AUTHORIZED", GRANT_ISSUED)
+        assert tenant.hold(purchase) == ("HELD", None)
+        assert tenant.reserved() == 600
+        assert tenant.audit() == []
+    finally:
+        # Repair the broken invariant (give the request the ISSUED grant issue would have
+        # made): left as is, it fails every later all-tenant janitor pass and reconciliation
+        # (e) in the shared session database.
+        with tenant.conn.transaction():
+            _insert(tenant.conn, "authorization_grants", {
+                "id": uuid.uuid4(), "tenant_id": tenant.tenant_id, "agent_id": tenant.agent_id,
+                "purchase_request_id": purchase.request_id, "merchant_id": "acme",
+                "amount_minor": purchase.amount_minor, "currency": "INR",
+                "grant_hash": uuid.uuid4().bytes * 2, "hash_key_id": "local",
+                "status": "ISSUED", "expires_at": GRANT_ISSUED + timedelta(minutes=5),
+                "created_at": GRANT_ISSUED, "updated_at": GRANT_ISSUED,
+                "claimed_at": None, "closed_at": None})  # fmt: skip

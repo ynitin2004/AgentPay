@@ -19,9 +19,12 @@ from agentpay.application.create_policy_version import CreatePolicyVersion
 from agentpay.application.create_purchase_request import CreatePurchaseRequest
 from agentpay.application.create_tenant import CreateTenant
 from agentpay.application.deny_purchase_request import DenyPurchaseRequest
+from agentpay.application.execute_grant import ExecuteGrant
 from agentpay.application.get_agent import GetAgent
 from agentpay.application.get_current_policy import GetCurrentPolicy
+from agentpay.application.get_execution import GetExecution
 from agentpay.application.get_purchase_request import GetPurchaseRequest
+from agentpay.application.issue_grant import IssueGrant
 from agentpay.application.list_agents import ListAgents
 from agentpay.application.list_approval_queue import ListApprovalQueue
 from agentpay.application.list_policy_versions import ListPolicyVersions
@@ -31,6 +34,7 @@ from agentpay.application.ports import (
     AuthenticationUnavailableCause,
     AuthenticationUnavailableCounter,
     CredentialKeyring,
+    GrantKeyring,
     HumanTokenVerifier,
     RejectionRecordFailureCounter,
     RejectionRecordTable,
@@ -39,10 +43,12 @@ from agentpay.application.ports import (
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.application.register_agent import RegisterAgent
 from agentpay.application.revoke_agent import RevokeAgent
+from agentpay.application.revoke_grant import RevokeGrant
 from agentpay.application.rotate_credential import RotateCredential
 from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.application.update_agent import UpdateAgent
 from agentpay.audit.records import SecurityEventReason
+from agentpay.authorization.lifetime import DEFAULT_GRANT_TTL_SECONDS
 from agentpay.identity.human_access import HumanAuthority
 from agentpay.identity.scopes import Scope
 from agentpay.infrastructure.clock import SystemClock
@@ -58,16 +64,24 @@ from agentpay.infrastructure.settings import DEFAULT_RESERVATION_TTL_SECONDS, Se
 from agentpay.observability.metrics import AuthenticationMetrics
 from apps.api.auth import AgentAuthentication, AgentAuthServices, HumanAccess, ReaderAccess
 from apps.api.errors import install_error_handlers
+from apps.api.grant_schemas import render_execution
 from apps.api.health import ReadinessProbe, health_router
 from apps.api.middleware import RequestContextMiddleware
 from apps.api.purchase_schemas import render_purchase_request
 from apps.api.request_size import RequestBodyLimitMiddleware
 from apps.api.routers.agents import agents_router
 from apps.api.routers.approvals import approvals_router
+from apps.api.routers.authorizations import authorizations_router
+from apps.api.routers.executions import executions_router
 from apps.api.routers.policies import policies_router
 from apps.api.routers.purchase_requests import purchase_requests_router
 from apps.api.routers.tenants import tenants_router
-from apps.api.services import IdentityAdminServices, PolicyServices, PurchaseServices
+from apps.api.services import (
+    GrantServices,
+    IdentityAdminServices,
+    PolicyServices,
+    PurchaseServices,
+)
 
 
 def readiness_probe(checks: Sequence[ReadinessCheck], timeout_seconds: float) -> ReadinessProbe:
@@ -171,14 +185,44 @@ def purchase_services(
             render_purchase_request,
             reservation_ttl_seconds=reservation_ttl_seconds,
         ),
-        list_purchase_requests=ListPurchaseRequests(uow_factory),
-        get_purchase_request=GetPurchaseRequest(uow_factory),
+        list_purchase_requests=ListPurchaseRequests(uow_factory, clock),
+        get_purchase_request=GetPurchaseRequest(uow_factory, clock),
         # Approve and deny answer a human, so the stored 200 shows approver and note (§16.2).
         approve_purchase_request=ApprovePurchaseRequest(
             uow_factory, clock, ids, render_purchase_request
         ),
         deny_purchase_request=DenyPurchaseRequest(uow_factory, clock, ids, render_purchase_request),
         list_approval_queue=ListApprovalQueue(uow_factory, clock),
+        record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
+    )
+
+
+def grant_services(
+    uow_factory: UnitOfWorkFactory,
+    keyring: GrantKeyring,
+    record_failures: RejectionRecordFailureCounter,
+    counter: SecurityEventCounter,
+    *,
+    grant_ttl_seconds: int = DEFAULT_GRANT_TTL_SECONDS,
+) -> GrantServices:
+    """Wire issue, execute, revoke and the execution read (DATA_MODEL §19.9, API_SPEC
+    §17.3-§17.6). ``keyring`` comes from ``grant_keyring_from_settings``, which the process
+    entrypoint calls at startup (ADR-124); ``grant_ttl_seconds`` outside 30-3600 raises
+    ``ValueError`` here (ADR-114)."""
+    clock = SystemClock()
+    ids = UuidV7Generator()
+    return GrantServices(
+        issue_grant=IssueGrant(
+            uow_factory,
+            clock,
+            ids,
+            TokenSecretGenerator(),
+            keyring,
+            grant_ttl_seconds=grant_ttl_seconds,
+        ),
+        execute_grant=ExecuteGrant(uow_factory, clock, ids, keyring, render_execution),
+        revoke_grant=RevokeGrant(uow_factory, clock, ids),
+        get_execution=GetExecution(uow_factory),
         record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
     )
 
@@ -190,14 +234,16 @@ def create_app(
     identity_admin: IdentityAdminServices | None = None,
     policies: PolicyServices | None = None,
     purchases: PurchaseServices | None = None,
+    grants: GrantServices | None = None,
 ) -> FastAPI:
     """Build the API. ``readiness_checks`` defaults to ``dependency_readiness_checks``.
 
     ``agent_auth`` is what every endpoint authenticates with; without it they answer
     ``503 authentication_unavailable`` (fail closed). The human-only endpoints also need
     ``identity_admin`` (tenants and agents) or ``policies`` (policy endpoints), and the
-    purchase-request endpoint ``purchases``; each fails closed the same way without it. The
-    process entrypoint always supplies all of them.
+    purchase-request endpoint ``purchases``, and the grant and execution endpoints ``grants``;
+    each fails closed the same way without it. The process entrypoint always supplies all of
+    them.
 
     Raises ``ValueError`` if ``readiness_checks`` is empty: ``/readyz`` must check at least one
     dependency, or it would report ready with nothing verified.
@@ -234,12 +280,41 @@ def create_app(
     # OQ-M4-1 (ADR-099): approver only; no agent scope and no other role reaches these.
     approver_access = HumanAccess(purchase_auth).approver
     app.include_router(approvals_router(approver_access, purchases))
+    grant_auth = agent_auth if grants is not None else None
+    # ADR-113: only the owning agent issues and executes (the use cases scope by agent).
+    grant_agent = AgentAuthentication(grant_auth).context(Scope.EXECUTION_CREATE)
+    grant_reader = ReaderAccess(grant_auth)
     app.include_router(
         purchase_requests_router(
             purchase_access.context(Scope.PURCHASE_CREATE),
             purchase_reader,
             approver_access,
             purchases,
+            grant_agent,
+            grants,
+        )
+    )
+    # ADR-115: the bound agent, or a tenant admin or approver of its tenant, may revoke.
+    app.include_router(
+        authorizations_router(
+            grant_agent,
+            grant_reader.agent_or_human(
+                Scope.EXECUTION_CREATE,
+                (HumanAuthority.TENANT_ADMIN, HumanAuthority.APPROVER),
+                reported=HumanAuthority.APPROVER,
+            ),
+            grants,
+        )
+    )
+    # ADR-125: an agent reads its own executions; tenant admins and approvers read all.
+    app.include_router(
+        executions_router(
+            grant_reader.agent_or_human(
+                Scope.EXECUTION_READ,
+                (HumanAuthority.TENANT_ADMIN, HumanAuthority.APPROVER),
+                reported=HumanAuthority.APPROVER,
+            ),
+            grants,
         )
     )
     return app

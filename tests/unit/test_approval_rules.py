@@ -8,6 +8,7 @@ then decide.
 from __future__ import annotations
 
 import itertools
+import unicodedata
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -564,6 +565,12 @@ def test_outcomes_map_to_request_statuses() -> None:
         ("e\u0301" * NOTE_MAX_LENGTH, "\u00e9" * NOTE_MAX_LENGTH),
         ("inner  spaces are not edges", "inner  spaces are not edges"),
         ("agp without underscore", "agp without underscore"),
+        # Neighbours of the refused U+2028-U+2029 and U+FFF9-U+FFFB ranges are not controls.
+        ("a\u2027b", "a\u2027b"),
+        ("a\u202fb", "a\u202fb"),
+        ("a\ufff8b", "a\ufff8b"),
+        ("a\ufffcb", "a\ufffcb"),
+        ("a\u00a0b", "a\u00a0b"),
     ],
 )
 def test_valid_notes(note: str | None, stored: str | None) -> None:
@@ -586,6 +593,12 @@ def test_valid_notes(note: str | None, stored: str | None) -> None:
         "zwsp\u200b",
         "\ufeffbom",
         "\u2028",
+        # Invisible line/format controls, refused anywhere as a defensive choice (M5-00a).
+        "line\u2028separator",
+        "paragraph\u2029separator",
+        "anchor\ufff9annotation",
+        "separator\ufffaannotation",
+        "terminator\ufffbannotation",
         "has agp_ inside",
         "AGP_UPPER",
         "ag\u00adp_soft-hyphen",
@@ -599,6 +612,24 @@ def test_invalid_notes_refused_without_echo(note: str) -> None:
     if len(note) > 3:
         assert note not in str(exc.value)
         assert note not in exc.value.detail
+
+
+def test_control_rule_refuses_exactly_cc_and_the_invisible_controls() -> None:
+    # Every code point, inside a note: refused as a control exactly when it is Unicode Cc or
+    # one of the five invisible line/format controls refused defensively (M5-00a).
+    extras = {0x2028, 0x2029, 0xFFF9, 0xFFFA, 0xFFFB}
+    refused = set()
+    for code_point in range(0x110000):
+        char = chr(code_point)
+        if unicodedata.category(char) == "Cs":
+            continue
+        try:
+            validate_note(f"a{char}b")
+        except InvalidNoteError as exc:
+            if exc.detail == "Must not contain control characters.":
+                refused.add(code_point)
+    expected = {cp for cp in range(0x110000) if unicodedata.category(chr(cp)) == "Cc"} | extras
+    assert refused == expected
 
 
 @pytest.mark.parametrize("bad", [1, b"bytes", ["x"]])

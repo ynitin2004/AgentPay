@@ -1,11 +1,13 @@
-"""The expiry janitor pass: expire due open purchase requests and their holds (DATA_MODEL
-§18.9, ADR-109; replaces the M3 reservation-driven pass of §17.8; F-72, F-73, F-75).
+"""The expiry janitor pass: expire due open purchase requests, their unclaimed grants and their
+holds (DATA_MODEL §18.9, §19.12; ADR-109, ADR-128; replaces the M3 reservation-driven pass of
+§17.8; F-72, F-73, F-75).
 
-Candidates come from ``purchase_requests`` (``PENDING_APPROVAL`` or ``APPROVED``, due), so that,
-like every other mutation of an existing purchase, each transaction locks the request first
-(ADR-050, §18.12): request ``FOR UPDATE SKIP LOCKED`` -> reservation -> bucket. One request per
-transaction keeps at most one bucket lock per transaction, and confines a busy row (``busy``)
-or any database error (``failed``, ADR-098) to that one request.
+Candidates come from ``purchase_requests`` (``PENDING_APPROVAL``, ``APPROVED`` or, from M5,
+``AUTHORIZED``, due; never ``EXECUTING``), so that, like every other mutation of an existing
+purchase, each transaction locks the request first (ADR-050, §19.17): request ``FOR UPDATE SKIP
+LOCKED`` -> grant (``AUTHORIZED``) -> reservation -> bucket. One request per transaction keeps
+at most one bucket lock per transaction, and confines a busy row (``busy``) or any database
+error (``failed``, ADR-098) to that one request.
 
 Correctness never depends on this job: until it runs, a due hold keeps counting against the
 budget (it can only refuse spend), and approve/deny treat a due request as expired (§18.8 A3).
@@ -71,9 +73,9 @@ class PurchaseRequestExpiryStore(Protocol):
     def due_candidates(
         self, now: datetime, limit: int, after: ExpiryCandidate | None
     ) -> Sequence[ExpiryCandidate]:
-        """At most ``limit`` requests in ``PENDING_APPROVAL`` or ``APPROVED`` with
-        ``expires_at <= now``, all tenants, in ``(expires_at, id)`` order, strictly after
-        ``after`` in that order. One statement, no lock."""
+        """At most ``limit`` requests in ``OPEN_STATUSES`` (``PENDING_APPROVAL``, ``APPROVED``,
+        ``AUTHORIZED``) with ``expires_at <= now``, all tenants, in ``(expires_at, id)``
+        order, strictly after ``after`` in that order. One statement, no lock."""
         ...
 
     def transaction(self) -> AbstractContextManager[UnitOfWork]:

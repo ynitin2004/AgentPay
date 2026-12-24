@@ -93,6 +93,19 @@ jobs:
       AGENTPAY_POSTGRES_DB: agentpay
       AGENTPAY_POSTGRES_MIGRATION_PASSWORD: agentpay-local-only
       AGENTPAY_POSTGRES_APP_PASSWORD: agentpay-local-only
+      # Merchant simulator (DATA_MODEL §19.14, §19.19), read by bootstrap-simulator.sh and
+      # `python -m apps.merchant_simulator migrate`. Local-only literals, not secrets.
+      SIMULATOR_PASSWORD: agentpay-local-only
+      SIMULATOR_POSTGRES_HOST: localhost
+      SIMULATOR_POSTGRES_PORT: "5432"
+      SIMULATOR_POSTGRES_PASSWORD: agentpay-local-only
+      SIMULATOR_SERVICE_TOKEN: agentpay-local-only-simulator-service
+      SIMULATOR_ADMIN_TOKEN: agentpay-local-only-simulator-admin
+      AGENTPAY_SIMULATOR_BASE_URL: http://127.0.0.1:8090
+      AGENTPAY_SIMULATOR_SERVICE_TOKEN: agentpay-local-only-simulator-service
+      # Grant hash key (ADR-124): the local-only literal, for any step that starts the API.
+      AGENTPAY_GRANT_HASH_KEY: agentpay-local-only
+      AGENTPAY_GRANT_HASH_KEY_ID: local
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -116,6 +129,18 @@ jobs:
           AGENTPAY_POSTGRES_MIGRATION_PASSWORD="$MIGRATION_PASSWORD" \
           AGENTPAY_POSTGRES_APP_PASSWORD="$APP_PASSWORD" \
           sh infra/postgres/bootstrap-roles.sh
+      # After bootstrap-roles.sh, against the same cluster, exactly as the script's header
+      # documents (DATA_MODEL §19.14).
+      - name: Bootstrap merchant simulator database and role
+        run: |
+          PGHOST=localhost PGPORT=5432 PGUSER=postgres PGPASSWORD="$POSTGRES_PASSWORD" \
+          PGDATABASE=agentpay SIMULATOR_POSTGRES_PASSWORD="$SIMULATOR_PASSWORD" \
+          sh infra/postgres/bootstrap-simulator.sh
+      # Applies schema.sql as the merchant_simulator role; twice, because migrate is idempotent.
+      - name: Merchant simulator schema (migrate, twice)
+        run: |
+          uv run python -m apps.merchant_simulator migrate
+          uv run python -m apps.merchant_simulator migrate
       - name: alembic upgrade head
         run: uv run alembic upgrade head
       - name: alembic downgrade base

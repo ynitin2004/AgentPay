@@ -53,6 +53,14 @@ class ProblemCode(StrEnum):
     # M4 approve and deny (API_SPEC §2.2 "Added in M4", §16.3).
     PURCHASE_REQUEST_NOT_PENDING = "purchase_request_not_pending"
     PURCHASE_REQUEST_BUSY = "purchase_request_busy"
+    # M5 grants and execution (API_SPEC §17.13).
+    PURCHASE_REQUEST_NOT_APPROVED = "purchase_request_not_approved"
+    PURCHASE_REQUEST_REVALIDATION_DENIED = "purchase_request_revalidation_denied"
+    APPROVAL_REQUIRED = "approval_required"
+    GRANT_NOT_USABLE = "grant_not_usable"
+    GRANT_BINDING_MISMATCH = "grant_binding_mismatch"
+    GRANT_NOT_REVOCABLE = "grant_not_revocable"
+    INVALID_GRANT = "invalid_grant"
 
 
 _TITLES: dict[ProblemCode, str] = {
@@ -88,6 +96,13 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.BUDGET_BUSY: "Budget busy",
     ProblemCode.PURCHASE_REQUEST_NOT_PENDING: "Purchase request not pending",
     ProblemCode.PURCHASE_REQUEST_BUSY: "Purchase request busy",
+    ProblemCode.PURCHASE_REQUEST_NOT_APPROVED: "Purchase request not approved",
+    ProblemCode.PURCHASE_REQUEST_REVALIDATION_DENIED: "Purchase request denied on re-evaluation",
+    ProblemCode.APPROVAL_REQUIRED: "Approval required",
+    ProblemCode.GRANT_NOT_USABLE: "Grant not usable",
+    ProblemCode.GRANT_BINDING_MISMATCH: "Grant binding mismatch",
+    ProblemCode.GRANT_NOT_REVOCABLE: "Grant not revocable",
+    ProblemCode.INVALID_GRANT: "Invalid grant",
 }
 
 

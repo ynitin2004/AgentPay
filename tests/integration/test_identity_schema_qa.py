@@ -55,6 +55,9 @@ ALL_TABLES = (
     "spending_reservations",
     # DATA_MODEL §18.3 (M4-03)
     "approvals",
+    # DATA_MODEL §19.3 (M5-03)
+    "authorization_grants",
+    "execution_attempts",
 )
 EVENT_TABLES = ("audit_events", "security_events")
 
@@ -231,6 +234,17 @@ NULLABLE: dict[str, set[str]] = {
         "revalidation_reason_codes",
         "revalidation_policy_version_id",
     },
+    # DATA_MODEL §19.3: set by a claim / a close only.
+    "authorization_grants": {"claimed_at", "closed_at"},
+    # DATA_MODEL §19.3: dispatch and outcome columns.
+    "execution_attempts": {
+        "lease_expires_at",
+        "last_error_code",
+        "failure_code",
+        "simulator_reference",
+        "result_recorded_at",
+        "completed_at",
+    },
 }
 
 
@@ -320,6 +334,37 @@ def test_every_required_column_rejects_an_explicit_null(
             "outcome": "DENIED",
             "decided_at": NOW,
         },
+        "authorization_grants": {
+            "id": _id(),
+            "tenant_id": tenant.tenant_id,
+            "agent_id": _id(),
+            "purchase_request_id": _id(),
+            "merchant_id": "acme",
+            "amount_minor": 1,
+            "currency": "INR",
+            "grant_hash": b"\x01" * 32,
+            "hash_key_id": "local",
+            "status": "ISSUED",
+            "expires_at": NOW + timedelta(minutes=5),
+            "created_at": NOW,
+            "updated_at": NOW,
+        },
+        "execution_attempts": {
+            "id": _id(),
+            "tenant_id": tenant.tenant_id,
+            "agent_id": _id(),
+            "purchase_request_id": _id(),
+            "grant_id": _id(),
+            "merchant_id": "acme",
+            "amount_minor": 1,
+            "currency": "INR",
+            "status": "PENDING",
+            "attempt_count": 0,
+            "next_attempt_at": NOW,
+            "outcome_uncertain": False,
+            "created_at": NOW,
+            "updated_at": NOW,
+        },
     }
 
     checked = 0
@@ -333,7 +378,9 @@ def test_every_required_column_rejects_an_explicit_null(
     # 57 columns in DATA_MODEL §3, 15 of them nullable; 51 in §16.3, 6 of them nullable;
     # 21 in §17.3, 1 of them nullable. M4 (§18.3): §16.3 tables gain 2 columns, both nullable,
     # and idempotency_records.agent_id becomes nullable; approvals has 12, 4 of them nullable.
-    assert checked == (57 - 15) + ((51 + 2) - (6 + 3)) + (21 - 1) + (12 - 4)
+    # M5 (§19.3): authorization_grants has 15, 2 of them nullable; execution_attempts has 20,
+    # 6 of them nullable.
+    assert checked == (57 - 15) + ((51 + 2) - (6 + 3)) + (21 - 1) + (12 - 4) + (15 - 2) + (20 - 6)
 
 
 def _valid_m2_rows(tenant: Tenant) -> dict[str, dict[str, Any]]:
@@ -640,16 +687,57 @@ def test_valid_rows_survive_upgrade_and_downgrade_unchanged(
         tenant = _new_tenant(conn, name="Caf" + chr(0xE9) + " tenant")
         agent = tenant.agent("team " + chr(0x1F469) + chr(0x200D) + chr(0x1F4BB))
         tenant.credential(agent, scopes=[])
-        tenant.credential(tenant.agent(), scopes=["purchase:create", "purchase:read"])
+        creator_scopes = ["purchase:create", "purchase:read"]
+        # M5 (3ce4f2d51d45, ADR-133) backfills the execution scopes onto a credential that
+        # holds purchase:create and is active by the database clock at upgrade. The lifetimes
+        # are anchored to the wall clock, not to NOW, so the same credential is backfilled on
+        # every run date: one active for a year from now, one that lapsed long ago, one revoked.
+        issued = datetime.now(UTC).replace(microsecond=0)
+        creator = tenant.credential(
+            tenant.agent(),
+            scopes=creator_scopes,
+            created_at=issued,
+            expires_at=issued + timedelta(hours=8760),
+        )
+        lapsed_at = issued - timedelta(days=400)
+        tenant.credential(
+            tenant.agent(),
+            scopes=creator_scopes,
+            created_at=lapsed_at,
+            expires_at=lapsed_at + timedelta(hours=24),
+        )
+        tenant.credential(
+            tenant.agent(),
+            scopes=creator_scopes,
+            created_at=issued,
+            expires_at=issued + timedelta(hours=8760),
+            revoked_at=issued,
+            revocation_reason="AGENT_REVOKED",
+        )
         _insert(conn, "audit_events", _audit_row(tenant.tenant_id, correlation_id="agp-1"))
         _insert(conn, "security_events", _security_row(correlation_id="x_agp"))
         rows = _snapshot(conn, tables)
     assert all(rows.values())
+    assert len(rows["agent_credentials"]) == 4
+    # On the way to head only the active creator changes; nothing else does.
+    at_head = rows | {
+        "agent_credentials": [
+            (r[0] | {"scopes": ["execution:create", "execution:read", *r[0]["scopes"]]},)
+            if r[0]["id"] == str(creator)
+            else r
+            for r in rows["agent_credentials"]
+        ]
+    }
+    assert at_head != rows
 
-    for step in (("upgrade", HARDENING), ("downgrade", PRE_HARDENING), ("upgrade", "head")):
+    for step, expected in (
+        (("upgrade", HARDENING), rows),
+        (("downgrade", PRE_HARDENING), rows),
+        (("upgrade", "head"), at_head),
+    ):
         _alembic_ok(postgres, db, *step)
         with postgres.connect_migrator(db) as conn:
-            assert _snapshot(conn, tables) == rows, step
+            assert _snapshot(conn, tables) == expected, step
 
 
 def _snapshot(conn: psycopg.Connection, tables: tuple[str, ...]) -> dict[str, list[Any]]:

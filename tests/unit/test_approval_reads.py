@@ -196,14 +196,14 @@ def test_a_human_reader_gets_the_whole_approval() -> None:
     store = IdentityStore()
     rid = _seed(store, expires_at=NOW + timedelta(minutes=10), status=PurchaseStatus.DENIED)
     approval_id = _decide(store, rid, action=ApprovalAction.DENY)
-    view = GetPurchaseRequest(store.factory)(_human(), rid)
+    view = GetPurchaseRequest(store.factory, FixedClock(NOW))(_human(), rid)
     assert view.approval is not None
     assert (view.approval.approval_id, view.approval.approver_id, view.approval.note) == (
         approval_id,
         APPROVER,
         NOTE,
     )
-    (listed,) = ListPurchaseRequests(store.factory)(_human()).items
+    (listed,) = ListPurchaseRequests(store.factory, FixedClock(NOW))(_human()).items
     assert listed.approval == view.approval
 
 
@@ -212,8 +212,8 @@ def test_an_agent_reader_never_gets_the_approver_or_the_note() -> None:
     rid = _seed(store, expires_at=NOW + timedelta(minutes=10), status=PurchaseStatus.DENIED)
     approval_id = _decide(store, rid, action=ApprovalAction.APPROVE)
     for view in (
-        GetPurchaseRequest(store.factory)(_agent(), rid),
-        *ListPurchaseRequests(store.factory)(_agent()).items,
+        GetPurchaseRequest(store.factory, FixedClock(NOW))(_agent(), rid),
+        *ListPurchaseRequests(store.factory, FixedClock(NOW))(_agent()).items,
     ):
         approval = view.approval
         assert approval is not None
@@ -230,7 +230,7 @@ def test_an_agent_reader_never_gets_the_approver_or_the_note() -> None:
 def test_as_seen_by_agent_leaves_a_view_without_approval_unchanged() -> None:
     store = IdentityStore()
     rid = _seed(store, expires_at=NOW + timedelta(minutes=10))
-    view = GetPurchaseRequest(store.factory)(_human(), rid)
+    view = GetPurchaseRequest(store.factory, FixedClock(NOW))(_human(), rid)
     assert view.approval is None
     assert as_seen_by_agent(view) is view
 
@@ -242,10 +242,15 @@ def test_the_representation_carries_expires_at_and_approval_last() -> None:
     store = IdentityStore()
     rid = _seed(store, expires_at=NOW + timedelta(minutes=10), status=PurchaseStatus.DENIED)
     approval_id = _decide(store, rid, action=ApprovalAction.DENY)
-    human = json.loads(render_purchase_request(GetPurchaseRequest(store.factory)(_human(), rid)))
-    agent = json.loads(render_purchase_request(GetPurchaseRequest(store.factory)(_agent(), rid)))
+    human = json.loads(
+        render_purchase_request(GetPurchaseRequest(store.factory, FixedClock(NOW))(_human(), rid))
+    )
+    agent = json.loads(
+        render_purchase_request(GetPurchaseRequest(store.factory, FixedClock(NOW))(_agent(), rid))
+    )
 
-    assert list(human)[-3:] == ["updated_at", "expires_at", "approval"]
+    # M5 (API_SPEC §17.11) appends grant and execution after approval.
+    assert list(human)[-5:] == ["updated_at", "expires_at", "approval", "grant", "execution"]
     assert human["expires_at"] == "2026-12-18T10:10:00.000000Z"
     assert human["approval"] == {
         "approval_id": str(approval_id),
@@ -258,14 +263,16 @@ def test_the_representation_carries_expires_at_and_approval_last() -> None:
     }
     assert agent["approval"] == {**human["approval"], "approver": None, "note": None}
     assert NOTE.encode() not in render_purchase_request(
-        GetPurchaseRequest(store.factory)(_agent(), rid)
+        GetPurchaseRequest(store.factory, FixedClock(NOW))(_agent(), rid)
     )
 
 
 def test_a_deny_decision_has_null_expires_at_and_approval() -> None:
     store = IdentityStore()
     rid = _seed(store, expires_at=None, status=PurchaseStatus.DENIED)
-    body = json.loads(render_purchase_request(GetPurchaseRequest(store.factory)(_human(), rid)))
+    body = json.loads(
+        render_purchase_request(GetPurchaseRequest(store.factory, FixedClock(NOW))(_human(), rid))
+    )
     assert (body["expires_at"], body["approval"]) == (None, None)
 
 

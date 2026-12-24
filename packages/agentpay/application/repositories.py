@@ -22,6 +22,8 @@ from typing import Protocol
 from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
+from agentpay.domain.execution import AttemptErrorCode, ExecutionStatus, FailureCode
+from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
@@ -493,11 +495,35 @@ class PurchaseRequestRepository(Protocol):
         ...
 
     def lock(
-        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, skip_locked: bool
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        skip_locked: bool,
+        agent_id: uuid.UUID | None = None,
     ) -> LockedPurchaseRequest | None:
         """``SELECT ... FOR UPDATE`` (``SKIP LOCKED`` when ``skip_locked``), position 6 of the
-        global lock order (DATA_MODEL §18.12). ``None`` when absent, or, with ``skip_locked``,
-        when another transaction holds the row."""
+        global lock order (DATA_MODEL §18.12, §19.17). With ``agent_id``, only that agent's
+        request (``AND agent_id = :a``, DATA_MODEL §19.9.1 step 2), so another agent's row is
+        never locked. ``None`` when absent, or, with ``skip_locked``, when another transaction
+        holds the row."""
+        ...
+
+    def transition(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        from_status: PurchaseStatus,
+        to_status: PurchaseStatus,
+        now: datetime,
+        before_deadline: bool = False,
+    ) -> bool:
+        """An M5 move of the request (DATA_MODEL §19.9): ``UPDATE ... SET status = to_status,
+        updated_at = GREATEST(updated_at, now) WHERE tenant_id AND id AND status =
+        from_status`` (with ``before_deadline`` also ``AND expires_at > now``, the late-revoke
+        guard of §19.9.3 step 5). ``True`` if one row changed. ``ValueError`` for a move the
+        domain transition table does not allow; expiry has its own method (``expire``)."""
         ...
 
     def expire(
@@ -529,6 +555,20 @@ class PurchaseRequestRepository(Protocol):
         """§18.8 step 7: ``UPDATE ... SET status = to_status, updated_at = GREATEST(updated_at,
         now) WHERE tenant_id AND id AND status = 'PENDING_APPROVAL'``; ``True`` if one row
         changed. ``to_status`` is ``APPROVED`` or ``DENIED``."""
+        ...
+
+    # M5-06 (execution worker, DATA_MODEL §19.10 TX-B step 4).
+    def settle_execution(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        to_status: PurchaseStatus,
+        now: datetime,
+    ) -> bool:
+        """``UPDATE ... SET status = to_status, updated_at = GREATEST(updated_at, now) WHERE
+        tenant_id AND id AND status = 'EXECUTING'``; ``True`` if one row changed. ``to_status``
+        is ``SUCCEEDED`` or ``FAILED``."""
         ...
 
 
@@ -581,8 +621,9 @@ class IdempotencyRecordRepository(Protocol):
         ...
 
     def delete_claim(self, tenant_id: uuid.UUID, record_id: uuid.UUID) -> bool:
-        """§18.8 step 4 (A3): delete this transaction's own claim while its response is still
-        empty, so the key is not consumed; ``True`` if one row was deleted."""
+        """§18.8 step 4 (A3), and from M5 §19.9.2 step 9 (an agent-scope ``execution.create``
+        claim): delete this transaction's own claim, of either kind, while its response is
+        still empty, so the key is not consumed; ``True`` if one row was deleted."""
         ...
 
 
@@ -642,6 +683,12 @@ class ApprovalRepository(Protocol):
 
     def purchase_request_of(self, tenant_id: uuid.UUID, approval_id: uuid.UUID) -> uuid.UUID | None:
         """The approval's purchase request, unlocked; ``None`` when absent."""
+        ...
+
+    def has_approved(self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID) -> bool:
+        """Whether the request has an approval with ``outcome = 'APPROVED'``, read through
+        ``approvals_purchase_key`` without a lock (approvals are immutable; DATA_MODEL §19.7
+        B3/B4)."""
         ...
 
 
@@ -760,6 +807,231 @@ class SpendingReservationRepository(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class GrantRow:
+    """One ``authorization_grants`` row (DATA_MODEL §19.3). The binding (tenant, agent,
+    request, merchant, amount, currency), ``expires_at`` and ``created_at`` never change."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    merchant_id: str
+    amount_minor: int
+    currency: str
+    grant_hash: bytes
+    hash_key_id: str
+    status: GrantStatus
+    expires_at: datetime
+    created_at: datetime
+    updated_at: datetime
+    claimed_at: datetime | None
+    closed_at: datetime | None
+
+    def __repr__(self) -> str:
+        # The hash is not a secret, but it never leaves the database layer (§19.6).
+        return f"GrantRow(id={self.id!s}, status={self.status.value})"
+
+
+@dataclass(frozen=True, slots=True)
+class ExpiredGrant:
+    """What step G1 (DATA_MODEL §19.12) changed: the grant's ID and its own ``expires_at``."""
+
+    id: uuid.UUID
+    expires_at: datetime
+
+
+class AuthorizationGrantRepository(Protocol):
+    """``authorization_grants`` (DATA_MODEL §19.3, §19.5, §19.9): insert, row locks and the
+    conditional status and hash updates the application role may make. Never ``DELETE``. Every
+    constraint or trigger violation propagates (``500``, §19.18): the use case checked first.
+    Position 7 of the global lock order, after the purchase request (§19.17)."""
+
+    def add(self, grant: GrantRow) -> None:
+        """Insert a new ``ISSUED`` grant (§19.9.1 step 8a)."""
+        ...
+
+    def lock_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> GrantRow | None:
+        """``SELECT ... FOR UPDATE`` the request's grant (``authorization_grants_purchase_key``,
+        §19.9.1 step 4); ``None`` when it has none."""
+        ...
+
+    def lock(
+        self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> GrantRow | None:
+        """``SELECT ... FOR UPDATE`` by primary key in ``tenant_id`` (and of ``agent_id`` when
+        given); ``None`` when absent."""
+        ...
+
+    def purchase_request_of(
+        self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> uuid.UUID | None:
+        """The grant's (immutable) purchase request, unlocked (§19.9.3 step 1); ``None`` when
+        the tenant (or the agent, when given) has no such grant."""
+        ...
+
+    def rekey(
+        self,
+        tenant_id: uuid.UUID,
+        grant_id: uuid.UUID,
+        *,
+        grant_hash: bytes,
+        hash_key_id: str,
+        now: datetime,
+    ) -> bool:
+        """Re-issue (§19.9.1 step 8b): new hash and key ID, ``updated_at = GREATEST(updated_at,
+        now)`` ``WHERE ... AND status = 'ISSUED' AND expires_at > now``. ``True`` if one row
+        changed."""
+        ...
+
+    def revoke(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, now: datetime) -> bool:
+        """``ISSUED -> REVOKED``, ``closed_at = now`` (§19.9.3 step 5, §19.7 at re-issue and
+        execute). ``True`` if one row changed."""
+        ...
+
+    def expire_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID, *, now: datetime
+    ) -> ExpiredGrant | None:
+        """Step G1 (§19.12): the request's ``ISSUED`` grant ``-> EXPIRED``, ``closed_at = now``.
+        What changed, or ``None`` when no ``ISSUED`` grant exists."""
+        ...
+
+    # M5-05b
+    def claim(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, now: datetime) -> bool:
+        """Execute claim (§19.9.2 step 10): ``ISSUED -> CLAIMED``, ``claimed_at = now``,
+        ``updated_at = GREATEST(updated_at, now)`` ``WHERE ... AND status = 'ISSUED' AND
+        expires_at > now`` (T-18). ``True`` if one row changed."""
+        ...
+
+    # M5-06 (execution worker, DATA_MODEL §19.10)
+    def lock_for_purchase(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> LockedGrant | None:
+        """``SELECT ... FOR UPDATE`` the purchase's grant (position 7 of the lock order,
+        §19.17), only the columns TX-B reads; ``None`` when it has none."""
+        ...
+
+    def consume(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, now: datetime) -> bool:
+        """``CLAIMED -> CONSUMED``, ``closed_at = now``, ``updated_at = GREATEST(updated_at,
+        now)``, conditional on ``status = 'CLAIMED'``; ``True`` if one row changed."""
+        ...
+
+
+# M5-05b
+@dataclass(frozen=True, slots=True)
+class ExecutionRow:
+    """One ``execution_attempts`` row (DATA_MODEL §19.3; ADR-125). ``id`` is the
+    ``execution_id``. The binding (tenant, agent, request, grant, merchant, amount, currency)
+    and ``created_at`` never change."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    grant_id: uuid.UUID
+    merchant_id: str
+    amount_minor: int
+    currency: str
+    status: ExecutionStatus
+    attempt_count: int
+    next_attempt_at: datetime
+    lease_expires_at: datetime | None
+    outcome_uncertain: bool
+    last_error_code: AttemptErrorCode | None
+    failure_code: FailureCode | None
+    simulator_reference: str | None
+    result_recorded_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    completed_at: datetime | None
+
+    def __repr__(self) -> str:
+        return f"ExecutionRow(id={self.id!s}, status={self.status.value})"
+
+
+# M5-05b
+class ExecutionAttemptRepository(Protocol):
+    """``execution_attempts`` (DATA_MODEL §19.3, §19.5, §19.9.2, §19.9.4). Never ``DELETE``.
+    Every constraint or trigger violation propagates (``500``, §19.18). Position 8 of the
+    global lock order (§19.17); the claim's insert is a fresh row nobody else can know."""
+
+    def add(self, execution: ExecutionRow) -> None:
+        """Insert the ``PENDING`` execution of a claim (§19.9.2 step 10)."""
+        ...
+
+    def get(
+        self, tenant_id: uuid.UUID, execution_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> ExecutionRow | None:
+        """Unlocked read by primary key in ``tenant_id`` (and of ``agent_id`` when given),
+        §19.9.4; ``None`` when absent."""
+        ...
+
+    def id_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> uuid.UUID | None:
+        """The request's execution ID through ``execution_attempts_purchase_key``, unlocked
+        (the execute replay's ``Location``, §19.9.2 step 3); ``None`` when it has none."""
+        ...
+
+    # M5-06 (execution worker, DATA_MODEL §19.10). Every write is fenced on ``status =
+    # 'PENDING' AND attempt_count = :n`` (ADR-051); a write that matches nothing is not an error.
+
+    def exhausted(
+        self, now: datetime, *, max_attempts: int, limit: int
+    ) -> list[ExhaustedExecution]:
+        """The finalize scan: ``PENDING``, ``next_attempt_at <= now``, ``attempt_count >=
+        max_attempts``, all tenants, in ``(next_attempt_at, id)`` order. No lock."""
+        ...
+
+    def claim_due(
+        self, now: datetime, *, lease_seconds: int, max_attempts: int
+    ) -> DispatchedExecution | None:
+        """TX-A's one statement: lease the first due row below the bound (``FOR UPDATE SKIP
+        LOCKED``), ``attempt_count + 1``; a re-dispatch after an expired lease sets
+        ``outcome_uncertain`` and ``LEASE_EXPIRED``. ``None`` when nothing is due."""
+        ...
+
+    def schedule_retry(
+        self,
+        tenant_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        *,
+        attempt_count: int,
+        now: datetime,
+        delay_seconds: float,
+        error_code: AttemptErrorCode,
+        outcome_uncertain: bool,
+    ) -> bool:
+        """TX-R's one statement (fenced, ``lease_expires_at IS NOT NULL``): clear the lease,
+        ``next_attempt_at = now + delay``, ``outcome_uncertain = outcome_uncertain OR :flag``
+        (never cleared); ``True`` if one row changed."""
+        ...
+
+    def settle(
+        self,
+        tenant_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        *,
+        attempt_count: int,
+        now: datetime,
+        to_status: ExecutionStatus,
+        failure_code: FailureCode | None,
+        simulator_reference: str | None,
+        result_recorded_at: datetime | None,
+        error_code: AttemptErrorCode | None,
+        outcome_uncertain: bool,
+        finalize_leased: bool | None,
+    ) -> SettledExecution | None:
+        """TX-B step 3. Fenced. ``finalize_leased`` ``None`` (after a dispatch): also
+        ``lease_expires_at IS NOT NULL``. From the finalize scan: also ``next_attempt_at <= now``
+        and the lease still set exactly when ``finalize_leased`` (the state the decision was made
+        on). ``error_code`` ``None`` keeps the stored one; ``outcome_uncertain`` is OR'd in.
+        ``None`` when no row matched (stale worker or already settled)."""
+        ...
+
+
 class AuditEventRepository(Protocol):
     def add(self, record: AuditRecord) -> None: ...
 
@@ -771,3 +1043,55 @@ class SecurityEventRepository(Protocol):
         """Insert. The table has no foreign key, so this takes no lock on any other row and
         cannot change the identity lock order of the transaction it runs in (ADR-063)."""
         ...
+
+
+# --- M5-06: the worker's row views (DATA_MODEL §19.10). ---
+
+
+@dataclass(frozen=True, slots=True)
+class LockedGrant:
+    """The grant columns TX-B reads under the grant row lock (§19.10 step 2)."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    status: GrantStatus
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchedExecution:
+    """An execution leased by TX-A: the row after the claim (§19.10). ``attempt_count`` is the
+    fence every later write of this dispatch carries."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    merchant_id: str
+    amount_minor: int
+    currency: str
+    attempt_count: int
+    outcome_uncertain: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ExhaustedExecution:
+    """A due ``PENDING`` execution at or past the dispatch bound (the finalize scan, §19.10).
+    ``leased`` is whether its last dispatch's lease was still set (the worker died in flight)."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    attempt_count: int
+    outcome_uncertain: bool
+    leased: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SettledExecution:
+    """What TX-B step 3 wrote (``RETURNING``), for the audit row."""
+
+    id: uuid.UUID
+    grant_id: uuid.UUID
+    status: ExecutionStatus
+    attempt_count: int
+    last_error_code: AttemptErrorCode | None

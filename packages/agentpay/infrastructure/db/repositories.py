@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import sqlalchemy as sa
@@ -32,6 +32,8 @@ from agentpay.application.errors import (
 )
 from agentpay.application.purchase_views import (
     ApprovalView,
+    PurchaseExecutionView,
+    PurchaseGrantView,
     PurchaseRequestView,
     ReservationView,
     RevalidationView,
@@ -42,14 +44,21 @@ from agentpay.application.repositories import (
     ApprovalRow,
     BudgetBucketRow,
     CredentialRow,
+    DispatchedExecution,
+    ExecutionRow,
+    ExhaustedExecution,
+    ExpiredGrant,
+    GrantRow,
     HumanAuthorityRow,
     HumanIdempotencyRecordRow,
     HumanPrincipalRow,
     IdempotencyRecordRow,
+    LockedGrant,
     LockedPurchaseRequest,
     PolicyLimitRow,
     PolicyVersionRow,
     PurchaseRequestRow,
+    SettledExecution,
     SpendingPolicyRow,
     SpendingReservationRow,
     TenantMembershipRow,
@@ -57,7 +66,10 @@ from agentpay.application.repositories import (
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
+from agentpay.domain.execution import AttemptErrorCode, ExecutionStatus, FailureCode
+from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
+from agentpay.domain.purchase import can_transition as purchase_can_transition
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import (
@@ -73,7 +85,9 @@ from agentpay.infrastructure.db.tables import (
     agents,
     approvals,
     audit_events,
+    authorization_grants,
     budget_buckets,
+    execution_attempts,
     human_principals,
     idempotency_records,
     policy_limits,
@@ -1013,7 +1027,12 @@ class SqlPurchaseRequestRepository:
         return [_purchase_view(row) for row in self._connection.execute(statement).mappings()]
 
     def lock(
-        self, tenant_id: uuid.UUID, request_id: uuid.UUID, *, skip_locked: bool
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        skip_locked: bool,
+        agent_id: uuid.UUID | None = None,
     ) -> LockedPurchaseRequest | None:
         # FOR UPDATE needs the UPDATE column grant on status, updated_at (§18.5). A lock-wait
         # timeout (skip_locked=False) propagates; the caller decides what it means (§18.13).
@@ -1032,6 +1051,9 @@ class SqlPurchaseRequestRepository:
             .where(_pr.tenant_id == tenant_id, _pr.id == request_id)
             .with_for_update(skip_locked=skip_locked)
         )
+        if agent_id is not None:
+            # §19.9.1 step 2: another agent's request is never locked, only "not found".
+            statement = statement.where(_pr.agent_id == agent_id)
         row = self._connection.execute(statement).mappings().one_or_none()
         if row is None:
             return None
@@ -1104,6 +1126,62 @@ class SqlPurchaseRequestRepository:
         )
         return result.rowcount == 1
 
+    def transition(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        from_status: PurchaseStatus,
+        to_status: PurchaseStatus,
+        now: datetime,
+        before_deadline: bool = False,
+    ) -> bool:
+        # M5 moves (DATA_MODEL §19.9); the trigger enforces the same table (ADR-127).
+        if to_status is PurchaseStatus.EXPIRED or not purchase_can_transition(
+            from_status, to_status
+        ):
+            raise ValueError(f"{from_status} -> {to_status} is not a transition use cases make")
+        statement = (
+            sa.update(purchase_requests)
+            .where(
+                _pr.tenant_id == tenant_id,
+                _pr.id == request_id,
+                _pr.status == from_status.value,
+            )
+            .values(
+                status=to_status.value,
+                updated_at=sa.func.greatest(_pr.updated_at, sa.literal(now, _pr.updated_at.type)),
+            )
+        )
+        if before_deadline:
+            statement = statement.where(_pr.expires_at > now)
+        return self._connection.execute(statement).rowcount == 1
+
+    # M5-06 (execution worker TX-B step 4, DATA_MODEL §19.10).
+    def settle_execution(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        to_status: PurchaseStatus,
+        now: datetime,
+    ) -> bool:
+        if to_status not in (PurchaseStatus.SUCCEEDED, PurchaseStatus.FAILED):
+            raise ValueError("an execution settles SUCCEEDED or FAILED")
+        result = self._connection.execute(
+            sa.update(purchase_requests)
+            .where(
+                _pr.tenant_id == tenant_id,
+                _pr.id == request_id,
+                _pr.status == PurchaseStatus.EXECUTING.value,
+            )
+            .values(
+                status=to_status.value,
+                updated_at=sa.func.greatest(_pr.updated_at, sa.literal(now, _pr.updated_at.type)),
+            )
+        )
+        return result.rowcount == 1
+
 
 def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
     """Every representation column and the judged version's number; never ``policy_snapshot``
@@ -1139,6 +1217,12 @@ def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
             _ap.revalidation_policy_version_id.label("approval_revalidation_policy_version_id"),
             _rv.version.label("approval_revalidation_policy_version"),
             _ap.decided_at.label("approval_decided_at"),
+            # M5-05b (API_SPEC §17.11): never the grant hash or its key ID.
+            _ag.id.label("grant_id"),
+            _ag.status.label("grant_status"),
+            _ag.expires_at.label("grant_expires_at"),
+            _ea.id.label("execution_id"),
+            _ea.status.label("execution_status"),
         )
         .select_from(
             purchase_requests.outerjoin(
@@ -1173,6 +1257,22 @@ def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
                     _rv.tenant_id == _ap.tenant_id,
                     _rv.agent_id == _ap.agent_id,
                     _rv.id == _ap.revalidation_policy_version_id,
+                ),
+            )
+            # M5-05b: at most one grant and one execution per purchase, read through
+            # authorization_grants_purchase_key and execution_attempts_purchase_key (§19.9.4).
+            .outerjoin(
+                authorization_grants,
+                sa.and_(
+                    _ag.purchase_request_id == _pr.id,
+                    _ag.tenant_id == _pr.tenant_id,
+                ),
+            )
+            .outerjoin(
+                execution_attempts,
+                sa.and_(
+                    _ea.purchase_request_id == _pr.id,
+                    _ea.tenant_id == _pr.tenant_id,
                 ),
             )
         )
@@ -1232,6 +1332,24 @@ def _purchase_view(row: sa.RowMapping) -> PurchaseRequestView:
         updated_at=row["updated_at"],
         expires_at=row["expires_at"],
         approval=_approval_view(row),
+        # M5-05b: the stored grant status; the read use cases derive EXPIRED (§17.2).
+        grant=(
+            None
+            if row["grant_id"] is None
+            else PurchaseGrantView(
+                grant_id=row["grant_id"],
+                status=GrantStatus(row["grant_status"]),
+                expires_at=row["grant_expires_at"],
+            )
+        ),
+        execution=(
+            None
+            if row["execution_id"] is None
+            else PurchaseExecutionView(
+                execution_id=row["execution_id"],
+                status=ExecutionStatus(row["execution_status"]),
+            )
+        ),
     )
 
 
@@ -1659,6 +1777,495 @@ class SqlApprovalRepository:
                 _ap.tenant_id == tenant_id, _ap.id == approval_id
             )
         ).scalar_one_or_none()
+
+    def has_approved(self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID) -> bool:
+        # approvals_purchase_key: at most one row per request.
+        found = self._connection.execute(
+            sa.select(sa.literal(1)).where(
+                _ap.tenant_id == tenant_id,
+                _ap.purchase_request_id == purchase_request_id,
+                _ap.outcome == ApprovalOutcome.APPROVED.value,
+            )
+        ).scalar_one_or_none()
+        return found is not None
+
+
+# ---- M5 grants (DATA_MODEL §19.3, §19.5, §19.9) ----
+
+_ag = authorization_grants.c
+
+
+def _grant_row(row: sa.RowMapping) -> GrantRow:
+    return GrantRow(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        agent_id=row["agent_id"],
+        purchase_request_id=row["purchase_request_id"],
+        merchant_id=row["merchant_id"],
+        amount_minor=row["amount_minor"],
+        currency=row["currency"],
+        grant_hash=bytes(row["grant_hash"]),
+        hash_key_id=row["hash_key_id"],
+        status=GrantStatus(row["status"]),
+        expires_at=row["expires_at"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        claimed_at=row["claimed_at"],
+        closed_at=row["closed_at"],
+    )
+
+
+class SqlAuthorizationGrantRepository:
+    """Implements ``agentpay.application.repositories.AuthorizationGrantRepository``. The
+    application role may update only ``grant_hash, hash_key_id, status, claimed_at, closed_at,
+    updated_at`` (§19.5); ``forbid_grant_reopen`` refuses any other move (§19.4). Every
+    violation propagates as a ``500`` (§19.18)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def add(self, grant: GrantRow) -> None:
+        self._connection.execute(
+            sa.insert(authorization_grants).values(
+                id=grant.id,
+                tenant_id=grant.tenant_id,
+                agent_id=grant.agent_id,
+                purchase_request_id=grant.purchase_request_id,
+                merchant_id=grant.merchant_id,
+                amount_minor=grant.amount_minor,
+                currency=grant.currency,
+                grant_hash=grant.grant_hash,
+                hash_key_id=grant.hash_key_id,
+                status=grant.status.value,
+                expires_at=grant.expires_at,
+                created_at=grant.created_at,
+                updated_at=grant.updated_at,
+                claimed_at=grant.claimed_at,
+                closed_at=grant.closed_at,
+            )
+        )
+
+    def _locked(self, *conditions: sa.ColumnElement[bool]) -> GrantRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(authorization_grants).where(*conditions).with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _grant_row(row)
+
+    def lock_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> GrantRow | None:
+        return self._locked(
+            _ag.tenant_id == tenant_id, _ag.purchase_request_id == purchase_request_id
+        )
+
+    def lock(
+        self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> GrantRow | None:
+        conditions = [_ag.tenant_id == tenant_id, _ag.id == grant_id]
+        if agent_id is not None:
+            conditions.append(_ag.agent_id == agent_id)
+        return self._locked(*conditions)
+
+    def purchase_request_of(
+        self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> uuid.UUID | None:
+        statement = sa.select(_ag.purchase_request_id).where(
+            _ag.tenant_id == tenant_id, _ag.id == grant_id
+        )
+        if agent_id is not None:
+            statement = statement.where(_ag.agent_id == agent_id)
+        return self._connection.execute(statement).scalar_one_or_none()
+
+    def _updated_at(self, now: datetime) -> sa.ColumnElement[Any]:
+        return sa.func.greatest(_ag.updated_at, sa.literal(now, _ag.updated_at.type))
+
+    def rekey(
+        self,
+        tenant_id: uuid.UUID,
+        grant_id: uuid.UUID,
+        *,
+        grant_hash: bytes,
+        hash_key_id: str,
+        now: datetime,
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(authorization_grants)
+            .where(
+                _ag.tenant_id == tenant_id,
+                _ag.id == grant_id,
+                _ag.status == GrantStatus.ISSUED.value,
+                _ag.expires_at > now,
+            )
+            .values(
+                grant_hash=grant_hash, hash_key_id=hash_key_id, updated_at=self._updated_at(now)
+            )
+        )
+        return result.rowcount == 1
+
+    def revoke(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, now: datetime) -> bool:
+        result = self._connection.execute(
+            sa.update(authorization_grants)
+            .where(
+                _ag.tenant_id == tenant_id,
+                _ag.id == grant_id,
+                _ag.status == GrantStatus.ISSUED.value,
+            )
+            .values(
+                status=GrantStatus.REVOKED.value, closed_at=now, updated_at=self._updated_at(now)
+            )
+        )
+        return result.rowcount == 1
+
+    def expire_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID, *, now: datetime
+    ) -> ExpiredGrant | None:
+        row = self._connection.execute(
+            sa.update(authorization_grants)
+            .where(
+                _ag.tenant_id == tenant_id,
+                _ag.purchase_request_id == purchase_request_id,
+                _ag.status == GrantStatus.ISSUED.value,
+            )
+            .values(
+                status=GrantStatus.EXPIRED.value, closed_at=now, updated_at=self._updated_at(now)
+            )
+            .returning(_ag.id, _ag.expires_at)
+        ).one_or_none()
+        return None if row is None else ExpiredGrant(id=row.id, expires_at=row.expires_at)
+
+    # M5-05b
+    def claim(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, *, now: datetime) -> bool:
+        # §19.9.2 step 10; the expiry guard repeats the use case's check in the statement, so
+        # authorization_grants_claimed_before_expiry (GR-4) is never what stops a late claim.
+        result = self._connection.execute(
+            sa.update(authorization_grants)
+            .where(
+                _ag.tenant_id == tenant_id,
+                _ag.id == grant_id,
+                _ag.status == GrantStatus.ISSUED.value,
+                _ag.expires_at > now,
+            )
+            .values(
+                status=GrantStatus.CLAIMED.value, claimed_at=now, updated_at=self._updated_at(now)
+            )
+        )
+        return result.rowcount == 1
+
+    # M5-06 (execution worker TX-B, DATA_MODEL §19.10)
+    def lock_for_purchase(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> LockedGrant | None:
+        row = self._connection.execute(
+            sa.select(_ag.id, _ag.tenant_id, _ag.purchase_request_id, _ag.status)
+            .where(_ag.tenant_id == tenant_id, _ag.purchase_request_id == purchase_request_id)
+            .with_for_update()
+        ).one_or_none()
+        if row is None:
+            return None
+        return LockedGrant(
+            id=row.id,
+            tenant_id=row.tenant_id,
+            purchase_request_id=row.purchase_request_id,
+            status=GrantStatus(row.status),
+        )
+
+    # M5-06
+    def consume(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, now: datetime) -> bool:
+        result = self._connection.execute(
+            sa.update(authorization_grants)
+            .where(
+                _ag.tenant_id == tenant_id,
+                _ag.id == grant_id,
+                _ag.status == GrantStatus.CLAIMED.value,
+            )
+            .values(
+                status=GrantStatus.CONSUMED.value,
+                closed_at=now,
+                updated_at=self._updated_at(now),
+            )
+        )
+        return result.rowcount == 1
+
+
+# ---- M5-05b executions (DATA_MODEL §19.3, §19.9.2, §19.9.4) ----
+
+_ea = execution_attempts.c
+
+# M5-06: TX-A (§19.10) as one statement. SET expressions read the old row, so a re-dispatch
+# after an expired lease is recognised here; this predicate is ADR-051's janitor sweep
+# (ADR-125). The outer status test repeats the inner one so the UPDATE can never touch a
+# settled row.
+_CLAIM_DUE = sa.text(
+    """
+UPDATE agentpay.execution_attempts e
+   SET attempt_count     = e.attempt_count + 1,
+       lease_expires_at  = :lease_until,
+       next_attempt_at   = :lease_until,
+       outcome_uncertain = e.outcome_uncertain OR e.lease_expires_at IS NOT NULL,
+       last_error_code   = CASE WHEN e.lease_expires_at IS NOT NULL THEN 'LEASE_EXPIRED'
+                                ELSE e.last_error_code END,
+       updated_at        = GREATEST(e.updated_at, :now)
+ WHERE e.id = (SELECT id FROM agentpay.execution_attempts
+                WHERE status = 'PENDING' AND next_attempt_at <= :now AND attempt_count < :max
+                ORDER BY next_attempt_at, id LIMIT 1
+                FOR UPDATE SKIP LOCKED)
+   AND e.status = 'PENDING'
+RETURNING e.id, e.tenant_id, e.purchase_request_id, e.merchant_id, e.amount_minor, e.currency,
+          e.attempt_count, e.outcome_uncertain
+"""
+).bindparams(
+    sa.bindparam("lease_until", type_=sa.DateTime(timezone=True)),
+    sa.bindparam("now", type_=sa.DateTime(timezone=True)),
+    sa.bindparam("max", type_=sa.SmallInteger()),
+)
+
+
+def _execution_row(row: sa.RowMapping) -> ExecutionRow:
+    last_error = row["last_error_code"]
+    failure = row["failure_code"]
+    return ExecutionRow(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        agent_id=row["agent_id"],
+        purchase_request_id=row["purchase_request_id"],
+        grant_id=row["grant_id"],
+        merchant_id=row["merchant_id"],
+        amount_minor=row["amount_minor"],
+        currency=row["currency"],
+        status=ExecutionStatus(row["status"]),
+        attempt_count=row["attempt_count"],
+        next_attempt_at=row["next_attempt_at"],
+        lease_expires_at=row["lease_expires_at"],
+        outcome_uncertain=row["outcome_uncertain"],
+        last_error_code=None if last_error is None else AttemptErrorCode(last_error),
+        failure_code=None if failure is None else FailureCode(failure),
+        simulator_reference=row["simulator_reference"],
+        result_recorded_at=row["result_recorded_at"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        completed_at=row["completed_at"],
+    )
+
+
+class SqlExecutionAttemptRepository:
+    """Implements ``agentpay.application.repositories.ExecutionAttemptRepository``. Never
+    ``DELETE`` (§19.5); ``forbid_execution_reopen`` refuses an illegal insert or move (§19.4).
+    Every violation propagates as a ``500`` (§19.18)."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    # M5-05b
+    def add(self, execution: ExecutionRow) -> None:
+        self._connection.execute(
+            sa.insert(execution_attempts).values(
+                id=execution.id,
+                tenant_id=execution.tenant_id,
+                agent_id=execution.agent_id,
+                purchase_request_id=execution.purchase_request_id,
+                grant_id=execution.grant_id,
+                merchant_id=execution.merchant_id,
+                amount_minor=execution.amount_minor,
+                currency=execution.currency,
+                status=execution.status.value,
+                attempt_count=execution.attempt_count,
+                next_attempt_at=execution.next_attempt_at,
+                lease_expires_at=execution.lease_expires_at,
+                outcome_uncertain=execution.outcome_uncertain,
+                last_error_code=(
+                    None if execution.last_error_code is None else execution.last_error_code.value
+                ),
+                failure_code=None
+                if execution.failure_code is None
+                else execution.failure_code.value,
+                simulator_reference=execution.simulator_reference,
+                result_recorded_at=execution.result_recorded_at,
+                created_at=execution.created_at,
+                updated_at=execution.updated_at,
+                completed_at=execution.completed_at,
+            )
+        )
+
+    # M5-05b
+    def get(
+        self, tenant_id: uuid.UUID, execution_id: uuid.UUID, *, agent_id: uuid.UUID | None
+    ) -> ExecutionRow | None:
+        statement = sa.select(execution_attempts).where(
+            _ea.tenant_id == tenant_id, _ea.id == execution_id
+        )
+        if agent_id is not None:
+            statement = statement.where(_ea.agent_id == agent_id)
+        row = self._connection.execute(statement).mappings().one_or_none()
+        return None if row is None else _execution_row(row)
+
+    # M5-05b
+    def id_for_request(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> uuid.UUID | None:
+        # execution_attempts_purchase_key: at most one execution per purchase (EX-1).
+        return self._connection.execute(
+            sa.select(_ea.id).where(
+                _ea.tenant_id == tenant_id, _ea.purchase_request_id == purchase_request_id
+            )
+        ).scalar_one_or_none()
+
+    # M5-06 (execution worker, DATA_MODEL §19.10). Every write is fenced on status = 'PENDING'
+    # AND attempt_count = :n (ADR-051).
+    def exhausted(
+        self, now: datetime, *, max_attempts: int, limit: int
+    ) -> list[ExhaustedExecution]:
+        # Served by execution_attempts_dispatch_idx (next_attempt_at, id) WHERE status = 'PENDING'.
+        rows = self._connection.execute(
+            sa.select(
+                _ea.id,
+                _ea.tenant_id,
+                _ea.purchase_request_id,
+                _ea.attempt_count,
+                _ea.outcome_uncertain,
+                _ea.lease_expires_at.is_not(None).label("leased"),
+            )
+            .where(
+                _ea.status == ExecutionStatus.PENDING.value,
+                _ea.next_attempt_at <= now,
+                _ea.attempt_count >= max_attempts,
+            )
+            .order_by(_ea.next_attempt_at, _ea.id)
+            .limit(limit)
+        ).all()
+        return [
+            ExhaustedExecution(
+                id=row.id,
+                tenant_id=row.tenant_id,
+                purchase_request_id=row.purchase_request_id,
+                attempt_count=row.attempt_count,
+                outcome_uncertain=row.outcome_uncertain,
+                leased=row.leased,
+            )
+            for row in rows
+        ]
+
+    def claim_due(
+        self, now: datetime, *, lease_seconds: int, max_attempts: int
+    ) -> DispatchedExecution | None:
+        row = self._connection.execute(
+            _CLAIM_DUE,
+            {
+                "lease_until": now + timedelta(seconds=lease_seconds),
+                "now": now,
+                "max": max_attempts,
+            },
+        ).one_or_none()
+        if row is None:
+            return None
+        return DispatchedExecution(
+            id=row.id,
+            tenant_id=row.tenant_id,
+            purchase_request_id=row.purchase_request_id,
+            merchant_id=row.merchant_id,
+            amount_minor=row.amount_minor,
+            currency=row.currency,
+            attempt_count=row.attempt_count,
+            outcome_uncertain=row.outcome_uncertain,
+        )
+
+    def schedule_retry(
+        self,
+        tenant_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        *,
+        attempt_count: int,
+        now: datetime,
+        delay_seconds: float,
+        error_code: AttemptErrorCode,
+        outcome_uncertain: bool,
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(execution_attempts)
+            .where(
+                _ea.tenant_id == tenant_id,
+                _ea.id == execution_id,
+                _ea.status == ExecutionStatus.PENDING.value,
+                _ea.attempt_count == attempt_count,
+                _ea.lease_expires_at.is_not(None),
+            )
+            .values(
+                lease_expires_at=None,
+                next_attempt_at=now + timedelta(seconds=delay_seconds),
+                last_error_code=error_code.value,
+                outcome_uncertain=sa.or_(_ea.outcome_uncertain, sa.literal(outcome_uncertain)),
+                updated_at=sa.func.greatest(_ea.updated_at, sa.literal(now, _ea.updated_at.type)),
+            )
+        )
+        return result.rowcount == 1
+
+    def settle(
+        self,
+        tenant_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        *,
+        attempt_count: int,
+        now: datetime,
+        to_status: ExecutionStatus,
+        failure_code: FailureCode | None,
+        simulator_reference: str | None,
+        result_recorded_at: datetime | None,
+        error_code: AttemptErrorCode | None,
+        outcome_uncertain: bool,
+        finalize_leased: bool | None,
+    ) -> SettledExecution | None:
+        if to_status is ExecutionStatus.PENDING:
+            raise ValueError("a settlement leaves PENDING")
+        fence = [
+            _ea.tenant_id == tenant_id,
+            _ea.id == execution_id,
+            _ea.status == ExecutionStatus.PENDING.value,
+            _ea.attempt_count == attempt_count,
+        ]
+        if finalize_leased is None:
+            fence.append(_ea.lease_expires_at.is_not(None))
+        else:
+            # The decision was made on the scan's lease state; pin it so a row that changed
+            # since then is left alone rather than settled on a stale reading.
+            fence.append(_ea.next_attempt_at <= now)
+            fence.append(
+                _ea.lease_expires_at.is_not(None)
+                if finalize_leased
+                else _ea.lease_expires_at.is_(None)
+            )
+        last_error_code: Any = _ea.last_error_code if error_code is None else error_code.value
+        uncertain = sa.or_(_ea.outcome_uncertain, sa.literal(outcome_uncertain))
+        finished = to_status in (ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED)
+        row = self._connection.execute(
+            sa.update(execution_attempts)
+            .where(*fence)
+            .values(
+                status=to_status.value,
+                lease_expires_at=None,
+                failure_code=None if failure_code is None else failure_code.value,
+                simulator_reference=simulator_reference,
+                result_recorded_at=result_recorded_at,
+                last_error_code=last_error_code,
+                outcome_uncertain=uncertain,
+                completed_at=now if finished else None,
+                updated_at=sa.func.greatest(_ea.updated_at, sa.literal(now, _ea.updated_at.type)),
+            )
+            .returning(_ea.id, _ea.grant_id, _ea.status, _ea.attempt_count, _ea.last_error_code)
+        ).one_or_none()
+        if row is None:
+            return None
+        return SettledExecution(
+            id=row.id,
+            grant_id=row.grant_id,
+            status=ExecutionStatus(row.status),
+            attempt_count=row.attempt_count,
+            last_error_code=None
+            if row.last_error_code is None
+            else AttemptErrorCode(row.last_error_code),
+        )
 
 
 class SqlAuditEventRepository:

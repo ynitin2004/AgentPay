@@ -409,6 +409,51 @@ def test_a_credential_in_the_correlation_header_never_reaches_a_row(
     assert count == (0,)
 
 
+@pytest.mark.parametrize("prefix", ["grt_", "GRT_"])
+def test_a_grant_token_in_the_correlation_header_is_replaced(
+    api: tuple[TestClient, Any], app: psycopg.Connection, prefix: str
+) -> None:
+    """ADR-120: as ADR-069 for ``agp_``."""
+    client, _ = api
+
+    response = client.get(ME, headers={"X-Correlation-ID": prefix + MARKER_SECRET})
+
+    _problem(response, 401, "unauthenticated")
+    replaced = response.headers["x-correlation-id"]
+    uuid.UUID(replaced)
+    assert MARKER_SECRET not in response.text
+    _one_security_event(app, replaced, SecurityEventReason.MISSING_AUTHORIZATION)
+    count = app.execute(
+        "SELECT count(*) FROM agentpay.security_events WHERE correlation_id LIKE %s",
+        (f"%{MARKER_SECRET}%",),
+    ).fetchone()
+    assert count == (0,)
+
+
+@pytest.mark.parametrize(
+    ("segment", "stored"),
+    [
+        ("grt_" + MARKER_SECRET, "[REDACTED]"),
+        ("a/GRT_" + MARKER_SECRET + "/b", "a/[REDACTED]/b"),
+        ("x%00grt_" + MARKER_SECRET, "x%00[REDACTED]"),
+    ],
+    ids=["whole-segment", "upper-inner", "after-escape"],
+)
+def test_a_grant_token_in_the_path_is_stored_redacted(
+    api: tuple[TestClient, Any], app: psycopg.Connection, segment: str, stored: str
+) -> None:
+    """ADR-120: ``security_events.request_path`` redacts ``grt_`` runs as ADR-072 does."""
+    client, _ = api
+    cid = _cid()
+
+    response = client.get(THINGS + segment, headers={"X-Correlation-ID": cid})
+
+    _problem(response, 401, "unauthenticated")
+    row = _one_security_event(app, cid, SecurityEventReason.MISSING_AUTHORIZATION)
+    assert row["request_path"] == THINGS + stored
+    assert MARKER_SECRET not in str(row)
+
+
 def _closed_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))

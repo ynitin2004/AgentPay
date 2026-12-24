@@ -6,7 +6,8 @@ its own short connection, and each candidate gets its own unit of work (one tran
 shared with a use case.
 
 The file keeps its M3 name (§18.14); from M4 its candidates are purchase requests, and each
-transaction locks the request before its reservation and bucket (§18.12).
+transaction locks the request before its grant (M5, ``AUTHORIZED``), reservation and bucket
+(§19.17).
 """
 
 from __future__ import annotations
@@ -30,8 +31,13 @@ from agentpay.infrastructure.db.unit_of_work import SqlUnitOfWork
 
 _pr = purchase_requests.c
 
-# The predicate of purchase_requests_open_expiry_idx, spelled the same so the planner uses it.
-_OPEN = (PurchaseStatus.PENDING_APPROVAL.value, PurchaseStatus.APPROVED.value)
+# The predicate of purchase_requests_open_expiry_idx as re-created by the M5 revision
+# (DATA_MODEL §19.12), spelled the same so the planner uses it. Never EXECUTING (A19).
+_OPEN = (
+    PurchaseStatus.PENDING_APPROVAL.value,
+    PurchaseStatus.APPROVED.value,
+    PurchaseStatus.AUTHORIZED.value,
+)
 
 # PostgreSQL lock_not_available: SET LOCAL lock_timeout expired while waiting on a row.
 _LOCK_NOT_AVAILABLE = "55P03"

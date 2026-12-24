@@ -159,7 +159,8 @@ class RecordRejection:
     ) -> None:
         """R17: ``resource.not_found`` in the caller's tenant. The requested ID is stored only
         when it is a canonical UUID, as ``resource_id`` of ``resource_type`` (the kind the path
-        names); never as text. Never raises."""
+        names, ``authorization_grant`` or ``execution_attempt`` on a grant or execution path,
+        ADR-137); never as text. Never raises."""
 
         def build() -> AuditRecord:
             resource_id = canonical_uuid(requested_id)

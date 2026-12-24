@@ -30,6 +30,21 @@ class AuditAction(StrEnum):
     APPROVAL_REVALIDATION_DENIED = "approval.revalidation_denied"
     APPROVAL_DENIED = "approval.denied"
     APPROVAL_IDEMPOTENCY_CONFLICT = "approval.idempotency_conflict"
+    # M5 grants (DATA_MODEL §19.16), issue, re-issue, revoke and expiry (M5-05a).
+    GRANT_ISSUED = "grant.issued"
+    GRANT_REISSUED = "grant.reissued"
+    GRANT_REVOKED = "grant.revoked"
+    GRANT_EXPIRED = "grant.expired"
+    PURCHASE_REQUEST_REVALIDATION_DENIED = "purchase_request.revalidation_denied"
+    PURCHASE_REQUEST_CANCELLED = "purchase_request.cancelled"
+    # M5-05b: execute claim.
+    GRANT_REJECTED = "grant.rejected"
+    EXECUTION_REQUESTED = "execution.requested"
+    EXECUTION_IDEMPOTENCY_CONFLICT = "execution.idempotency_conflict"
+    # M5-06: written by the execution worker's TX-B, actor system (DATA_MODEL §19.16).
+    EXECUTION_SUCCEEDED = "execution.succeeded"
+    EXECUTION_FAILED = "execution.failed"
+    EXECUTION_RECONCILIATION_REQUIRED = "execution.reconciliation_required"
 
 
 class ResourceType(StrEnum):
@@ -42,6 +57,9 @@ class ResourceType(StrEnum):
     POLICY_VERSION = "policy_version"
     PURCHASE_REQUEST = "purchase_request"
     SPENDING_RESERVATION = "spending_reservation"
+    # ADR-137: only R17 names these; every other M5 row is about the purchase request.
+    AUTHORIZATION_GRANT = "authorization_grant"
+    EXECUTION_ATTEMPT = "execution_attempt"
 
 
 _APPROVE_KEYS = frozenset(
@@ -51,6 +69,17 @@ _APPROVE_KEYS = frozenset(
         "outcome",
         "reservation_id",
         "reservation_status",
+        "revalidation_decision",
+        "revalidation_reason_codes",
+        "revalidation_policy_version_id",
+    }
+)
+
+_GRANT_ISSUE_KEYS = frozenset(
+    {
+        "grant_id",
+        "expires_at",
+        "reservation_id",
         "revalidation_decision",
         "revalidation_reason_codes",
         "revalidation_policy_version_id",
@@ -94,8 +123,9 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     # Written by the expiry operation (janitor or a past-deadline approve/deny), actor system
     # (DATA_MODEL §18.11, ADR-096, ADR-109). reservation_id and reservation_status are null when
     # the request has no reservation (an M2-era row).
+    # grant_id from M5 (DATA_MODEL §19.12 E4): the grant G1 expired, or null.
     AuditAction.PURCHASE_REQUEST_EXPIRED: frozenset(
-        {"from_status", "expires_at", "reservation_id", "reservation_status", "source"}
+        {"from_status", "expires_at", "reservation_id", "reservation_status", "source", "grant_id"}
     ),
     # Written beside purchase_request.expired when the hold moved, actor system (§17.11).
     AuditAction.RESERVATION_EXPIRED: frozenset(
@@ -110,6 +140,67 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     ),
     # A SHA-256 of the key, never the key (ADR-084); resource: the stored record's request.
     AuditAction.APPROVAL_IDEMPOTENCY_CONFLICT: frozenset({"operation", "idempotency_key_sha256"}),
+    # ---- M5 grants (DATA_MODEL §19.16). Resource: the purchase request. Never the token, the
+    # hash or its key ID.
+    AuditAction.GRANT_ISSUED: _GRANT_ISSUE_KEYS,
+    AuditAction.GRANT_REISSUED: _GRANT_ISSUE_KEYS,
+    AuditAction.GRANT_REVOKED: frozenset(
+        {"grant_id", "reservation_id", "reservation_status", "request_status"}
+    ),
+    # Actor system: the expiry operation's step G1 (janitor or a late revoke, ADR-134).
+    AuditAction.GRANT_EXPIRED: frozenset({"grant_id", "expires_at"}),
+    AuditAction.PURCHASE_REQUEST_REVALIDATION_DENIED: frozenset(
+        {
+            "boundary",
+            "grant_id",
+            "reservation_id",
+            "policy_version_id",
+            "decision",
+            "reason_codes",
+        }
+    ),
+    AuditAction.PURCHASE_REQUEST_CANCELLED: frozenset(
+        {"boundary", "reason", "grant_id", "reservation_id"}
+    ),
+    # M5-05b. grant.rejected: own transaction; ``fields`` names the differing binding members
+    # (binding_mismatch only), never the asserted values or the token.
+    AuditAction.GRANT_REJECTED: frozenset({"grant_id", "reason", "fields"}),
+    AuditAction.EXECUTION_REQUESTED: frozenset(
+        {
+            "execution_id",
+            "grant_id",
+            "revalidation_decision",
+            "revalidation_reason_codes",
+            "revalidation_policy_version_id",
+        }
+    ),
+    # A SHA-256 of the key, never the key (ADR-084); own transaction.
+    AuditAction.EXECUTION_IDEMPOTENCY_CONFLICT: frozenset({"operation", "idempotency_key_sha256"}),
+    # M5-06: execution settlement, actor system, resource the purchase request (§19.16). Never
+    # the grant token, hash, key ID or any simulator text.
+    AuditAction.EXECUTION_SUCCEEDED: frozenset(
+        {
+            "execution_id",
+            "grant_id",
+            "attempt_count",
+            "simulator_reference",
+            "reservation_id",
+            "reservation_status",
+        }
+    ),
+    AuditAction.EXECUTION_FAILED: frozenset(
+        {
+            "execution_id",
+            "grant_id",
+            "attempt_count",
+            "failure_code",
+            "reservation_id",
+            "reservation_status",
+        }
+    ),
+    AuditAction.EXECUTION_RECONCILIATION_REQUIRED: frozenset(
+        {"execution_id", "grant_id", "attempt_count", "last_error_code"}
+    ),
 }
 
 AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "agent_revoked"})
@@ -170,6 +261,21 @@ SERVER_OWNED_FIELDS = frozenset(
         "outcome",
         "revalidation",
         "decided_at",
+        # M5 additions (API_SPEC §1.4, §17.14). `grant_token` is allowed only in the execute
+        # body (§17.4), which names it in its input rules.
+        "grant",
+        "grant_id",
+        "grant_hash",
+        "grant_token",
+        "execution",
+        "execution_id",
+        "attempt_count",
+        "result",
+        "failure_code",
+        "simulator_reference",
+        "claimed_at",
+        "consumed_at",
+        "completed_at",
     }
 )
 """API_SPEC §1.4: names a caller can never set, except where an endpoint allows one. The API

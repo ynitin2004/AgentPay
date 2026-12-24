@@ -21,9 +21,26 @@ E_ACUTE = "\N{LATIN SMALL LETTER E WITH ACUTE}"
 # ---- scopes --------------------------------------------------------------------------------
 
 
-def test_m1_accepts_exactly_the_two_purchase_scopes() -> None:
-    assert {scope.value for scope in Scope} == {"purchase:create", "purchase:read"}
+def test_m5_accepts_exactly_the_purchase_and_execution_scopes() -> None:
+    # API_SPEC §4.1; M5 adds the two execution scopes (DATA_MODEL §19.3, §19.20).
+    assert {scope.value for scope in Scope} == {
+        "purchase:create",
+        "purchase:read",
+        "execution:create",
+        "execution:read",
+    }
     assert MAX_SCOPES == 16
+
+
+def test_execution_scopes_are_accepted_and_sorted_with_the_others() -> None:
+    assert validate_scopes(
+        ["purchase:read", "execution:read", "purchase:create", "execution:create"]
+    ) == (
+        Scope.EXECUTION_CREATE,
+        Scope.EXECUTION_READ,
+        Scope.PURCHASE_CREATE,
+        Scope.PURCHASE_READ,
+    )
 
 
 def test_scopes_are_returned_sorted() -> None:
@@ -38,7 +55,9 @@ def test_scopes_are_returned_sorted() -> None:
     "values",
     [
         ["purchase:read", "purchase:read"],
-        ["execution:create"],
+        ["execution:delete"],
+        ["Execution:Create"],
+        ["execution:read", "execution:read"],
         ["Purchase:Read"],
         ["purchase:read "],
         [None],

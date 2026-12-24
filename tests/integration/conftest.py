@@ -33,6 +33,7 @@ from agentpay.infrastructure.settings import APP_ROLE, MIGRATION_ROLE, Settings
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BOOTSTRAP_SCRIPT = REPO_ROOT / "infra" / "postgres" / "bootstrap-roles.sh"
+SIMULATOR_BOOTSTRAP_SCRIPT = REPO_ROOT / "infra" / "postgres" / "bootstrap-simulator.sh"
 
 # Keep in step with the postgres image in compose.yaml (asserted by test_harness.py).
 POSTGRES_IMAGE = "postgres:16.14-alpine"
@@ -63,6 +64,8 @@ class PostgresInstance:
     app_password: str
     workdir: Path
     """An empty directory with no ``.env``; child processes run here."""
+    simulator_password: str
+    """Password of the ``merchant_simulator`` role (bootstrap-simulator.sh, ADR-131)."""
 
     def settings(self, overrides: Mapping[str, object] | None = None) -> Settings:
         """Settings pointing at this instance, built the way the API and Alembic build them.
@@ -114,6 +117,23 @@ class PostgresInstance:
                     "PGDATABASE": database,
                     "AGENTPAY_POSTGRES_MIGRATION_PASSWORD": self.migration_password,
                     "AGENTPAY_POSTGRES_APP_PASSWORD": self.app_password,
+                },
+            )
+        )
+        return int(result.exit_code or 0), result.output.decode("utf-8", "replace")
+
+    def run_simulator_bootstrap(self, database: str = DATABASE) -> tuple[int, str]:
+        """Run infra/postgres/bootstrap-simulator.sh inside the container, connected to
+        ``database``, as CI runs it after bootstrap-roles.sh."""
+        from testcontainers.core.container import ExecConfig
+
+        result = self.container.exec(  # type: ignore[attr-defined]
+            ExecConfig(
+                command=["sh", "/tmp/bootstrap-simulator.sh"],  # noqa: S108 -- path inside the container
+                environment={
+                    "PGUSER": SUPERUSER,
+                    "PGDATABASE": database,
+                    "SIMULATOR_POSTGRES_PASSWORD": self.simulator_password,
                 },
             )
         )
@@ -211,6 +231,10 @@ def postgres(tmp_path_factory: pytest.TempPathFactory) -> Iterator[PostgresInsta
             BOOTSTRAP_SCRIPT.read_bytes(),
             "/tmp/bootstrap-roles.sh",  # noqa: S108 -- path inside the container
         )
+        container.copy_into_container(
+            SIMULATOR_BOOTSTRAP_SCRIPT.read_bytes(),
+            "/tmp/bootstrap-simulator.sh",  # noqa: S108 -- path inside the container
+        )
         instance = PostgresInstance(
             container=container,
             host=container.get_container_host_ip(),
@@ -219,9 +243,12 @@ def postgres(tmp_path_factory: pytest.TempPathFactory) -> Iterator[PostgresInsta
             migration_password=_role_password(),
             app_password=_role_password(),
             workdir=tmp_path_factory.mktemp("alembic-cwd"),
+            simulator_password=_role_password(),
         )
         exit_code, output = instance.run_bootstrap()
         assert exit_code == 0, f"bootstrap-roles.sh exited {exit_code}:\n{output}"
+        exit_code, output = instance.run_simulator_bootstrap()
+        assert exit_code == 0, f"bootstrap-simulator.sh exited {exit_code}:\n{output}"
         _assert_ok(instance.alembic("upgrade", "head"), "alembic upgrade head")
         yield instance
 

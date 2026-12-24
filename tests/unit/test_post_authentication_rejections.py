@@ -272,6 +272,42 @@ def test_r17_anything_but_a_canonical_id_is_recorded_without_the_value(requested
     assert requested not in repr(row) or requested == ""
 
 
+@pytest.mark.parametrize(
+    "resource_type", [ResourceType.AUTHORIZATION_GRANT, ResourceType.EXECUTION_ATTEMPT]
+)
+def test_r17_on_a_grant_or_execution_path_names_the_resource(
+    resource_type: ResourceType,
+) -> None:
+    """ADR-137: a canonical grant or execution ID is stored under its own resource type."""
+    store = IdentityStore()
+    failures = _failures()
+    requested = uuid.uuid4()
+
+    _recorder(store, failures).not_found(TENANT, HUMAN, str(requested), ORIGIN, resource_type)
+
+    (row,) = store.state.audit
+    assert row.action is AuditAction.RESOURCE_NOT_FOUND
+    assert (row.resource_type, row.resource_id) == (resource_type, requested)
+    assert row.metadata["requested_id_valid"] is True
+    assert _failure_count(failures, "audit_events") == 0
+
+
+@pytest.mark.parametrize(
+    "resource_type", [ResourceType.AUTHORIZATION_GRANT, ResourceType.EXECUTION_ATTEMPT]
+)
+def test_r17_on_a_grant_or_execution_path_never_stores_a_non_canonical_id(
+    resource_type: ResourceType,
+) -> None:
+    store = IdentityStore()
+
+    _recorder(store).not_found(TENANT, HUMAN, "not-a-uuid", ORIGIN, resource_type)
+
+    (row,) = store.state.audit
+    assert (row.resource_type, row.resource_id) == (None, None)
+    assert row.metadata["requested_id_valid"] is False
+    assert "not-a-uuid" not in repr(row)
+
+
 def test_r18_records_the_field_names_sorted_and_once() -> None:
     store = IdentityStore()
 

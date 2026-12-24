@@ -928,7 +928,7 @@ def test_lifetime_bounds_are_accepted_and_exact(world: World, days: int) -> None
 def test_bad_scopes_on_rotation_change_nothing(world: World) -> None:
     issued = _register(world)
     opened = world.store.units_opened
-    for scopes in (["purchase:create", "purchase:create"], ["execution:create"], ["PURCHASE:READ"]):
+    for scopes in (["purchase:create", "purchase:create"], ["execution:delete"], ["PURCHASE:READ"]):
         with pytest.raises(InvalidScopesError):
             world.rotate(
                 world.a,
@@ -1142,7 +1142,12 @@ def test_the_api_process_refuses_to_start_without_a_pepper() -> None:
     refusal is caused by the missing pepper and nothing else."""
     from apps.api.main import build_app
 
-    database = {"postgres_app_password": "agentpay-local-only"}
+    database = {
+        "postgres_app_password": "agentpay-local-only",
+        # M5 (ADR-124): the API also refuses to start without a grant hash key.
+        "grant_hash_key": "agentpay-local-only",
+        "grant_hash_key_id": "local",
+    }
     with pytest.raises(CredentialPepperConfigurationError, match="AGENTPAY_CREDENTIAL_PEPPER"):
         build_app(_settings(environment="test", **database))
     build_app(

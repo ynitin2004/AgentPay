@@ -1,4 +1,4 @@
-"""Purchase-request statuses and the M4 transition table (DATA_MODEL §18.4, ADR-079, ADR-107)."""
+"""Purchase-request statuses and the M5 transition table (DATA_MODEL §19.4, ADR-107, ADR-127)."""
 
 from __future__ import annotations
 
@@ -19,12 +19,21 @@ from agentpay.domain.purchase import (
 
 S = PurchaseStatus
 
-# Transcribed from the trigger body in DATA_MODEL §18.4.
+# Transcribed from the trigger body in DATA_MODEL §19.4 (= API_SPEC §17.10).
 ALLOWED = {
     (S.PENDING_APPROVAL, S.APPROVED),
     (S.PENDING_APPROVAL, S.DENIED),
     (S.PENDING_APPROVAL, S.EXPIRED),
     (S.APPROVED, S.EXPIRED),
+    (S.APPROVED, S.AUTHORIZED),
+    (S.APPROVED, S.DENIED),
+    (S.APPROVED, S.CANCELLED),
+    (S.AUTHORIZED, S.EXECUTING),
+    (S.AUTHORIZED, S.DENIED),
+    (S.AUTHORIZED, S.CANCELLED),
+    (S.AUTHORIZED, S.EXPIRED),
+    (S.EXECUTING, S.SUCCEEDED),
+    (S.EXECUTING, S.FAILED),
 }
 TERMINAL = {S.DENIED, S.EXPIRED, S.SUCCEEDED, S.FAILED, S.CANCELLED}
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
@@ -70,7 +79,7 @@ def test_authorize_never_creates_authorized() -> None:
 
 
 @pytest.mark.parametrize(("source", "target"), list(itertools.product(S, S)))
-def test_transition_table_is_exactly_section_18_4(
+def test_transition_table_is_exactly_section_19_4(
     source: PurchaseStatus, target: PurchaseStatus
 ) -> None:
     assert can_transition(source, target) is ((source, target) in ALLOWED)
@@ -90,17 +99,32 @@ def test_denied_and_expired_have_no_exit() -> None:
         assert not can_transition(source, target)
 
 
-def test_cancelled_and_m5_statuses_are_unreachable_in_m4() -> None:
-    for target in (S.CANCELLED, S.AUTHORIZED, S.EXECUTING, S.SUCCEEDED, S.FAILED):
-        assert not any(can_transition(source, target) for source in PurchaseStatus)
-        assert target not in BORN_STATUSES
+def test_m5_statuses_are_never_born() -> None:
+    for status in (S.CANCELLED, S.AUTHORIZED, S.EXECUTING, S.SUCCEEDED, S.FAILED):
+        assert status not in BORN_STATUSES
 
 
-def test_every_reachable_status_is_born_or_one_step_from_a_born_one() -> None:
+def test_only_approved_reaches_authorized_and_only_authorized_reaches_executing() -> None:
+    assert {s for s in S if can_transition(s, S.AUTHORIZED)} == {S.APPROVED}
+    assert {s for s in S if can_transition(s, S.EXECUTING)} == {S.AUTHORIZED}
+    assert {s for s in S if can_transition(s, S.SUCCEEDED)} == {S.EXECUTING}
+    assert {s for s in S if can_transition(s, S.FAILED)} == {S.EXECUTING}
+
+
+def test_executing_never_expires_denies_or_cancels() -> None:
+    # A19, ADR-052: once claimed, only settlement ends a purchase.
+    assert {t for t in S if can_transition(S.EXECUTING, t)} == {S.SUCCEEDED, S.FAILED}
+
+
+def test_no_backward_edge_to_pending_approval() -> None:
+    assert not any(can_transition(source, S.PENDING_APPROVAL) for source in S)
+
+
+def test_every_status_is_reachable_from_a_born_one() -> None:
     reachable = set(BORN_STATUSES)
     for _ in range(len(S)):
         reachable |= {t for s, t in itertools.product(reachable, S) if can_transition(s, t)}
-    assert reachable == {S.DENIED, S.PENDING_APPROVAL, S.APPROVED, S.EXPIRED}
+    assert reachable == set(S)
 
 
 # --- deadline ------------------------------------------------------------------------------

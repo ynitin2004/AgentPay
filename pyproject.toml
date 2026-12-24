@@ -9,6 +9,8 @@ dependencies = [
     "alembic>=1.20.1",
     "cryptography>=51.0.1",
     "fastapi>=0.168.1",
+    # The execution worker's simulator client (DATA_MODEL §19.10) imports it at run time.
+    "httpx2>=2.18.1",
     "prometheus-client>=0.27.0",
     "psycopg[binary]>=3.3.10",
     "pydantic>=2.14.4",
@@ -61,7 +63,6 @@ markers = [
 [dependency-groups]
 dev = [
     "bandit>=1.9.4",
-    "httpx2>=2.18.1",
     "hypothesis>=6.176.1",
     "import-linter>=2.17",
     "mypy>=2.4.1",
@@ -95,7 +96,8 @@ type = "forbidden"
 # Feature rule modules (policy, spending, approvals, authorization, execution) join
 # source_modules when they are created; import-linter rejects a missing source module.
 source_modules = ["agentpay.domain", "agentpay.identity", "agentpay.audit", "agentpay.policy",
-                  "agentpay.spending", "agentpay.approvals"]
+                  "agentpay.spending", "agentpay.approvals", "agentpay.authorization",
+                  "agentpay.execution"]
 # Standard library only (§4 rule 1). The HTTP stack is listed under every distribution name it
 # ships as (httpx/httpcore and httpx2/httpcore2), plus the ASGI server and its async runtime.
 # jwt (PyJWT), cryptography and prometheus_client are M1 runtime libraries for infrastructure
@@ -138,3 +140,12 @@ ignore_imports = [
   # behind agentpay.observability.metrics, and no API module may import it directly.
   "agentpay.observability.metrics -> prometheus_client",
 ]
+
+[[tool.importlinter.contracts]]
+# docs/ARCHITECTURE.md §4 rule 6, API_SPEC §17.12, ADR-131: the merchant simulator is a separate
+# process with its own store and imports nothing from the core library or from another app.
+# tests/unit/test_simulator_imports.py states the same rule as an AST check (dynamic imports too).
+name = "Merchant simulator imports nothing from agentpay"
+type = "forbidden"
+source_modules = ["apps.merchant_simulator"]
+forbidden_modules = ["agentpay", "apps.api", "apps.worker"]

@@ -22,12 +22,19 @@ one global lock order (§18.12, which supersedes the partial lists in §10, §16
 follows ADR-099 to ADR-104 (the accepted M4-01 contract) and ADR-105 to ADR-110. The §17.8
 janitor's candidate source is replaced by §18.9.
 
+**M5 (task M5-02, 2026-12-24)** adds §19: `authorization_grants`, `execution_attempts`, execution
+idempotency, the grant and execution triggers, the boundary re-evaluation table, the issue /
+execute / revoke transactions, the execution worker and its recovery per crash point, expiry of
+`AUTHORIZED` requests, reconciliation (c′)–(f), the merchant simulator's own database, the shared
+text validator and the `grt_` rule. It follows ADR-113 to ADR-123 (the M5-01 contract) and
+ADR-124 to ADR-132. §19.17 supersedes §18.12 as the one global lock order.
+
 Contents: 1 Conventions · 2 Identity invariants · 3 Tables · 4 Privileges · 5 Agent credential
 hashing · 6 Human token verification · 7 Authentication-path writes · 8 State machines ·
 9 Transaction boundaries · 10 Lock order · 11 Audit and security-event catalogue ·
 12 Constraint-to-error mapping · 13 Settings · 14 Layer placement · 15 Open items ·
 16 M2: policies, purchase requests, idempotency · 17 M3: budget buckets and reservations ·
-18 M4: approvals and request expiry
+18 M4: approvals and request expiry · 19 M5: grants, execution, simulator store
 
 ---
 
@@ -928,8 +935,11 @@ A security event written here was already counted in `agentpay_security_events_t
 the insert.
 
 R17 metadata stores the requested ID only if it is a canonical UUID (then also in
-`resource_id`); otherwise `{"requested_id_valid": false}`. R18 stores only field names drawn
-from the fixed server-owned list (API_SPEC §1.4), never values or unknown names; a tenant-less
+`resource_id`, with `resource_type` the kind the path names); otherwise
+`{"requested_id_valid": false}` and neither column. From M5 (ADR-137), a grant path
+(`/v1/authorizations/{grant_id}/…`) names `authorization_grant` and an execution path
+(`/v1/executions/{execution_id}`) names `execution_attempt` (§19.3 step 9). R18 stores only
+field names drawn from the fixed server-owned list (API_SPEC §1.4), never values or unknown names; a tenant-less
 R18 row in `security_events` stores no field names (no metadata column), only the §11.2 columns.
 
 ### 9.9 Read endpoints
@@ -2792,3 +2802,1041 @@ E2/E3 inside approve/deny → `503 purchase_request_busy`; in the janitor → `b
 | DM-13 | AP-9 and AP-11 are cross-table | Same-transaction writes; reconciliation (c), (d) after every M4 concurrency/property test |
 | DM-14 | No human role revocation exists (M1 CLI only grants, ADR-059 (2)), so approve does not re-check the membership inside its transaction | If a role-removal command is added, it must lock the membership `FOR UPDATE`, and approve/deny must then re-read it `FOR SHARE` at position 1 of §18.12 (identity first); an ADR at that time |
 | DM-15 | Index builds in the M4 revision are plain `CREATE INDEX` (inside Alembic's transaction), which blocks writes to `purchase_requests` while it runs | Acceptable for this portfolio's data size; a hosted deployment with real volume would split them into a `CONCURRENTLY` revision (M9 deploy rules) |
+
+## 19. M5: grants, execution, merchant simulator store (M5-02)
+
+Sources: plan §2 A16–A19, §4 "Grant and execution path", §6 (`authorization_grants`,
+`execution_attempts`, one-time grant, state machines), §10 (concurrency test 4, failure
+injection, INV-4, INV-5); API_SPEC §17 (OQ-M5-1 to OQ-M5-16, accepted as ADR-113 to ADR-123);
+ADR-027, 029–032, 035, 050–052, 057, 060, 069, 072, 084, 089, 090, 094, 103, 107–109; this
+section's own decisions are ADR-124 to ADR-132; the user's answers to its three follow-up questions
+are ADR-133 (scope backfill), ADR-134 (late revoke) and ADR-135 (simulator transport errors). Skill applied: `supabase-postgres-best-practices`
+(explicit constraint names; FK columns indexed or the exception stated; one partial index per hot
+predicate; short transactions with no network call; one lock order; `SKIP LOCKED` for the work
+queue; least-privilege column grants; no rewrite of existing rows).
+
+### 19.1 Conventions added in M5
+
+| Item | Rule | Source |
+| --- | --- | --- |
+| Evaluation instant | Issue, execute and revoke take `now` from the `Clock` **after** the purchase-request row lock is held (and, for execute and revoke, the grant lock), not before `BEGIN`. Every comparison in that transaction uses that one value. The approve/deny rule (§18.8, `now` before `BEGIN`) is unchanged | ADR-123 (OQ-M5-16, M5-00b) |
+| Grant usable | Stored `ISSUED` and `now < expires_at`. A stored `ISSUED` row past `expires_at` is reported `EXPIRED` (derived, as credential `EXPIRED`, §1) and refused by every use; the stored status moves to `EXPIRED` only with its request (§19.12) | API_SPEC §17.2 |
+| Grant lifetime | `grant.expires_at = min(now + GRANT_TTL_SECONDS, request.expires_at)`, fixed at issue; re-issue never changes it | ADR-114 |
+| One execution row per execution | `execution_attempts.id` **is** the `execution_id`; dispatches are counted in `attempt_count`, not rows | ADR-125 |
+| Worker writes | Every worker statement is fenced on `status = 'PENDING' AND attempt_count = :n` (ADR-051); a statement that matches 0 rows writes nothing and is not an error | ADR-051, ADR-125 |
+| No network in a transaction | The worker calls the simulator only between TX-A and TX-B/TX-R, with no transaction or connection checked out; the simulator's own `TIMEOUT` delay also runs after its commit | ADR-031 |
+| Isolation, lock timeout | `READ COMMITTED`; `SET LOCAL lock_timeout = '2s'` in every M5 transaction (code constant) | ADR-087, ADR-108 |
+| Secret-shaped text | Stored client text refuses `agp_` **and** `grt_` in any letter case; the database `CHECK`s carry both (§19.15) | ADR-120 |
+
+### 19.2 Invariants and what enforces them
+
+| ID | Invariant | Database | Application |
+| --- | --- | --- | --- |
+| GR-1 (INV-4) | At most one grant per purchase request | `authorization_grants_purchase_key UNIQUE (purchase_request_id)` | Insert only after a 1-row `APPROVED → AUTHORIZED` under the request lock |
+| GR-2 | A grant's tenant, agent, merchant, amount and currency equal its purchase's | FK `(tenant_id, agent_id, purchase_request_id, merchant_id, currency, amount_minor) → purchase_requests_grant_target_key` | Binding copied from the locked request row, never from the client |
+| GR-3 | A grant is born `ISSUED`; legal moves only: re-key `ISSUED → ISSUED` (hash changes, nothing else), `ISSUED → CLAIMED/REVOKED/EXPIRED`, `CLAIMED → CONSUMED`; terminal rows never change | Trigger `authorization_grants_forbid_reopen` (§19.4); column grants | `domain.grant` transition table; conditional `UPDATE ... WHERE status = :from` |
+| GR-4 (T-18) | A grant is claimed only before it expires; never stored `EXPIRED` before its `expires_at` | `authorization_grants_claimed_before_expiry`, `authorization_grants_expiry_not_early` | Claim `WHERE status = 'ISSUED' AND expires_at > :now` |
+| GR-5 | Only the keyed hash is stored, 32 bytes, with the key ID | `authorization_grants_hash_length`, `authorization_grants_hash_key_id_format`; no token column exists | §19.6 |
+| GR-6 | `grant.expires_at ≤ request.expires_at` (a usable grant never outlives its hold, ADR-094) | Cross-table: not a constraint | §19.1 formula; reconciliation (e) |
+| EX-1 (INV-4) | At most one execution per grant and per purchase | `execution_attempts_grant_key`, `execution_attempts_purchase_key` | Insert only after a 1-row `ISSUED → CLAIMED` under the request and grant locks |
+| EX-2 | An execution's binding equals its grant's (and so its purchase's) | FK `(tenant_id, agent_id, purchase_request_id, grant_id, merchant_id, currency, amount_minor) → authorization_grants_binding_key` | Copied from the locked grant |
+| EX-3 | An execution is born `PENDING` with no dispatch; `PENDING → SUCCEEDED/FAILED/RECONCILIATION_REQUIRED` once; `attempt_count` grows by at most 1 per write, never shrinks; `outcome_uncertain` is never cleared; terminal rows never change (M5: `RECONCILIATION_REQUIRED` included) | Trigger `execution_attempts_forbid_reopen` (§19.4); shape `CHECK`s | `domain.execution`; fenced updates |
+| EX-4 (ADR-052) | Budget is released for a failure only on a definitive answer: `MERCHANT_UNAVAILABLE` never follows an uncertain outcome; `RECONCILIATION_REQUIRED` always does | `execution_attempts_unavailable_is_certain`, `execution_attempts_reconciliation_is_uncertain` | `agentpay.execution.decide_attempt` (§19.10) |
+| EX-5 (INV-5) | One execution key per `(tenant, agent, execution.create, key)`; a committed key points at a purchase of the same agent, and the stored response is a `202` | `idempotency_records_scope_key`, deferred `idempotency_records_resource_fkey`, `idempotency_records_response_status_valid` | Claim-first (§19.9.2) |
+| EX-6 | Request, grant, execution and reservation states agree (table in reconciliation (e)) | Cross-table: not a constraint | Same-transaction writes; reconciliation (e) after every M5 test |
+| SM-1 | The simulator records at most one outcome and one effect per `execution_id`; an outcome never changes | `simulator.executions` PK and trigger (§19.14) | One transaction per call, row lock on the record |
+
+### 19.3 Tables and changes to existing tables
+
+One Alembic revision (`*_m5_grants_executions.py`), `down_revision = "69a91957fb9a"`, owned by
+M5-03 (ADR-132). Statement order in `upgrade()`:
+
+1. `purchase_requests`: replaced `purchase_requests_status_valid` and
+   `purchase_requests_decision_status`; `purchase_requests_grant_target_key`; the janitor index
+   `purchase_requests_open_expiry_idx` dropped and re-created with `AUTHORIZED`.
+2. `agent_credentials_scopes_valid` widened with the two M5 scopes; then the scope backfill
+   (ADR-133, needs the widened `CHECK`; below).
+3. `CREATE TABLE authorization_grants` (needs 1).
+4. `CREATE TABLE execution_attempts` (needs 3).
+5. `idempotency_records` `CHECK`s (operation, principal shape, response status, key format).
+6. The `grt_` backstops on existing columns (§19.15), each a drop-and-re-add by the same name.
+7. Functions and triggers: `forbid_purchase_request_reopen()` body replaced (`CREATE OR REPLACE`),
+   `forbid_grant_reopen()`, `forbid_execution_reopen()` and their triggers; `REVOKE EXECUTE ...
+   FROM PUBLIC` on the two new functions.
+8. Privileges (§19.5).
+9. `audit_events_resource_type_valid` widened with `authorization_grant` and `execution_attempt`
+   (ADR-137; below).
+
+Every `ADD CONSTRAINT` validates existing rows: a stored value containing `grt_` (step 6) stops
+the upgrade loudly; nothing is rewritten (ADR-089 precedent). The only row update in the revision
+is the step 2 scope backfill (ADR-133). `downgrade()` first **stops**
+(raises, nothing changed) if any grant, execution, `execution.create` idempotency record, request
+in `AUTHORIZED`/`EXECUTING`/`SUCCEEDED`/`FAILED`/`CANCELLED`, credential holding an M5 scope, or
+audit row whose `resource_type` is `authorization_grant` or `execution_attempt` exists; otherwise
+it reverses 9 → 1 and restores the M4 definitions (the `grt_` clauses are dropped, and
+`audit_events_resource_type_valid` gets back the exact text f86fd9327d90 wrote).
+`KNOWN_SCHEMA_REVISIONS` gains the revision (ADR-071).
+
+The downgrade does **not** undo the scope backfill (ADR-133): once M5 code runs it issues the same
+scopes at registration and rotation, and no stored fact tells a backfilled scope from a chosen one
+(recording it would need a table or column used only by the downgrade). The credential clause of
+the refusal therefore stays, and after the upgrade has backfilled any credential the downgrade
+always refuses; the way back from such a database is a restore. The downgrade can run on a
+database that had no active `purchase:create` credential at upgrade and gained no M5 scope since.
+
+#### `purchase_requests` (changes)
+
+```sql
+ALTER TABLE agentpay.purchase_requests
+  DROP CONSTRAINT purchase_requests_status_valid,
+  ADD CONSTRAINT purchase_requests_status_valid CHECK (status IN (
+      'PENDING_APPROVAL', 'APPROVED', 'DENIED', 'AUTHORIZED', 'EXECUTING', 'SUCCEEDED',
+      'FAILED', 'EXPIRED', 'CANCELLED')),                       -- plan §6, complete
+  DROP CONSTRAINT purchase_requests_decision_status,
+  -- Permanent rule from M5 (ADR-127 widens ADR-107 (3)): DENY is always DENIED; a request created
+  -- AUTHORIZE is never pending, but boundary re-evaluation can now end it DENIED or CANCELLED.
+  ADD CONSTRAINT purchase_requests_decision_status CHECK (
+      CASE decision
+        WHEN 'DENY' THEN status = 'DENIED'
+        WHEN 'AUTHORIZE' THEN status <> 'PENDING_APPROVAL'
+        ELSE true END),
+  -- FK target for authorization_grants (GR-2): the reservation key plus merchant_id.
+  ADD CONSTRAINT purchase_requests_grant_target_key
+      UNIQUE (tenant_id, agent_id, id, merchant_id, currency, amount_minor);
+
+DROP INDEX agentpay.purchase_requests_open_expiry_idx;
+CREATE INDEX purchase_requests_open_expiry_idx ON agentpay.purchase_requests (expires_at, id)
+  WHERE status IN ('PENDING_APPROVAL', 'APPROVED', 'AUTHORIZED');            -- §19.12, ADR-128
+```
+
+The new unique key costs one more index on `purchase_requests`, paid once per insert; the
+reservation key cannot serve because the reservation carries no `merchant_id`. Existing rows
+already satisfy it (the PK is inside it). `purchase_requests_expiry_not_early` and every other M4
+`CHECK` are unchanged.
+
+#### `agent_credentials` (one `CHECK` widened; scope backfill)
+
+`agent_credentials_scopes_valid`: the allowed list becomes `ARRAY['purchase:create',
+'purchase:read', 'execution:create', 'execution:read']` (API_SPEC §4.1); its other clauses are unchanged.
+
+**Scope backfill** (ADR-133; the one exception to API_SPEC §6.6 "scope changes only through
+rotation"), in the same transaction, right after the widened `CHECK`:
+
+```sql
+-- Active at upgrade = what authentication accepts (§5.3): not revoked, not expired.
+-- The arrays hold no M5 scope yet (the old CHECK forbade them), so no de-duplication is needed.
+-- COLLATE "C" = code-point order, the order the domain stores (§3.3 "sorted").
+UPDATE agentpay.agent_credentials
+   SET scopes = ARRAY(SELECT s FROM unnest(scopes || ARRAY['execution:create', 'execution:read']::text[]) AS u(s)
+                       ORDER BY s COLLATE "C")
+ WHERE revoked_at IS NULL
+   AND expires_at > now()
+   AND 'purchase:create' = ANY (scopes);
+```
+
+The migration prints the row count. It retires no secret, changes no `last_used_at`, and writes no
+audit row (a deploy step, not a business action; residual risk in §19.21 DM-20). The identity
+trigger (§3.8) guards only revocation columns, and only non-revoked rows are touched. Revoked,
+expired and `purchase:read`-only credentials are unchanged; an expired credential gains the scopes
+only by a rotation that names them (API_SPEC §6.6; an omitted `scopes` copies the old ones). Credentials issued after the upgrade
+get scopes from the request as before.
+
+#### `authorization_grants` (new)
+
+Plan §6 columns with three changes (ADR-124): `hash_key_id` beside `grant_hash` (ADR-060
+pattern); one `closed_at` replaces `consumed_at`/`revoked_at` (the status says which, ADR-091
+precedent); `updated_at` for the `GREATEST` rule.
+
+```sql
+CREATE TABLE agentpay.authorization_grants (
+  id                   uuid        NOT NULL,
+  tenant_id            uuid        NOT NULL,
+  agent_id             uuid        NOT NULL,
+  purchase_request_id  uuid        NOT NULL,
+  merchant_id          text        NOT NULL,
+  amount_minor         bigint      NOT NULL,
+  currency             char(3)     NOT NULL,
+  grant_hash           bytea       NOT NULL,   -- §19.6; replaced on re-issue
+  hash_key_id          text        NOT NULL,
+  status               text        NOT NULL,
+  expires_at           timestamptz NOT NULL,   -- never changes
+  created_at           timestamptz NOT NULL,   -- issue instant; unchanged by re-issue
+  updated_at           timestamptz NOT NULL,
+  claimed_at           timestamptz NULL,
+  closed_at            timestamptz NULL,       -- CONSUMED, REVOKED or EXPIRED
+  CONSTRAINT authorization_grants_pkey PRIMARY KEY (id),
+  CONSTRAINT authorization_grants_purchase_key UNIQUE (purchase_request_id),            -- GR-1
+  CONSTRAINT authorization_grants_grant_hash_key UNIQUE (grant_hash),                   -- plan §6
+  -- FK target for execution_attempts (EX-2).
+  CONSTRAINT authorization_grants_binding_key
+      UNIQUE (tenant_id, agent_id, purchase_request_id, id, merchant_id, currency, amount_minor),
+  CONSTRAINT authorization_grants_purchase_fkey
+      FOREIGN KEY (tenant_id, agent_id, purchase_request_id, merchant_id, currency, amount_minor)
+      REFERENCES agentpay.purchase_requests (tenant_id, agent_id, id, merchant_id, currency, amount_minor)
+      ON DELETE RESTRICT,                                                               -- GR-2
+  CONSTRAINT authorization_grants_status_valid CHECK (
+      status IN ('ISSUED', 'CLAIMED', 'CONSUMED', 'REVOKED', 'EXPIRED')),
+  CONSTRAINT authorization_grants_merchant_id_format CHECK (
+      merchant_id ~ '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$'),
+  CONSTRAINT authorization_grants_amount_range CHECK (amount_minor BETWEEN 1 AND 9007199254740991),
+  CONSTRAINT authorization_grants_currency_supported CHECK (currency IN ('INR', 'USD')),
+  CONSTRAINT authorization_grants_hash_length CHECK (octet_length(grant_hash) = 32),        -- GR-5
+  CONSTRAINT authorization_grants_hash_key_id_format CHECK (hash_key_id ~ '^[a-z0-9][a-z0-9-]{0,15}$'),
+  -- 3600 s = GRANT_TTL_SECONDS maximum (ADR-114); seconds, not '1 hour', for the same DST reason as §3.3.
+  CONSTRAINT authorization_grants_lifetime CHECK (
+      isfinite(created_at) AND isfinite(expires_at) AND expires_at > created_at
+      AND expires_at <= created_at + interval '3600 seconds'),
+  CONSTRAINT authorization_grants_claimed_iff CHECK (
+      (status IN ('CLAIMED', 'CONSUMED')) = (claimed_at IS NOT NULL)),
+  CONSTRAINT authorization_grants_closed_iff CHECK (
+      (status IN ('CONSUMED', 'REVOKED', 'EXPIRED')) = (closed_at IS NOT NULL)),
+  CONSTRAINT authorization_grants_claimed_before_expiry CHECK (
+      claimed_at IS NULL OR (claimed_at >= created_at AND claimed_at < expires_at)),       -- GR-4
+  CONSTRAINT authorization_grants_closed_order CHECK (
+      closed_at IS NULL OR closed_at >= COALESCE(claimed_at, created_at)),
+  CONSTRAINT authorization_grants_expiry_not_early CHECK (
+      status <> 'EXPIRED' OR closed_at >= expires_at),                                     -- GR-4
+  CONSTRAINT authorization_grants_timestamps CHECK (updated_at >= created_at)
+);
+```
+
+No other index. Every grant route reads by primary key with `tenant_id` (and the agent for agent
+callers) in the filter; purchase representations read by `authorization_grants_purchase_key`; the
+expiry janitor starts from requests (§19.12). No index for `authorization_grants_purchase_fkey`:
+purchases are never deleted or re-keyed (§18.3 precedent). `authorization_grants_grant_hash_key`
+is kept for plan fidelity; a collision is impossible in practice (HMAC over a per-grant ID) and
+would surface as `500`.
+
+#### `execution_attempts` (new)
+
+Plan §6 columns with five changes (ADR-125): `id` is the `execution_id` (one row per execution,
+so a second unique UUID would duplicate it); no `idempotency_key` (the key lives in
+`idempotency_records`, ADR-126, as ADR-100 did for approvals); `result JSONB` becomes the typed
+`simulator_reference` + `result_recorded_at`; `last_error` becomes the fixed-vocabulary
+`last_error_code` (simulator text is never stored); `started_at` is dropped (no use case); and the
+ADR-051 dispatch columns `next_attempt_at`, `lease_expires_at`, `outcome_uncertain` are added,
+with the binding columns the simulator call needs.
+
+```sql
+CREATE TABLE agentpay.execution_attempts (
+  id                   uuid        NOT NULL,   -- the execution_id (API, simulator key)
+  tenant_id            uuid        NOT NULL,
+  agent_id             uuid        NOT NULL,
+  purchase_request_id  uuid        NOT NULL,
+  grant_id             uuid        NOT NULL,
+  merchant_id          text        NOT NULL,
+  amount_minor         bigint      NOT NULL,
+  currency             char(3)     NOT NULL,
+  status               text        NOT NULL,
+  attempt_count        smallint    NOT NULL,   -- simulator dispatches so far (TX-A increments)
+  next_attempt_at      timestamptz NOT NULL,   -- due instant: retry time, or the lease deadline while leased
+  lease_expires_at     timestamptz NULL,       -- set by TX-A, cleared by TX-R; NULL = not in flight
+  outcome_uncertain    boolean     NOT NULL,   -- an ambiguous answer or an expired lease happened
+  last_error_code      text        NULL,
+  failure_code         text        NULL,
+  simulator_reference  text        NULL,
+  result_recorded_at   timestamptz NULL,       -- the simulator's recorded_at
+  created_at           timestamptz NOT NULL,
+  updated_at           timestamptz NOT NULL,
+  completed_at         timestamptz NULL,       -- SUCCEEDED or FAILED
+  CONSTRAINT execution_attempts_pkey PRIMARY KEY (id),
+  CONSTRAINT execution_attempts_grant_key UNIQUE (grant_id),                           -- EX-1
+  CONSTRAINT execution_attempts_purchase_key UNIQUE (purchase_request_id),             -- EX-1
+  CONSTRAINT execution_attempts_grant_fkey
+      FOREIGN KEY (tenant_id, agent_id, purchase_request_id, grant_id, merchant_id, currency, amount_minor)
+      REFERENCES agentpay.authorization_grants
+          (tenant_id, agent_id, purchase_request_id, id, merchant_id, currency, amount_minor)
+      ON DELETE RESTRICT,                                                              -- EX-2
+  CONSTRAINT execution_attempts_status_valid CHECK (
+      status IN ('PENDING', 'SUCCEEDED', 'FAILED', 'RECONCILIATION_REQUIRED')),
+  CONSTRAINT execution_attempts_merchant_id_format CHECK (
+      merchant_id ~ '^[a-z0-9]([a-z0-9-]{0,62}[a-z0-9])?$'),
+  CONSTRAINT execution_attempts_amount_range CHECK (amount_minor BETWEEN 1 AND 9007199254740991),
+  CONSTRAINT execution_attempts_currency_supported CHECK (currency IN ('INR', 'USD')),
+  CONSTRAINT execution_attempts_attempt_count_range CHECK (attempt_count BETWEEN 0 AND 20),   -- setting max
+  CONSTRAINT execution_attempts_lease_shape CHECK (
+      lease_expires_at IS NULL
+      OR (status = 'PENDING' AND attempt_count >= 1 AND lease_expires_at = next_attempt_at)),
+  CONSTRAINT execution_attempts_finished_dispatched CHECK (
+      status = 'PENDING' OR attempt_count >= 1),
+  CONSTRAINT execution_attempts_last_error_code_valid CHECK (last_error_code IN (
+      'TEMPORARILY_UNAVAILABLE', 'CONNECT_FAILED',                                     -- definitive (ADR-135)
+      'TIMEOUT', 'CONNECTION_ERROR', 'UNPARSEABLE_RESPONSE', 'AUTH_REJECTED',
+      'UNEXPECTED_STATUS', 'LEASE_EXPIRED')),                                          -- NULL passes
+  CONSTRAINT execution_attempts_failure_code_iff CHECK (
+      (status = 'FAILED') = (failure_code IS NOT NULL)
+      AND failure_code IN ('MERCHANT_DECLINED', 'MERCHANT_UNAVAILABLE')),              -- NULL passes the IN
+  CONSTRAINT execution_attempts_result_iff CHECK (
+      (status = 'SUCCEEDED') = (simulator_reference IS NOT NULL)
+      AND (status = 'SUCCEEDED') = (result_recorded_at IS NOT NULL)),
+  CONSTRAINT execution_attempts_simulator_reference_format CHECK (
+      simulator_reference ~ '^sim_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'),
+  CONSTRAINT execution_attempts_completed_iff CHECK (
+      (status IN ('SUCCEEDED', 'FAILED')) = (completed_at IS NOT NULL)),
+  CONSTRAINT execution_attempts_unavailable_is_certain CHECK (
+      failure_code IS DISTINCT FROM 'MERCHANT_UNAVAILABLE' OR NOT outcome_uncertain),  -- EX-4
+  CONSTRAINT execution_attempts_reconciliation_is_uncertain CHECK (
+      status <> 'RECONCILIATION_REQUIRED' OR outcome_uncertain),                       -- EX-4
+  CONSTRAINT execution_attempts_timestamps CHECK (
+      isfinite(created_at) AND updated_at >= created_at
+      AND (completed_at IS NULL OR completed_at >= created_at)
+      AND isfinite(next_attempt_at))
+);
+-- Dispatch queue (§19.10 TX-A, finalize scan): due PENDING rows in due order. Small: rows leave
+-- PENDING within the retry bound.
+CREATE INDEX execution_attempts_dispatch_idx
+  ON agentpay.execution_attempts (next_attempt_at, id) WHERE status = 'PENDING';
+```
+
+`execution_attempts_grant_key` leads with `grant_id`, not the FK's column order, so the FK has no
+matching index; grants are never deleted or re-keyed (§18.3 precedent). `GET
+/v1/executions/{id}` reads by primary key with `tenant_id` (and `agent_id` for agents) in the
+filter; purchase representations and execute replays read by `execution_attempts_purchase_key`.
+`result_recorded_at` is the simulator's clock, so no `CHECK` orders it against our timestamps.
+
+#### `idempotency_records` (changes; ADR-126)
+
+```sql
+ALTER TABLE agentpay.idempotency_records
+  DROP CONSTRAINT idempotency_records_operation_valid,
+  ADD CONSTRAINT idempotency_records_operation_valid CHECK (operation IN (
+      'purchase_request.create', 'approval.approve', 'approval.deny', 'execution.create')),
+  DROP CONSTRAINT idempotency_records_principal_shape,
+  ADD CONSTRAINT idempotency_records_principal_shape CHECK (
+      CASE WHEN operation IN ('purchase_request.create', 'execution.create')
+           THEN agent_id IS NOT NULL AND human_principal_id IS NULL
+           ELSE agent_id IS NULL AND human_principal_id IS NOT NULL END),
+  DROP CONSTRAINT idempotency_records_response_status_valid,
+  ADD CONSTRAINT idempotency_records_response_status_valid CHECK (
+      CASE operation WHEN 'purchase_request.create' THEN response_status = 201
+                     WHEN 'execution.create' THEN response_status = 202
+                     ELSE response_status = 200 END),                     -- NULL passes, as before
+  DROP CONSTRAINT idempotency_records_key_format,
+  ADD CONSTRAINT idempotency_records_key_format CHECK (
+      idempotency_key ~ '^[A-Za-z0-9._:-]{1,128}$'
+      AND idempotency_key !~* 'agp_' AND idempotency_key !~* 'grt_');     -- ADR-084, ADR-120
+```
+
+On `execution.create` rows `resource_id` is the **purchase request** the grant binds (known
+before the claim from an unlocked read of the grant, §19.9.2), so the existing deferred
+`idempotency_records_resource_fkey (tenant_id, agent_id, resource_id) → purchase_requests` applies
+unchanged and proves the key belongs to a purchase of the same agent. The replay's `Location`
+is rebuilt from `execution_attempts_purchase_key` (one execution per purchase). No new column,
+FK or index. The idempotency janitor (§16.11) is unchanged.
+
+**Execution request hash** (ADR-126; ADR-086 construction, `agentpay.domain.canonical`): prefix
+`b"agentpay.execution-request.v1\x00"`, object with exactly the keys:
+
+| Key | Value |
+| --- | --- |
+| `amount_minor` | Python `int` from the strict JSON integer |
+| `currency` | Upper case |
+| `grant_id` | `str(uuid.UUID(path_value))`: lower-case, hyphenated |
+| `merchant_id` | As validated |
+
+`grant_token` is never an input (API_SPEC §17.8). M5-03a adds known-answer vectors and a property
+test (key order, whitespace, currency case and UUID spelling do not change it; each field does).
+
+#### `audit_events` (change, step 9; ADR-137)
+
+```sql
+ALTER TABLE agentpay.audit_events
+  DROP CONSTRAINT audit_events_resource_type_valid,
+  ADD CONSTRAINT audit_events_resource_type_valid CHECK (
+      resource_type IN ('tenant', 'agent', 'agent_credential', 'tenant_membership',
+                        'policy_version', 'purchase_request', 'spending_reservation',
+                        'authorization_grant', 'execution_attempt'));
+```
+
+Only R17 rows use the two new types (§9.8); every other M5 audit row names the purchase request
+(§19.16). `security_events` has no resource column. No FK: an unknown ID is storable.
+
+### 19.4 Triggers
+
+All three are `SECURITY INVOKER`, bind every role including the owner, raise `check_violation`
+with a named `CONSTRAINT`, and have `EXECUTE` revoked from `PUBLIC`. Not covered (accepted, as
+ADR-097): the owner can drop a trigger.
+
+**Purchase request** (`forbid_purchase_request_reopen()`, body replaced; ADR-127 widens ADR-107 (5)).
+The `INSERT` branch (creation pairs, ADR-111) and the terminal list are unchanged. The transition
+list becomes exactly API_SPEC §17.10:
+
+```sql
+  ELSIF (OLD.status, NEW.status) NOT IN (
+      ('PENDING_APPROVAL', 'APPROVED'), ('PENDING_APPROVAL', 'DENIED'), ('PENDING_APPROVAL', 'EXPIRED'),
+      ('APPROVED', 'EXPIRED'), ('APPROVED', 'AUTHORIZED'), ('APPROVED', 'DENIED'), ('APPROVED', 'CANCELLED'),
+      ('AUTHORIZED', 'EXECUTING'), ('AUTHORIZED', 'DENIED'), ('AUTHORIZED', 'CANCELLED'),
+      ('AUTHORIZED', 'EXPIRED'),
+      ('EXECUTING', 'SUCCEEDED'), ('EXECUTING', 'FAILED')) THEN
+    RAISE ... CONSTRAINT = 'purchase_requests_transition';
+```
+
+`EXECUTING` has no move to `EXPIRED`, `DENIED` or `CANCELLED`: once claimed, only settlement ends a
+purchase (A19, ADR-052).
+
+**Grant** (`forbid_grant_reopen()`, trigger `authorization_grants_forbid_reopen BEFORE INSERT OR UPDATE`):
+
+```sql
+CREATE FUNCTION agentpay.forbid_grant_reopen() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status <> 'ISSUED' THEN
+      RAISE EXCEPTION 'grant % must be created ISSUED, not %', NEW.id, NEW.status
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'authorization_grants_created_issued';
+    END IF;
+  ELSIF OLD.status IN ('CONSUMED', 'REVOKED', 'EXPIRED') THEN
+    RAISE EXCEPTION 'grant % is %', OLD.id, OLD.status
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'authorization_grants_terminal';
+  ELSIF NOT (
+      (OLD.status = 'ISSUED' AND NEW.status = 'ISSUED' AND NEW.grant_hash <> OLD.grant_hash)  -- re-key
+      OR (OLD.grant_hash = NEW.grant_hash AND OLD.hash_key_id = NEW.hash_key_id
+          AND (OLD.status, NEW.status) IN (('ISSUED', 'CLAIMED'), ('ISSUED', 'REVOKED'),
+                                           ('ISSUED', 'EXPIRED'), ('CLAIMED', 'CONSUMED')))) THEN
+    RAISE EXCEPTION 'grant % cannot move from % to %', OLD.id, OLD.status, NEW.status
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'authorization_grants_transition';
+  END IF;
+  RETURN NEW;
+END $$;
+```
+
+So a hash changes only on an `ISSUED` row that stays `ISSUED` (re-issue), a claimed grant's hash
+is frozen, a same-status write other than a re-key is refused, and `CLAIMED` stays `CLAIMED`
+through every retry because nothing writes it until settlement. The column grants (§19.5) keep the
+binding, `expires_at` and `created_at` out of the application's reach; the shape `CHECK`s cover
+timestamps.
+
+**Execution** (`forbid_execution_reopen()`, trigger `execution_attempts_forbid_reopen BEFORE INSERT OR UPDATE`):
+
+```sql
+CREATE FUNCTION agentpay.forbid_execution_reopen() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    IF NEW.status <> 'PENDING' OR NEW.attempt_count <> 0 OR NEW.lease_expires_at IS NOT NULL
+       OR NEW.outcome_uncertain OR NEW.last_error_code IS NOT NULL THEN
+      RAISE EXCEPTION 'execution % must be created PENDING and undispatched', NEW.id
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'execution_attempts_created_pending';
+    END IF;
+  ELSIF OLD.status <> 'PENDING' THEN   -- M5: RECONCILIATION_REQUIRED has no exit (ADR-119); M6 replaces this body
+    RAISE EXCEPTION 'execution % is %', OLD.id, OLD.status
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'execution_attempts_terminal';
+  ELSIF NEW.attempt_count NOT IN (OLD.attempt_count, OLD.attempt_count + 1)
+        OR (OLD.outcome_uncertain AND NOT NEW.outcome_uncertain) THEN
+    RAISE EXCEPTION 'execution % dispatch state cannot move backwards', OLD.id
+          USING ERRCODE = 'check_violation', CONSTRAINT = 'execution_attempts_dispatch_monotonic';
+  END IF;
+  RETURN NEW;
+END $$;
+```
+
+**Reservation** (`forbid_reservation_reopen()`): **unchanged**. It already admits exactly one exit
+from `HELD` to any terminal status and freezes terminal rows (ADR-097); M5 only adds callers
+(`commit_reservation` on success, `release_reservation` on revoke, boundary denial/cancellation
+and definitive failure). Which exit is legal for which request transition is cross-table and is
+checked by reconciliation (c) (§19.13).
+
+### 19.5 Privileges
+
+```sql
+REVOKE UPDATE, DELETE ON agentpay.authorization_grants, agentpay.execution_attempts FROM agentpay_app;
+GRANT  UPDATE (grant_hash, hash_key_id, status, claimed_at, closed_at, updated_at)
+       ON agentpay.authorization_grants TO agentpay_app;
+GRANT  UPDATE (status, attempt_count, next_attempt_at, lease_expires_at, outcome_uncertain,
+               last_error_code, failure_code, simulator_reference, result_recorded_at,
+               updated_at, completed_at)
+       ON agentpay.execution_attempts TO agentpay_app;
+```
+
+| Table | SELECT | INSERT | UPDATE | DELETE |
+| --- | --- | --- | --- | --- |
+| `authorization_grants` | yes | yes | `grant_hash, hash_key_id, status, claimed_at, closed_at, updated_at` | no |
+| `execution_attempts` | yes | yes | the eleven state columns above | no |
+| `purchase_requests`, `spending_reservations`, `budget_buckets`, `idempotency_records`, `approvals` | unchanged (§16.4, §17.4, §18.5) | | | |
+
+Binding columns, `expires_at`, `created_at` and the keys are immutable to the application. Both
+new tables have an `UPDATE` column, so `SELECT ... FOR UPDATE` works for `agentpay_app`. M5-03's
+privilege test extends M4-03's: `DELETE` refused on both, `UPDATE` of every other column refused.
+
+### 19.6 Grant token and keyed hash (ADR-124)
+
+- **Token** (API_SPEC §17.1): `grt_` + base64url (no padding) of `secrets.token_bytes(32)`, 47
+  characters, generated behind the existing `SecretGenerator` port, wrapped in `Secret` from
+  generation until the response body is rendered.
+- **Parsing** (pure, `agentpay.authorization`): `re.fullmatch(r"grt_[A-Za-z0-9_-]{43}", value,
+  re.ASCII)`; anything else is a transport `422`. The 43 characters are hashed as presented, not
+  decoded (same reason as §5.1 (3)).
+- **Hash**:
+
+  ```text
+  grant_hash = HMAC-SHA-256(
+      key = grant_key[hash_key_id],
+      msg = b"agentpay.authorization-grant.v1" + b"\x00"
+            + grant_id.encode("ascii")            # 36-char lower-case canonical form
+            + b"\x00"
+            + secret.encode("ascii"))             # the 43 characters after "grt_"
+  ```
+
+- **Key**: its own secret, separate from the credential pepper (SECURITY.md A-9, §5.2): settings
+  `GRANT_HASH_KEY`, `GRANT_HASH_KEY_ID`, optional `GRANT_HASH_KEYS_PREVIOUS`, loaded into a
+  `GrantKeyring` with exactly the ADR-060 rules (no default in code; refuse to start without it;
+  in `hosted` refuse a key under 32 bytes, the local-only literal, or one equal to the credential
+  pepper). Local Compose, Makefile, `.env.example` and CI use the ADR-053 literal
+  `agentpay-local-only` with ID `local`. No re-hash on use: a grant lives at most 3600 s, so a key
+  is retired by waiting `GRANT_TTL_SECONDS` maximum after switching.
+- **Verification** at execute: load the row (locked), `hmac.compare_digest(computed,
+  row.grant_hash)`; never `==`. Key ID not loaded → fail closed: `500 internal_error`, ERROR log
+  `grant.key_unavailable` (grant ID only), rolled back (API_SPEC §17.7 fail-closed rule).
+- Never stored, logged, audited, put in an idempotency record, sent to the worker or simulator,
+  or included in any error. The log scrubber redacts `grt_` runs (§19.15).
+
+### 19.7 Boundary re-evaluation: decision table (ADR-117; API_SPEC §17.7)
+
+Shared by issue (§19.9.1) and execute (§19.9.2), run inside their transaction after the request
+and reservation locks, with the one instant `now`. Inputs: the locked request; the agent status
+from the identity re-check (a `REVOKED` agent never gets here: its credential fails the re-check
+with `401`, so `AGENT_REVOKED` cannot occur at these boundaries); the current policy version and
+limits (unlocked, §16.8 step 4); the request's approval (`approvals_purchase_key`, unlocked,
+immutable); the bucket (`FOR UPDATE`, only for B′ or a release). Pure:
+`agentpay.authorization.decide_boundary(evaluation, budget_fits, has_approved_approval)`.
+
+| # | Condition | Effect (committed) | Response |
+| --- | --- | --- | --- |
+| B1 | Any hard code (`AGENT_SUSPENDED`, `POLICY_EXPIRED`, currency, merchant, maximum, ...) | Request `→ DENIED`; release; at execute or re-issue the grant `ISSUED → REVOKED`; audit `purchase_request.revalidation_denied` | `409 purchase_request_revalidation_denied`, `reason_codes` |
+| B2 | No hard code; B′ fails (`committed + reserved` exceeds the current daily limit; this hold already counted) | As B1 with `["DAILY_LIMIT_EXCEEDED"]` alone | As B1 |
+| B3 | `REQUIRE_HUMAN_APPROVAL`; the request has an approval with `outcome = 'APPROVED'` | None | Continue |
+| B4 | `REQUIRE_HUMAN_APPROVAL`; no approved approval (created `AUTHORIZE`, threshold since lowered) | Request `→ CANCELLED`; release; at execute or re-issue the grant `ISSUED → REVOKED`; audit `purchase_request.cancelled` (`reason: approval_required`) | `409 approval_required` |
+| B5 | `AUTHORIZE` | None | Continue |
+| B6 | An input cannot be read, or a lock wait over 2 s | Nothing (rolled back) | `500` / `503 purchase_request_busy` |
+
+B1–B4 are evaluated top to bottom. The creation-time `decision`/`reason_codes` columns are never
+rewritten; the boundary evaluation lives in the audit row and the problem extension.
+
+### 19.8 Grant state machine (`domain/grant.py`) and execution state machine (`domain/execution.py`)
+
+Grant: API_SPEC §17.10 table, plus the derived read status `effective_status(stored, expires_at,
+now)` (stored `ISSUED` and `now >= expires_at` → `EXPIRED`). Execution: stored `PENDING`,
+`SUCCEEDED`, `FAILED`, `RECONCILIATION_REQUIRED`. The internal sub-states are not columns but
+predicates on a `PENDING` row, all reported as `PENDING` (API_SPEC §17.10):
+
+| Sub-state | Predicate |
+| --- | --- |
+| Waiting for first dispatch | `attempt_count = 0` |
+| In flight (leased) | `lease_expires_at IS NOT NULL AND lease_expires_at > now` |
+| Lease expired (worker presumed dead) | `lease_expires_at IS NOT NULL AND lease_expires_at <= now` |
+| Retry scheduled | `attempt_count >= 1 AND lease_expires_at IS NULL` |
+| Due | `next_attempt_at <= now` (covers first dispatch, a due retry and an expired lease) |
+
+### 19.9 Transactions: issue, re-issue, execute claim, revoke
+
+#### 19.9.1 Issue and re-issue (`POST /v1/purchase-requests/{id}/authorization`; ADR-113, ADR-118, ADR-123)
+
+**Before `BEGIN`:** authenticate (agent, `execution:create`, R13/R16); path UUID (non-UUID →
+`404`); refuse any body, and refuse `Idempotency-Key` (`400 idempotency_not_supported`); generate
+the candidate grant ID, the token (`Secret`) and audit IDs. No `now` yet.
+
+| Step | Statement | Outcome |
+| --- | --- | --- |
+| 0 | `BEGIN; SET LOCAL lock_timeout = '2s'` | |
+| 1 | `SELECT status FROM agents WHERE tenant_id = :t AND id = :a FOR SHARE`; then the presenting credential, no lock (§16.8 steps 1–2) | Revoked/rotated/expired → rollback, `401` (recorded as §9.8) |
+| 2 | `SELECT id, status, decision, merchant_id, amount_minor, currency, expires_at FROM purchase_requests WHERE tenant_id = :t AND agent_id = :a AND id = :p FOR UPDATE` | No row (another agent's, another tenant's, unknown) → rollback, `404` (R17 record) |
+| 3 | `now := Clock.now()` (ADR-123) | |
+| 4 | Status `APPROVED` → issue path. `AUTHORIZED` → `SELECT id, status, expires_at FROM authorization_grants WHERE tenant_id = :t AND purchase_request_id = :p FOR UPDATE`: stored `ISSUED` and `now < expires_at` → re-issue path; otherwise rollback, `409 grant_not_usable` with the effective status. Any other status → rollback, `409 purchase_request_not_approved` (`request_status`) | `AUTHORIZED` with no grant row → `InvariantViolationError`, `500` |
+| 5 | Issue path only: `now >= request.expires_at` → the expiry operation (§18.9 E1–E4, `source = 'issue_call'`), `COMMIT`, `409 purchase_request_not_approved`, `request_status: "EXPIRED"` (M5-00b, L-2). On the re-issue path the deadline cannot have passed, because `grant.expires_at ≤ request.expires_at` and step 4 required `now < grant.expires_at` | |
+| 6 | `SELECT ... FROM spending_reservations WHERE tenant_id = :t AND purchase_request_id = :p FOR UPDATE` | Missing or not `HELD` → `InvariantViolationError`, `500`, nothing changed (never a grant without a hold) |
+| 7 | Boundary re-evaluation (§19.7) | B1/B2/B4: request `APPROVED` or `AUTHORIZED` → `DENIED` or `CANCELLED` (conditional on the status read at step 2), grant `ISSUED → REVOKED` on the re-issue path, `release_reservation` (must be `TRANSITIONED`), audit, `COMMIT`, `409` |
+| 8a | Issue: `expires_at := min(now + GRANT_TTL_SECONDS, request.expires_at)`; hash (§19.6); `INSERT authorization_grants (status 'ISSUED', created_at = updated_at = :now, ...)`; `UPDATE purchase_requests SET status = 'AUTHORIZED', updated_at = GREATEST(updated_at, :now) WHERE tenant_id = :t AND id = :p AND status = 'APPROVED'` (1 row); audit `grant.issued` | |
+| 8b | Re-issue: hash with the **existing** grant ID; `UPDATE authorization_grants SET grant_hash = :h, hash_key_id = :kid, updated_at = GREATEST(updated_at, :now) WHERE tenant_id = :t AND id = :g AND status = 'ISSUED' AND expires_at > :now` (1 row); audit `grant.reissued` | The old token stops matching at commit (only one hash is stored) |
+| 9 | `COMMIT`; render the Grant representation with `grant_token` (`201` issue, `200` re-issue), `Cache-Control: no-store` | Nothing is stored for replay |
+
+Lock timeout anywhere → rollback, `503 purchase_request_busy`. Two concurrent issue calls
+serialise at step 2: the first issues; the second sees `AUTHORIZED` and re-issues, so the later
+token is the valid one (API_SPEC §17.3.1).
+
+#### 19.9.2 Execute claim (`POST /v1/authorizations/{grant_id}/execute`; ADR-118, ADR-126)
+
+**Before `BEGIN`:** authenticate (agent, `execution:create`); path UUID; validate the body (only
+the four members; strict integer; `grant_token` shape); validate `Idempotency-Key`; compute the
+execution request hash (§19.3); generate the claim ID, the execution ID and audit IDs.
+
+| Step | Statement | Outcome |
+| --- | --- | --- |
+| 0 | `BEGIN; SET LOCAL lock_timeout = '2s'` | |
+| 1 | `SELECT purchase_request_id FROM authorization_grants WHERE tenant_id = :t AND agent_id = :a AND id = :g` (no lock; immutable) | Remember the request ID, or "not found" |
+| 2 | Identity re-check as §19.9.1 step 1 | `401` |
+| 3 | Found: claim `INSERT INTO idempotency_records (..., agent_id = :a, operation = 'execution.create', resource_id = :p, ...) ON CONFLICT ON CONSTRAINT idempotency_records_scope_key DO NOTHING RETURNING id`. Not found: only `SELECT` the record of this scope | Claimed → 4. Conflict → §16.8 step 3a rules: same hash → rollback, replay the stored `202` with `Location: /v1/executions/{id}` (id read through `execution_attempts_purchase_key` for `resource_id`) and `Idempotency-Replayed: true`; different hash → rollback, `409 idempotency_key_conflict` + `execution.idempotency_conflict` in its own transaction; expired → take over once. Not found and no record → rollback, `404` (R17); not found with a live record → its hash differs (the path grant is in the hash) → `409 idempotency_key_conflict`. `55P03` here → `409 idempotency_in_progress` |
+| 4 | Request `FOR UPDATE` (`tenant_id`, `agent_id`, `id = :p`), then grant `FOR UPDATE` (`tenant_id`, `agent_id`, `id = :g`); `now := Clock.now()` | |
+| 5 | Token: §19.6 verification | Mismatch → rollback; `grant.rejected` (`token_mismatch`) in its own transaction; `403 invalid_grant` |
+| 6 | Binding: body `merchant_id`, `amount_minor`, `currency` equal the grant's | Mismatch → rollback; `grant.rejected` (`binding_mismatch`, field names only) in its own transaction; `409 grant_binding_mismatch` |
+| 7 | Usable: grant stored `ISSUED`, `now < expires_at`, request `AUTHORIZED` | Else rollback, `409 grant_not_usable` with the effective grant status (key not consumed) |
+| 8 | Reservation `FOR UPDATE`, must be `HELD` | Else `500`, nothing changed |
+| 9 | Boundary re-evaluation (§19.7) | B1/B2/B4: request `AUTHORIZED` → `DENIED` or `CANCELLED`, grant `ISSUED → REVOKED` (`closed_at = :now`), release, audit, then `DELETE FROM idempotency_records WHERE id = :claim AND response_body IS NULL` (1 row), `COMMIT`, `409` (key not consumed, §18.8 step 4 pattern) |
+| 10 | `UPDATE authorization_grants SET status = 'CLAIMED', claimed_at = :now, updated_at = GREATEST(updated_at, :now) WHERE tenant_id = :t AND id = :g AND status = 'ISSUED' AND expires_at > :now` (1 row; T-18); `UPDATE purchase_requests SET status = 'EXECUTING', ... WHERE ... AND status = 'AUTHORIZED'` (1 row); `INSERT execution_attempts (id = :e, status 'PENDING', attempt_count 0, next_attempt_at = :now, lease_expires_at NULL, outcome_uncertain false, binding from the grant, created_at = updated_at = :now)`; audit `execution.requested` | |
+| 11 | Render the `202` body; `UPDATE idempotency_records SET response_status = 202, response_body = :bytes WHERE id = :claim AND response_body IS NULL` (1 row); `COMMIT` | Deferred `idempotency_records_resource_fkey` checked here |
+
+No simulator or network call (ADR-031). Lock timeout at 4–10 → `503 purchase_request_busy`.
+Concurrent different keys for one grant serialise at step 4: the loser sees `CLAIMED` at step 7
+and gets `409 grant_not_usable` (C-4). Concurrent same key: the second waits at step 3 and replays.
+
+#### 19.9.3 Revoke (`POST /v1/authorizations/{grant_id}/revoke`; ADR-115)
+
+**Before `BEGIN`:** authenticate (agent with `execution:create`, or human `tenant_admin`/`approver`
+of the tenant); path UUID; no body; refuse `Idempotency-Key`. No identity re-check inside the
+transaction: revocation only removes authority, so a credential revoked meanwhile cannot gain
+anything by it.
+
+| Step | Statement | Outcome |
+| --- | --- | --- |
+| 0 | `BEGIN; SET LOCAL lock_timeout = '2s'` | |
+| 1 | `SELECT purchase_request_id FROM authorization_grants WHERE tenant_id = :t AND id = :g [AND agent_id = :a for agents]` | No row → `404` (R17) |
+| 2 | Request `FOR UPDATE` (`status`, `expires_at`); grant `FOR UPDATE`; `now := Clock.now()` | |
+| 3 | Grant `REVOKED` → `COMMIT` nothing, `200` with the current representation, no audit. Stored `CLAIMED`, `CONSUMED` or `EXPIRED` → rollback, `409 grant_not_revocable` (`grant_status`, `request_status`). Stored `ISSUED` (usable or past its own `expires_at`) with request `AUTHORIZED` → continue | `ISSUED` under a non-`AUTHORIZED` request → `500` |
+| 3a | **Late revoke** (ADR-134): `now >= request.expires_at` → the expiry operation (§18.9 E1–E4 with step G1, §19.12; `from_status = 'AUTHORIZED'`, `source = 'revoke_call'`): grant `ISSUED → EXPIRED`, request `AUTHORIZED → EXPIRED`, reservation `HELD → EXPIRED` and bucket decrement once, audit `grant.expired`, `purchase_request.expired`, `reservation.expired` (actor `system`; no `grant.revoked`); `COMMIT`; `409 grant_not_revocable`, `grant_status: "EXPIRED"`, `request_status: "EXPIRED"` | Committed although the answer is `409` (§17.7 precedent); a retry finds stored `EXPIRED` and gets the same `409` from step 3 with nothing written |
+| 4 | Reservation `FOR UPDATE`, must be `HELD` | Else `500` |
+| 5 | `UPDATE authorization_grants SET status = 'REVOKED', closed_at = :now, ... WHERE ... AND status = 'ISSUED'` (1 row); `UPDATE purchase_requests SET status = 'CANCELLED' ... WHERE ... AND status = 'AUTHORIZED' AND expires_at > :now` (1 row); `release_reservation` (`TRANSITIONED`); audit `grant.revoked` (actor: the caller); `COMMIT`; `200` | |
+
+Step 3a makes the outcome at and after the request deadline independent of lock order: janitor
+first → the revoke finds stored `EXPIRED` (step 3); revoke first → step 3a applies the same
+expiry. Before the deadline, a grant past its own shorter `expires_at` (TTL elapsed, request still
+open) is still revoked and the request `CANCELLED` (ADR-115): the hold is freed at once instead of
+at the deadline. Lock timeout → `503 purchase_request_busy`.
+
+#### 19.9.4 Reads
+
+`GET /v1/executions/{id}` and the purchase representation's `grant`/`execution` members: one
+statement each, no lock, tenant-scoped (agent-scoped for agents), by primary key or by the two
+`*_purchase_key` indexes. `result` is built from `simulator_reference` and `result_recorded_at`.
+
+### 19.10 Execution worker (ADR-051, ADR-125, ADR-130)
+
+A separate worker loop (Compose service `execution-worker`, same image as `worker`, command
+`python -m apps.worker execution`), as `agentpay_app`, polling every
+`EXECUTION_POLL_INTERVAL_SECONDS` and immediately again after any dispatch. Each iteration:
+the finalize scan, then (if the simulator probe allows) one dispatch.
+
+**Startup probe** (ADR-136): before its first dispatch the worker sends one authenticated
+`GET /v1/executions/{random UUID}` with the service token. `401`/`403` → ERROR log
+`execution.simulator_probe_auth_rejected`, no dispatch this iteration, and the probe runs again
+next iteration (one poll interval later) until it is no longer refused. A transport error →
+WARNING `execution.simulator_probe_unreachable`, and dispatch proceeds (each call is classified
+by §19.10.1). Any other answer → accepted. After acceptance the worker never probes again. The
+finalize scan makes no simulator call and runs every iteration whatever the probe says.
+
+**Finalize scan** (dispatch exhausted: due rows that may not be dispatched again). Unlocked:
+`SELECT id, tenant_id, purchase_request_id, attempt_count, outcome_uncertain,
+lease_expires_at IS NOT NULL AS leased FROM execution_attempts WHERE status =
+'PENDING' AND next_attempt_at <= :now AND attempt_count >= :max ORDER BY next_attempt_at, id
+LIMIT 50`; each row then goes through TX-B with the outcome from `decide_attempt(answer =
+NO_ANSWER, ...)` (§19.10.1). Normally empty; it catches a worker that died on its last attempt and
+a lowered `EXECUTION_MAX_ATTEMPTS`.
+
+**TX-A: dispatch claim** (one statement, one row, its own transaction; locks only the execution row):
+
+```sql
+UPDATE agentpay.execution_attempts e
+   SET attempt_count     = e.attempt_count + 1,
+       lease_expires_at  = :now + :lease,
+       next_attempt_at   = :now + :lease,
+       outcome_uncertain = e.outcome_uncertain OR e.lease_expires_at IS NOT NULL,  -- previous lease expired
+       last_error_code   = CASE WHEN e.lease_expires_at IS NOT NULL THEN 'LEASE_EXPIRED'
+                                ELSE e.last_error_code END,
+       updated_at        = GREATEST(e.updated_at, :now)
+ WHERE e.id = (SELECT id FROM agentpay.execution_attempts
+                WHERE status = 'PENDING' AND next_attempt_at <= :now AND attempt_count < :max
+                ORDER BY next_attempt_at, id LIMIT 1
+                FOR UPDATE SKIP LOCKED)
+RETURNING e.id, e.tenant_id, e.purchase_request_id, e.merchant_id, e.amount_minor, e.currency,
+          e.attempt_count, e.outcome_uncertain;
+```
+
+`SET` expressions read the old row, so a re-dispatch after an expired lease is recognised in the
+same statement. This predicate **is** ADR-051's "janitor sweep": an expired lease makes the row
+due again with the same `execution_id`, with no separate job (ADR-125). `COMMIT`.
+
+**Simulator call** (no transaction, no connection held): `POST /v1/executions` with
+`execution_id`, `merchant_id`, `amount_minor`, `currency` only, service token, timeout
+`SIMULATOR_TIMEOUT_SECONDS`. The response is classified (§19.10.1) into an `Answer`.
+
+**TX-R: retry scheduled** (below the bound; one statement; locks only the execution row):
+
+```sql
+UPDATE agentpay.execution_attempts
+   SET lease_expires_at = NULL, next_attempt_at = :now + :delay, last_error_code = :code,
+       outcome_uncertain = outcome_uncertain OR :ambiguous, updated_at = GREATEST(updated_at, :now)
+ WHERE id = :e AND status = 'PENDING' AND attempt_count = :n AND lease_expires_at IS NOT NULL;
+```
+
+0 rows → a newer dispatch owns the row; do nothing (F-20).
+
+**TX-B: settle** (terminal outcomes; ADR-050 order):
+
+| Step | Statement | Outcome |
+| --- | --- | --- |
+| 0 | `BEGIN; SET LOCAL lock_timeout = '2s'` | |
+| 1 | `SELECT status FROM purchase_requests WHERE tenant_id = :t AND id = :p FOR UPDATE` | `SUCCEEDED` or `FAILED` → stale (F-19, ADR-136): rollback, nothing written, no TX-B retry (only TX-B ends `EXECUTING`, and it ends the execution in the same transaction). Any other status but `EXECUTING`, or no row → `InvariantViolationError` |
+| 2 | `SELECT status FROM authorization_grants WHERE tenant_id = :t AND purchase_request_id = :p FOR UPDATE` | Not `CLAIMED` → `InvariantViolationError` |
+| 3 | `UPDATE execution_attempts SET status = :to, lease_expires_at = NULL, failure_code, simulator_reference, result_recorded_at, last_error_code, outcome_uncertain = outcome_uncertain OR :ambiguous, completed_at (SUCCEEDED/FAILED), updated_at WHERE tenant_id = :t AND id = :e AND status = 'PENDING' AND attempt_count = :n` — from the finalize scan additionally `AND next_attempt_at <= :now` and the lease state the scan read (`AND lease_expires_at IS NOT NULL` if it read a lease, `AND lease_expires_at IS NULL` if not; ADR-136), because the `NO_ANSWER` decision depends on it; after a dispatch additionally `AND lease_expires_at IS NOT NULL` | 0 rows → rollback, nothing written (stale worker F-20, already settled F-19) |
+| 4 | `SUCCEEDED`: request `EXECUTING → SUCCEEDED`; grant `CLAIMED → CONSUMED` (`closed_at`); `commit_reservation` (`TRANSITIONED`, else raise); audit `execution.succeeded`. `FAILED`: request `→ FAILED`; grant `→ CONSUMED`; `release_reservation`; audit `execution.failed`. `RECONCILIATION_REQUIRED`: nothing else; audit `execution.reconciliation_required`; after commit an ERROR log `execution.reconciliation_required` and `agentpay_executions_reconciliation_required_total` +1 (ADR-052 alert) | Each request/grant update conditional on its `from` status, 1 row |
+| 5 | `COMMIT` | |
+
+`InvariantViolationError`, any other database error, or `55P03` in TX-B → rollback; the worker
+retries TX-B with the same answer and fence up to 3 times, 100 ms apart; then it logs
+`execution.settle_failed` (execution ID, SQLSTATE) and leaves the row leased. The lease expires,
+the row is re-dispatched with the same `execution_id`, the simulator replays its stored outcome
+(no second effect), and TX-B runs again. A row whose invariant stays broken reaches the bound and
+is reported by reconciliation (e); money stays held (fail closed).
+
+#### 19.10.1 Answer classification and the outcome decision (pure, `agentpay.execution`)
+
+| Simulator response | `Answer` | Definitive? | `last_error_code` |
+| --- | --- | --- | --- |
+| `200`, schema valid, `outcome: SUCCEEDED`, echoed binding equal to ours | `SUCCEEDED(reference, recorded_at)` | yes | — |
+| `200`, schema valid, `outcome: DECLINED`, binding equal | `DECLINED` | yes (permanent) | — |
+| `503` problem `temporarily_unavailable` | `UNAVAILABLE` | yes ("not executed now") | `TEMPORARILY_UNAVAILABLE` |
+| **No connection established** (ADR-135): connection refused, DNS failure, connect timeout, connection-pool timeout (httpx `ConnectError`, `ConnectTimeout`, `PoolTimeout`) | `NOT_DELIVERED` | yes ("not executed by this call": no request byte was sent) | `CONNECT_FAILED` |
+| Read, write or other timeout after the connection exists (`ReadTimeout`, `WriteTimeout`) | `AMBIGUOUS` | no | `TIMEOUT` |
+| Connection reset, broken pipe or server disconnect after the connection exists, including on a reused pooled connection (`ReadError`, `WriteError`, `RemoteProtocolError`) | `AMBIGUOUS` | no | `CONNECTION_ERROR` |
+| `200` that fails the schema or echoes a different binding | `AMBIGUOUS` | no | `UNPARSEABLE_RESPONSE` |
+| `401` or `403` (ADR-135) | `AMBIGUOUS` | no | `AUTH_REJECTED`; ERROR log `execution.simulator_auth_rejected` (execution ID, status; never the token) per answer |
+| Any other status (`409 execution_binding_mismatch`, other `4xx`/`5xx`) | `AMBIGUOUS` | no | `UNEXPECTED_STATUS` |
+| (finalize scan: no call made) | `NO_ANSWER` | no | `LEASE_EXPIRED` if the row was leased, else unchanged |
+
+`NOT_DELIVERED` rests on two client settings `simulator_client.py` must keep: `trust_env=False`
+(no environment proxy, which could accept the connection and lose the request upstream) and no
+transport-level retry of its own (httpx `retries=0`; the worker's schedule is the only retry). Any
+transport exception not listed above is `AMBIGUOUS` `CONNECTION_ERROR` (fail closed). Why `401`/
+`403` are ambiguous although the simulator checks the token before executing: the worker cannot
+prove the simulator's own code produced the answer, and releasing budget for a purchase that may
+have run is the one error ADR-052 forbids. A wrong `SIMULATOR_SERVICE_TOKEN` therefore drives
+executions to `RECONCILIATION_REQUIRED` at the bound; the per-answer ERROR log is what makes that
+visible first (DM-21).
+
+`decide_attempt(answer, attempt_count=n, max_attempts, outcome_uncertain) → Settle(SUCCEEDED |
+FAILED(code)) | Reconcile | Retry(delay)`:
+
+1. `SUCCEEDED` → `Settle(SUCCEEDED)`. `DECLINED` → `Settle(FAILED, MERCHANT_DECLINED)` (definitive
+   for this `execution_id`, also after an earlier ambiguity: the simulator answers from its record).
+2. `n < max` and `UNAVAILABLE`, `NOT_DELIVERED` or `AMBIGUOUS` → `Retry(delay)`; only `AMBIGUOUS`
+   sets `outcome_uncertain`.
+3. At the bound (`n >= max`, or `NO_ANSWER`): if `outcome_uncertain` (including this answer) →
+   `Reconcile`; otherwise (every answer was `UNAVAILABLE` or `NOT_DELIVERED`, in any mix) →
+   `Settle(FAILED, MERCHANT_UNAVAILABLE)`. The `CHECK`s of EX-4 refuse any other combination.
+   `outcome_uncertain` is never cleared, so one ambiguous answer at any attempt (or one expired
+   lease) still ends in `Reconcile` even if every later call is refused.
+
+**Backoff** (ADR-032, ADR-130): full jitter, `delay = random.uniform(0, min(EXECUTION_RETRY_MAX_SECONDS,
+EXECUTION_RETRY_BASE_SECONDS × 2^(n−1)))`, then at least the simulator's `Retry-After` when present
+(capped by the maximum). The random source is passed in (tests inject a seeded one). The schedule
+lives in `next_attempt_at`, so a worker restart does not reset it (F-09).
+
+### 19.11 Recovery per crash point (worker)
+
+| # | Crash point | Durable state | Recovery | Result |
+| --- | --- | --- | --- | --- |
+| W1 | Before TX-A commits | Execution `PENDING`, due, unchanged | Next poll (any worker) dispatches it | Same as no crash |
+| W2 | After TX-A, before the simulator call | `PENDING`, leased, `attempt_count = n` | Lease expires (`next_attempt_at = lease_expires_at`); TX-A re-dispatches with `n + 1`, same `execution_id`, `outcome_uncertain = true` (the call may have been sent) | Simulator sees the ID for the first time or replays; one effect |
+| W3 | During the call (request sent, no answer) | As W2; simulator may have stored an outcome | As W2 | Simulator path 1 replays the stored outcome; one effect |
+| W4 | After a simulator success, before TX-B commits | As W2; simulator record `SUCCEEDED`, `effect_count = 1` | As W2; the replay returns `SUCCEEDED` with `replayed: true`; TX-B settles once | Purchase `SUCCEEDED`, reservation `COMMITTED`, one effect (F-07) |
+| W5 | After TX-B commits | Settled | Nothing is due (status not `PENDING`); a late duplicate TX-B or TX-R matches 0 rows | No change (F-19) |
+| W6 | After an `UNAVAILABLE`/`AMBIGUOUS` answer, before TX-R | As W2 | Lease expires, re-dispatch; the lost answer costs one attempt and marks the outcome uncertain (conservative) | Bounded by `EXECUTION_MAX_ATTEMPTS` |
+| W7 | Slow worker: lease expires mid-call, a second worker re-dispatches | Two holders, `attempt_count` `n` and `n + 1` | Both may call the simulator with one `execution_id`; only the holder of `n + 1` matches the fence | One effect, one settlement (F-20) |
+| W8 | Worker dies on its last allowed attempt | `PENDING`, leased, `attempt_count = max` | Finalize scan after the lease expires: `NO_ANSWER` at the bound, uncertain → `RECONCILIATION_REQUIRED` | Hold stays; alert (ADR-052) |
+| W9 | Timeouts until the bound (simulator `TIMEOUT` scenario) | Simulator stored `SUCCEEDED` on the first call | Each re-dispatch gets the stored outcome unless the call times out again; a definitive replay settles `SUCCEEDED`; only if every call to the bound times out → `RECONCILIATION_REQUIRED` | Never released while possibly executed (F-08) |
+| W10 | PostgreSQL unavailable at TX-A, TX-R or TX-B | Whatever committed last | The loop logs and sleeps one poll interval; TX-B retries as §19.10; the lease protects the row | No lost or duplicated effect |
+
+### 19.12 Expiry of `AUTHORIZED` requests (ADR-128; extends §18.9 and ADR-109)
+
+Candidates gain `AUTHORIZED`: `WHERE status IN ('PENDING_APPROVAL', 'APPROVED', 'AUTHORIZED') AND
+expires_at <= :now`, over the re-created `purchase_requests_open_expiry_idx`. `EXECUTING` is never
+a candidate. The per-request transaction is §18.9's, and the expiry operation gains one step for
+`from_status = 'AUTHORIZED'`:
+
+| Step | Statement | Outcome |
+| --- | --- | --- |
+| E1 | Unchanged (`status = :from AND expires_at <= :now`) | 1 row |
+| G1 | `AUTHORIZED` only: `UPDATE authorization_grants SET status = 'EXPIRED', closed_at = :now, updated_at = GREATEST(updated_at, :now) WHERE tenant_id = :t AND purchase_request_id = :p AND status = 'ISSUED'` | Must update 1 row, else `InvariantViolationError` (an `AUTHORIZED` request always has an `ISSUED` grant). `authorization_grants_expiry_not_early` holds because `now ≥ request.expires_at ≥ grant.expires_at` |
+| E2–E3 | Unchanged | |
+| E4 | Unchanged, plus `grant.expired` when G1 ran | `purchase_request.expired` metadata gains `grant_id` (or null); `source` gains `issue_call` and `revoke_call` (ADR-134) |
+
+Callers from M5: the janitor (`source = 'janitor'`), issue on an `APPROVED` request past its
+deadline (`issue_call`, §19.9.1 step 5) and revoke on an `AUTHORIZED` request past its deadline
+(`revoke_call`, §19.9.3 step 3a). Lock order inside: request (held) → grant → reservation → bucket.
+Races: expiry vs execute claim — both start at the request row; the claim's step 7 sees `EXPIRED`
+and refuses, or the janitor's `SKIP LOCKED` skips the row and next tick sees `EXECUTING` (no longer
+a candidate). Expiry vs revoke at or past the deadline — either order ends `EXPIRED` with the hold
+expired once, and the revoke answers `409 grant_not_revocable` (`EXPIRED`) (ADR-134, API_SPEC §17.6).
+
+### 19.13 Reconciliation additions (`infrastructure/db/reconciliation.py`, M5-12)
+
+Read-only, no locks; (c′), (d′) and (e) must be empty after every M5 test; (f) is an operational
+report whose expected content each test states.
+
+```sql
+-- (c') Request vs reservation, widened for M5 (replaces (c)).
+SELECT pr.tenant_id, pr.id, pr.status, r.status AS reservation_status
+  FROM agentpay.purchase_requests pr
+  LEFT JOIN agentpay.spending_reservations r ON r.purchase_request_id = pr.id
+ WHERE (r.status = 'HELD' AND pr.status NOT IN ('PENDING_APPROVAL', 'APPROVED', 'AUTHORIZED', 'EXECUTING'))
+    OR (pr.status IN ('PENDING_APPROVAL', 'APPROVED', 'AUTHORIZED') AND pr.expires_at > :now
+        AND (r.id IS NULL OR r.status <> 'HELD'))
+    OR (pr.status = 'EXECUTING' AND (r.id IS NULL OR r.status <> 'HELD'))
+    OR ((r.status = 'COMMITTED') <> (pr.status = 'SUCCEEDED') AND r.id IS NOT NULL)
+    OR (r.id IS NOT NULL AND pr.expires_at IS DISTINCT FROM r.expires_at);
+
+-- (d') Approval vs request (replaces (d)).
+SELECT pr.tenant_id, pr.id, pr.status, a.outcome
+  FROM agentpay.purchase_requests pr
+  LEFT JOIN agentpay.approvals a ON a.purchase_request_id = pr.id
+ WHERE (a.outcome = 'APPROVED' AND pr.status = 'PENDING_APPROVAL')
+    OR (a.outcome = 'DENIED' AND pr.status <> 'DENIED')
+    OR (a.id IS NULL AND pr.decision = 'REQUIRE_HUMAN_APPROVAL'
+        AND pr.status NOT IN ('PENDING_APPROVAL', 'EXPIRED'));
+
+-- (e) Request vs grant vs execution vs reservation (EX-6, GR-6).
+SELECT pr.tenant_id, pr.id, pr.status, g.status AS grant_status, e.status AS execution_status,
+       r.status AS reservation_status
+  FROM agentpay.purchase_requests pr
+  LEFT JOIN agentpay.authorization_grants g ON g.purchase_request_id = pr.id
+  LEFT JOIN agentpay.execution_attempts e ON e.purchase_request_id = pr.id
+  LEFT JOIN agentpay.spending_reservations r ON r.purchase_request_id = pr.id
+ WHERE (pr.status = 'AUTHORIZED' AND (g.status IS DISTINCT FROM 'ISSUED' OR e.id IS NOT NULL))
+    OR (pr.status = 'EXECUTING' AND (g.status IS DISTINCT FROM 'CLAIMED'
+        OR e.status NOT IN ('PENDING', 'RECONCILIATION_REQUIRED') OR e.id IS NULL))
+    OR (pr.status = 'SUCCEEDED' AND (g.status IS DISTINCT FROM 'CONSUMED'
+        OR e.status IS DISTINCT FROM 'SUCCEEDED' OR r.status IS DISTINCT FROM 'COMMITTED'))
+    OR (pr.status = 'FAILED' AND (g.status IS DISTINCT FROM 'CONSUMED'
+        OR e.status IS DISTINCT FROM 'FAILED' OR r.status IS DISTINCT FROM 'RELEASED'))
+    OR (g.status = 'REVOKED' AND pr.status NOT IN ('DENIED', 'CANCELLED'))
+    OR (g.status = 'EXPIRED' AND pr.status <> 'EXPIRED')
+    OR (g.id IS NOT NULL AND pr.status IN ('PENDING_APPROVAL', 'APPROVED'))
+    OR (g.id IS NULL AND pr.status IN ('EXECUTING', 'SUCCEEDED', 'FAILED'))
+    OR (e.id IS NOT NULL AND g.status NOT IN ('CLAIMED', 'CONSUMED'))
+    OR (g.expires_at > pr.expires_at);
+
+-- (f) Executions needing attention (report, not an invariant): reconciliation required, or
+--     PENDING and overdue by more than :stale (no worker is running).
+SELECT tenant_id, id, status, attempt_count, last_error_code, next_attempt_at
+  FROM agentpay.execution_attempts
+ WHERE status = 'RECONCILIATION_REQUIRED'
+    OR (status = 'PENDING' AND next_attempt_at < :now - :stale);
+```
+
+Module functions (M5-12): `request_reservation_discrepancies_m5` (c′), `approval_discrepancies_m5`
+(d′), `execution_discrepancies` (e), `executions_needing_attention(now=, stale=)` (f). "Replaces"
+means the test helper `assert_reconciled` runs (c′) and (d′) instead of (c) and (d); the M4 functions
+stay, with their own tests, because their checks are exact for a database with no M5 state.
+
+The simulator's record lives in another database; "one effect per grant" is checked by tests
+through `GET /v1/executions/{id}` on the simulator (`effect_count`), and the M6 reconciliation
+reads it the same way (OQ-M5-8).
+
+### 19.14 Merchant simulator store (ADR-116, ADR-131)
+
+Same PostgreSQL container, **separate database and login role**; no table, schema or role shared
+with the core; the simulator imports nothing from `agentpay`.
+
+| Item | Rule |
+| --- | --- |
+| Database | `merchant_simulator`, owned by the bootstrap superuser (so the simulator role gets no implicit `TEMPORARY` or `CREATE` on the database) |
+| Role | `merchant_simulator`: `LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS`, password from `SIMULATOR_POSTGRES_PASSWORD` (local literal `agentpay-local-only`, ADR-053) |
+| Database privileges | `REVOKE ALL ON DATABASE merchant_simulator FROM PUBLIC`; `GRANT CONNECT` to `merchant_simulator` only. `agentpay_migrator` and `agentpay_app` cannot connect to it; `merchant_simulator` cannot connect to `agentpay` (PUBLIC already revoked there, plus an explicit `REVOKE CONNECT`) |
+| Schema | `simulator`, `AUTHORIZATION merchant_simulator`, created by the bootstrap script in that database; `public` keeps no `CREATE` for anyone |
+| DDL | `apps/merchant_simulator/schema.sql`, version 1, applied by `python -m apps.merchant_simulator migrate` as `merchant_simulator` in one transaction (`CREATE TABLE IF NOT EXISTS` + a one-row `simulator.schema_version`); `serve` refuses to start unless the version equals the code's. No Alembic: the simulator is a test double with its own release cycle (ADR-131) |
+| Bootstrap | `infra/postgres/bootstrap-simulator.sh` (idempotent; `CREATE DATABASE` via `\gexec` outside a transaction block; needs psql 15+). Compose: mounted as `/docker-entrypoint-initdb.d/20-bootstrap-simulator.sh` after `10-bootstrap-roles.sh`. CI and Testcontainers: run standalone after `bootstrap-roles.sh`. Re-running `bootstrap-roles.sh` later is harmless: it revokes `PUBLIC` on other databases and leaves the explicit `CONNECT` grant |
+
+```sql
+CREATE TABLE IF NOT EXISTS simulator.executions (
+  execution_id         uuid        NOT NULL,
+  merchant_id          text        NOT NULL,
+  amount_minor         bigint      NOT NULL,
+  currency             char(3)     NOT NULL,
+  outcome              text        NULL,      -- NULL while only transient answers were given
+  simulator_reference  text        NULL,
+  decline_code         text        NULL,
+  effect_count         smallint    NOT NULL,  -- 1 only for SUCCEEDED
+  request_count        integer     NOT NULL,
+  first_seen_at        timestamptz NOT NULL,
+  recorded_at          timestamptz NULL,
+  CONSTRAINT executions_pkey PRIMARY KEY (execution_id),                       -- SM-1
+  CONSTRAINT executions_reference_key UNIQUE (simulator_reference),
+  CONSTRAINT executions_outcome_valid CHECK (outcome IN ('SUCCEEDED', 'DECLINED')),
+  CONSTRAINT executions_recorded_iff CHECK ((outcome IS NULL) = (recorded_at IS NULL)),
+  CONSTRAINT executions_success_shape CHECK (
+      (outcome IS NOT DISTINCT FROM 'SUCCEEDED') = (simulator_reference IS NOT NULL)
+      AND effect_count = CASE WHEN outcome = 'SUCCEEDED' THEN 1 ELSE 0 END),
+  CONSTRAINT executions_decline_shape CHECK (
+      (outcome IS NOT DISTINCT FROM 'DECLINED') = (decline_code IS NOT NULL)
+      AND (decline_code IS NULL OR decline_code = 'SIMULATED_DECLINE')),
+  -- Corrected 2026-12-24 (M5-04): the first draft compared a NULL outcome/decline_code with
+  -- IS NOT DISTINCT FROM against a boolean, which refused every first-call and SUCCEEDED row.
+  CONSTRAINT executions_amount_range CHECK (amount_minor BETWEEN 1 AND 9007199254740991),
+  CONSTRAINT executions_currency_valid CHECK (currency IN ('INR', 'USD')),
+  CONSTRAINT executions_request_count_positive CHECK (request_count >= 1)
+);
+-- Trigger executions_outcome_final (BEFORE UPDATE): binding columns never change; once outcome
+-- is set, only request_count may change (and only upwards).
+
+CREATE TABLE IF NOT EXISTS simulator.scenarios (
+  merchant_id      text        NOT NULL,
+  outcome          text        NOT NULL,
+  remaining_calls  integer     NULL,        -- `times`; NULL = until changed
+  delay_ms         integer     NULL,
+  updated_at       timestamptz NOT NULL,
+  CONSTRAINT scenarios_pkey PRIMARY KEY (merchant_id),
+  CONSTRAINT scenarios_outcome_valid CHECK (outcome IN ('SUCCESS', 'TRANSIENT', 'PERMANENT', 'TIMEOUT')),
+  CONSTRAINT scenarios_remaining_range CHECK (remaining_calls BETWEEN 1 AND 1000),
+  CONSTRAINT scenarios_delay_shape CHECK (
+      (outcome = 'TIMEOUT') = (delay_ms IS NOT NULL) AND (delay_ms IS NULL OR delay_ms BETWEEN 1000 AND 120000))
+);
+```
+
+**`POST /v1/executions` transaction** (API_SPEC §17.12.2), one per call:
+
+1. `BEGIN`; `INSERT INTO simulator.executions (..., request_count = 1, effect_count = 0, outcome
+   NULL) ON CONFLICT (execution_id) DO NOTHING RETURNING execution_id`. A returned row means this
+   is the first call.
+2. `SELECT ... FOR UPDATE` the record. Binding differs → rollback, `409 execution_binding_mismatch`.
+3. Not the first call → `request_count = request_count + 1`.
+4. Outcome already set → `COMMIT`, answer from the record with `replayed: true`.
+5. Otherwise lock the merchant's scenario row `FOR UPDATE` (absent = `SUCCESS`), decide, decrement
+   `remaining_calls` (delete the row when it reaches 0), write the outcome (nothing for
+   `TRANSIENT`), `COMMIT`.
+6. For `TIMEOUT`, sleep `delay_ms` **after** the commit, then answer.
+
+Lock order: execution record, then scenario; admin routes lock only the scenario row. Concurrent
+first calls with one `execution_id` serialise on the record at step 2 (SM-1).
+
+### 19.15 Shared text validator and the `grt_` rule (M5-00a, M5-00c; ADR-120)
+
+**One validator** in `agentpay.domain.text` (pure):
+
+- `refuse_control_characters(text)`: refuses Unicode `Cc` — this is parity with the database's
+  `[[:cntrl:]]`, which QA measured on PostgreSQL 16 (musl and glibc) as matching exactly `Cc` —
+  **plus**, as a defensive choice that the database does **not** mirror, U+2028, U+2029 and
+  U+FFF9–U+FFFB (invisible line and format controls that can hide or reorder text in a reader).
+  The existing `Cc`-only checks already agree with the database; this adds refusals and fixes no
+  stored-data bug.
+- `contains_secret_prefix(text)`: the ADR-090 folding (drop `Default_Ignorable_Code_Point`, NFKC,
+  case fold) and a search for `agp_` **or** `grt_` (`agentpay.domain.credential_marker`,
+  extended).
+
+| Field | Control characters | `agp_`/`grt_` | Database backstop (step 6 of §19.3, same constraint names) |
+| --- | --- | --- | --- |
+| Tenant and agent names (`identity/names.py`) | shared validator | refused, `422` | `tenants_name_no_credential`, `agents_name_no_credential`: `name !~* 'agp_' AND name !~* 'grt_'` |
+| `purpose`, `description` (`create_purchase_request.py`) | shared validator | refused, `422` | `purchase_requests_purpose_valid`, `purchase_requests_description_valid` gain `!~* 'grt_'` |
+| Approval `note` (`domain/approval.py`) | shared validator | refused, `422` | `approvals_note_valid` gains `!~* 'grt_'` |
+| Human `issuer`, `subject` (`identity/human_tokens.py`) | shared validator | not checked (identity provider values, never shown as text) | unchanged |
+| `Idempotency-Key` (all keyed operations) | pattern | refused, `400 invalid_idempotency_key` | `idempotency_records_key_format` (§19.3) |
+| `X-Correlation-ID` (`observability/correlation.py`) | pattern | replaced with a UUID; records refuse it | `audit_events_correlation_id_format`, `security_events_correlation_id_format` gain `!~* 'grt_'` |
+| `security_events.request_path` (`audit/records.py`) | encoded | redacted: run regex `(?:%[0-9A-F])?(?:agp\|grt)_[A-Za-z0-9_-]*+` (`\|` is the table escape of the alternation bar) → `[REDACTED]` (ADR-072 rules otherwise unchanged); the record refuses either prefix | `security_events_path_no_credential`: `request_path !~* 'agp_' AND request_path !~* 'grt_'` |
+| Log lines (`observability/logging.py`) | — | free-text `grt_` runs (any case) become `grt_[REDACTED]` | — |
+
+Refused values are never echoed or logged. Residual risk as ADR-069: a 43-character secret
+without its prefix is indistinguishable from ordinary text.
+
+### 19.16 Audit catalogue additions (M5)
+
+Resource for every M5 action below is the purchase request (`resource_type = 'purchase_request'`),
+so its timeline holds grant and execution history. `audit_events_resource_type_valid` gains
+`authorization_grant` and `execution_attempt` (§19.3 step 9, ADR-137) for one use only: the R17
+`resource.not_found` row on a grant or execution path names the kind and, for a canonical UUID,
+the ID it did not find (§9.8).
+Never the token, hash, key ID, idempotency key or simulator text.
+
+| Action | Actor | `metadata` keys |
+| --- | --- | --- |
+| `grant.issued` | agent | `grant_id`, `expires_at`, `reservation_id`, `revalidation_decision`, `revalidation_reason_codes`, `revalidation_policy_version_id` |
+| `grant.reissued` | agent | as `grant.issued` |
+| `grant.revoked` | agent or human | `grant_id`, `reservation_id`, `reservation_status` (`RELEASED`), `request_status` (`CANCELLED`) |
+| `grant.rejected` | agent | `grant_id`, `reason` (`token_mismatch` \| `binding_mismatch`), `fields` (binding mismatch only: subset of `merchant_id`, `amount_minor`, `currency`) |
+| `grant.expired` | `system` | `grant_id`, `expires_at`; written by the janitor or by a late revoke (§19.9.3 step 3a, with `purchase_request.expired` `source: revoke_call`) |
+| `purchase_request.revalidation_denied` | agent | `boundary` (`issue` \| `execute`), `grant_id` (or null), `reservation_id`, `policy_version_id`, `decision`, `reason_codes` |
+| `purchase_request.cancelled` | agent | `boundary`, `reason` (`approval_required`), `grant_id` (or null), `reservation_id` |
+| `execution.requested` | agent | `execution_id`, `grant_id`, `revalidation_decision`, `revalidation_reason_codes`, `revalidation_policy_version_id` |
+| `execution.succeeded` | `system` | `execution_id`, `grant_id`, `attempt_count`, `simulator_reference`, `reservation_id`, `reservation_status` (`COMMITTED`) |
+| `execution.failed` | `system` | `execution_id`, `grant_id`, `attempt_count`, `failure_code`, `reservation_id`, `reservation_status` (`RELEASED`) |
+| `execution.reconciliation_required` | `system` | `execution_id`, `grant_id`, `attempt_count`, `last_error_code` |
+| `execution.idempotency_conflict` | agent | `operation`, `idempotency_key_sha256` |
+
+### 19.17 One global lock order from M5 (ADR-129; extends §18.12, ADR-108)
+
+1. `human_principals` → `tenant_memberships` (CLI only)
+2. `agents`
+3. `agent_credentials`
+4. `spending_policies`
+5. `idempotency_records`
+6. `purchase_requests`
+7. `authorization_grants`
+8. `execution_attempts`
+9. `spending_reservations`
+10. `budget_buckets` (at most one per transaction)
+
+| Use case | Locks, in order | Notes |
+| --- | --- | --- |
+| Issue / re-issue | agent (share) → request → [grant: re-issue] → reservation → bucket | Bucket for B′ or a release; the new grant is a fresh row |
+| Execute claim | agent (share) → claim (agent scope) → request → grant → reservation → bucket | The execution row is a fresh insert after the bucket; nobody can hold or wait for it |
+| Revoke | request → grant → reservation → bucket | A late revoke (step 3a) takes the same locks through the expiry operation |
+| Worker TX-A, TX-R | execution only (TX-A `SKIP LOCKED`) | Single statement; waits for nothing it does not already hold |
+| Worker TX-B | request → grant → execution → reservation → bucket | |
+| Expiry janitor | request (`SKIP LOCKED`) → grant (`AUTHORIZED`) → reservation → bucket | |
+| Approve, deny, create, `PUT` policy, identity | unchanged (§18.12) | |
+
+**Why no new deadlock.** Every path takes locks in increasing position. TX-A and TX-R hold one
+execution row and wait for nothing else, so a TX-B waiting on that row (while holding request and
+grant) waits for a transaction that never waits back. The execute claim inserts the execution row
+after holding the bucket; no other transaction can know that ID before commit. Implicit FK
+`FOR KEY SHARE` locks (grant → purchase, execution → grant) fall on rows the same transaction
+already holds `FOR UPDATE`. Lock timeout mapping: §19.18.
+
+### 19.18 Constraint-to-error mapping (M5 additions)
+
+| Constraint / condition | Raised by | Mapped to |
+| --- | --- | --- |
+| `55P03` at §19.9.2 step 3 | Execute | `409 idempotency_in_progress`, `Retry-After: 1` |
+| `55P03` anywhere else in issue, execute, revoke | API | `503 purchase_request_busy`, `Retry-After: 1`; nothing changed |
+| `55P03` or any database error in TX-B | Worker | Rollback; TX-B retried (§19.10); then the lease expires and the row is re-dispatched |
+| `authorization_grants_purchase_key`, `execution_attempts_grant_key`, `execution_attempts_purchase_key`, `authorization_grants_grant_hash_key` | Only if the request lock were bypassed (or an HMAC collision) | `500`, ERROR log |
+| Any trigger constraint (`*_created_*`, `*_terminal`, `*_transition`, `execution_attempts_dispatch_monotonic`), any M5 `CHECK` or FK | Only if a conditional update or domain rule were bypassed | `500` (API) / settle failure (worker), ERROR log; never a business outcome |
+| Grant key ID not loaded | Execute | `500 internal_error`, ERROR log `grant.key_unavailable` |
+| `InvariantViolationError` (AUTHORIZED without grant, non-`HELD` hold, a 1-row update that changed 0) | Issue, execute, revoke, TX-B, janitor | `500` (API); settle failure (worker); `failed` (janitor, ADR-098) |
+
+### 19.19 Settings added in M5 (`AGENTPAY_` prefix unless noted)
+
+| Setting | Type, default, range | Used by |
+| --- | --- | --- |
+| `GRANT_TTL_SECONDS` | `int`, 300, 30–3600 (ADR-114) | §19.9.1 step 8a |
+| `GRANT_HASH_KEY`, `GRANT_HASH_KEY_ID`, `GRANT_HASH_KEYS_PREVIOUS` | as the pepper settings (ADR-060), required | §19.6 |
+| `EXECUTION_MAX_ATTEMPTS` | `int`, 5, 1–20 | §19.10 bound |
+| `EXECUTION_RETRY_BASE_SECONDS` | `float`, 1.0, 0.1–60 | backoff |
+| `EXECUTION_RETRY_MAX_SECONDS` | `float`, 60, 1–3600, ≥ base | backoff cap |
+| `EXECUTION_LEASE_SECONDS` | `int`, 30, 10–600, ≥ `SIMULATOR_TIMEOUT_SECONDS` + 5 | TX-A |
+| `EXECUTION_POLL_INTERVAL_SECONDS` | `float`, 1.0, 0.1–60 | worker loop |
+| `SIMULATOR_BASE_URL` | URL, required for the execution worker | client |
+| `SIMULATOR_TIMEOUT_SECONDS` | `float`, 5, 1–60 | client |
+| `SIMULATOR_SERVICE_TOKEN` | secret, ≥ 32 bytes, required for the execution worker | client |
+| Simulator process (`SIMULATOR_` prefix, its own settings module) | `SERVICE_TOKEN`, `ADMIN_TOKEN` (≥ 32 bytes, different; refuse to start otherwise), `POSTGRES_HOST/PORT/DB/USER/PASSWORD` (`DB` and `USER` default `merchant_simulator`), `HOST`/`PORT` for `serve` (default `127.0.0.1`, `8090`) | `apps/merchant_simulator` |
+
+Values are recorded as ADR-130 so they are not re-argued; none is a performance claim.
+
+### 19.20 Layer placement (M5; adds to §18.14)
+
+| Layer | M5 content |
+| --- | --- |
+| `agentpay.domain` | `purchase.py` (M5 transition table = §19.4); `grant.py` (`GrantStatus`, transitions, `effective_status`, `is_usable`); `execution.py` (`ExecutionStatus`, `FailureCode`, `AttemptErrorCode`, transitions); `canonical.py` `execution_request_hash`; `text.py` (shared validator); `credential_marker.py` (`grt_`) |
+| `agentpay.authorization` (new, pure; purity contract) | `tokens.py` (format, parse, `grant_hash(key, grant_id, secret)`), `lifetime.py` (`grant_expires_at`), `boundary.py` (`decide_boundary`, §19.7) |
+| `agentpay.execution` (new, pure; purity contract) | `outcome.py` (`Answer`, `decide_attempt`, §19.10.1), `backoff.py` (`retry_delay(n, base, cap, retry_after, rng)`) |
+| `agentpay.identity` | `scopes.py` gains `EXECUTION_CREATE`, `EXECUTION_READ` |
+| `agentpay.application` | `issue_grant.py` (issue and re-issue), `revoke_grant.py`, `execute_grant.py`, `get_execution.py`, `dispatch_executions.py` (TX-A, TX-R, TX-B, finalize; simulator behind a `MerchantSimulator` port), `boundary_reevaluation.py` (shared steps), `expire_purchase_request.py` (G1); repository protocols for grants and executions; `purchase_views.py` gains `grant`, `execution` |
+| `agentpay.infrastructure` | `db/tables.py`; repositories; `grant_keyring.py`; `simulator_client.py` (httpx, timeout, classification only); `settings.py`; `db/reconciliation.py` (c′), (d′), (e), (f) |
+| `apps/api` | Routers for issue, execute, revoke, get execution; transport schemas; problem codes of API_SPEC §17.13 |
+| `apps/worker` | `execution` loop beside the janitor loop |
+| `apps/merchant_simulator` (new; imports nothing from `agentpay`) | FastAPI app, settings, `schema.sql`, `migrate`/`serve` entry points, its own repository code |
+
+### 19.21 Open items (M5)
+
+| # | Item | Handling |
+| --- | --- | --- |
+| DM-16 | EX-6 and GR-6 are cross-table | Same-transaction writes; reconciliation (e) after every M5 test |
+| DM-17 | `RECONCILIATION_REQUIRED` has no exit; its hold stays `HELD` indefinitely | M6 recovery (OQ-M5-8): reads the simulator record, then settles through a new trigger body |
+| DM-18 | A `REQUIRE_HUMAN_APPROVAL` request whose approval was recorded `AUTHORIZE`-covered (A14) is treated as covered at the boundaries by its `APPROVED` approval row | Intended (ADR-117); no extra column |
+| DM-19 | The finalize scan and TX-A use the worker's clock; a worker whose clock runs fast expires leases early | Only costs an extra attempt (the simulator dedupes); hosts run NTP, as §17.10 |
+| DM-20 | The scope backfill (ADR-133) widens live credentials without retiring their secrets and without audit rows, so a credential leaked before M5 gains grant use for its agent's approved requests; and the downgrade refuses once any credential was backfilled | Accepted by the user (ADR-133). Mitigation available: rotate any credential suspected of exposure; the migration's printed count is the deploy record. Downgrade path is a restore |
+| DM-21 | `401`/`403` are ambiguous (ADR-135), so a wrong `SIMULATOR_SERVICE_TOKEN` drives every dispatched execution to `RECONCILIATION_REQUIRED`, which has no exit in M5 (DM-17) | ERROR log `execution.simulator_auth_rejected` on the first answer; M5-10's `make demo` exercises the real token; M6 recovery resolves the rows from the simulator record |
