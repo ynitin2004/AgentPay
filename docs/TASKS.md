@@ -170,7 +170,8 @@ The old M4-03 ("reuse M1 human auth, approver role checks") is part of M4-11: `H
 | --- | --- | --- | --- |
 | [ ] M5-00a | DEV + QA | M4 review L-1: `validate_note` refuses U+2028, U+2029 and U+FFF9–U+FFFB so it matches the database `[[:cntrl:]]` CHECK on glibc | Parity test: every note the validator accepts is stored, none gives a 500 |
 | [ ] M5-00b | ARC + DEV | M4 review L-2: grant issuance re-checks the request deadline, so an approve that committed after `expires_at` can never get a grant | Test: approved past the deadline → no grant |
-| [ ] M5-01 | DES | API spec: issue grant, execute (202 + `execution_id`), get execution, revoke grant; simulator API | Spec complete |
+| [ ] M5-00c | DES + DEV + QA | Same gap as L-1 in other text fields: `purpose`/`description` (`create_purchase_request.py`), tenant/agent names (`identity/names.py`), human `issuer`/`subject` (`identity/human_tokens.py`) check Unicode `Cc` only while their DB CHECKs use `[[:cntrl:]]`; share one validator with M5-00a; API_SPEC §1.4 names the five extra characters | Parity test per field: nothing the validator accepts gives a 500 |
+| [x] M5-01 | DES | API spec: issue grant, execute (202 + `execution_id`), get execution, revoke grant; simulator API | Spec complete |
 | [ ] M5-02 | ARC | Grant and execution state machines; atomic claim; worker recovery sequence for each crash point | Failure-matrix rows complete |
 | [ ] M5-03 | DEV | `authorization_grants`: 256-bit token, hash stored, binding, expiry, revoke | Unit tests |
 | [ ] M5-04 | DEV | Merchant simulator as a separate app: idempotent on `execution_id`, configurable success / transient / permanent / timeout (admin-only config) | Its own tests |

@@ -5,8 +5,10 @@
 > identity, scopes, error codes) and **M2** (policies, purchase requests, idempotency, policy
 > reason codes; task M2-01) and **M3** (the budget step, the `reservation` field and
 > `503 budget_busy`; task M3-01b; M3 adds no route) and **M4** (human approvals: queue,
-> approve, deny, request expiry, re-evaluation; task M4-01, §16). Endpoints of later milestones
-> are not specified here until their design task (M5-01, ...).
+> approve, deny, request expiry, re-evaluation; task M4-01, §16) and **M5** (grant issuance,
+> re-issue and revocation, execute, execution read, execution lifecycle, and the merchant
+> simulator's own API; task M5-01, §17). Endpoints of later milestones are not specified here
+> until their design task (M6-01, ...).
 
 Sources: plan §7 (API surface), §9 (security), A1–A3, A22; ADR-014, 015, 016, 023, 035, 056,
 057, 058; `docs/PRD.md` §4; `docs/ARCHITECTURE.md` §5 and §11; `docs/SECURITY.md`;
@@ -21,6 +23,11 @@ reservation", §10; ADR-018–022, 091–096 (092–094 accepted by the user 202
 M4 sources: plan §4 "Approval path", A7, A12, A14, A15, A22, §6 `approvals`, §7 "Human
 approvals", §9, §10 (concurrency test 5); ADR-009, 020, 021, 025, 027, 028, 035, 050, 056, 079,
 083, 092–096; DATA_MODEL §16.6, §17.6–§17.8 and DM-12. M4 contract and open questions: §16.
+M5 sources: plan §4 "Asynchronous execution path", §6 "State machines" and "One-time grant",
+§7 "Authorization and execution", §8 step 7, §9, §10 (concurrency test 4, failure tests);
+A14, A16–A19, A22; ADR-025, 027, 029–032, 035, 050–052, 079 (3), 094, 101, 103, 107–109;
+`docs/ARCHITECTURE.md` §8 and gaps G3, G7, G8, G10, G16; `docs/FAILURE_MATRIX.md` F-06–F-20,
+C-4; open questions Q3, Q6. M5 contract and open questions: §17.
 
 ---
 
@@ -87,6 +94,10 @@ approvals", §9, §10 (concurrency test 5); ADR-009, 020, 021, 025, 027, 028, 03
   `approver_id`, `action`, `outcome`, `revalidation`, `decided_at`, `request_id` (approve and
   deny take the request from the path only). `status` and `expires_at` stay server-owned: no
   M4 endpoint lets a caller set a purchase status, a decision or an expiry (§16).
+- **M5 additions to the server-owned set** (§17.14): `grant`, `grant_id`, `grant_hash`,
+  `execution`, `execution_id`, `attempt_count`, `result`, `failure_code`, `simulator_reference`,
+  `claimed_at`, `consumed_at`, `completed_at`. `grant_token` is accepted only in the
+  execute body (§17.4); on every other endpoint it is `422 forbidden_field`.
 - **No request header other than `Authorization` influences identity or tenant.** Headers such
   as `X-Tenant-ID` are not part of the contract and are ignored.
 - Strings: no control characters (Unicode category `Cc`, which includes C0, U+007F and C1
@@ -178,6 +189,9 @@ tenant-scoped lookup of the request (`404 not_found`), state precondition
 (`409 purchase_request_not_pending`), request expiry (§16.5), then, for approve only,
 re-evaluation (§16.6). A re-evaluation `DENY` is an outcome (`200`), not an error. Any lock wait
 over the timeout outside the idempotency record → `503 purchase_request_busy`.
+
+M5 addition for grant issuance, execute and revoke: steps 7–8 are listed per endpoint in §17.3,
+§17.4 and §17.6.
 
 ### 1.7 Money on the wire (M2)
 
@@ -321,6 +335,8 @@ M2 codes reused by M4 endpoints: `idempotency_key_required`, `invalid_idempotenc
 (`principal_type_not_allowed` for any agent credential, `insufficient_role` with
 `required_role: approver`), `not_found`, `invalid_cursor`, `forbidden_field`, `validation_error`.
 A re-evaluation that denies on approve is a `200` with `status: DENIED` (§16.6), never an error.
+
+**Added in M5:** registry in §17.13 (core API) and §17.12.5 (merchant simulator).
 
 ---
 
@@ -478,13 +494,16 @@ are rejected. Scopes are case-sensitive.
 | --- | --- | --- | --- |
 | `purchase:create` | `POST /v1/purchase-requests` | M2 | M1 |
 | `purchase:read` | `GET /v1/purchase-requests`, `GET /v1/purchase-requests/{request_id}` for the agent's own requests | M2 | M1 |
-| `execution:create` | `POST /v1/authorizations/{grant_id}/execute` | M5 | M5 (name provisional until M5-01 and Q3) |
-| `execution:read` | `GET /v1/executions/{execution_id}` | M5 | M5 (provisional) |
+| `execution:create` | `POST /v1/purchase-requests/{request_id}/authorization` (issue and re-issue, own requests), `POST /v1/authorizations/{grant_id}/execute`, `POST /v1/authorizations/{grant_id}/revoke` (own grants) — §17, pending OQ-M5-1 | M5 | M5 |
+| `execution:read` | `GET /v1/executions/{execution_id}` for executions of the agent's own requests (§17.5) | M5 | M5 |
 
 - **No M1 endpoint requires an agent scope.** `GET /v1/agents/me` requires only a valid agent credential.
 - M1 accepts `purchase:create` and `purchase:read` at issue so agents registered in M1 are usable
-  in M2 without rotation. The M5 names are listed for orientation only and are rejected until M5.
-- Whether grant issuance needs an agent scope depends on Q3 (M5). Merchant listing (Q10, M8) has no scope yet.
+  in M2 without rotation. The M5 scopes are accepted at issue and rotation from the M5 release
+  on; before it they were rejected. Scopes change only by rotation (§6.6), so an existing agent
+  gains them by rotating its credential.
+- Grant issuance and revocation use `execution:create` (§17.3, §17.6; Q3, pending OQ-M5-1).
+  Merchant listing (Q10, M8) has no scope yet.
 - No agent scope can ever grant approval, policy administration, credential administration,
   tenant administration, or internal endpoints (ADR-035, `STANDARDS.md` API5). Those are
   human-only and checked by principal type before any scope.
@@ -495,11 +514,14 @@ are rejected. Scopes are case-sensitive.
 | --- | --- | --- | --- |
 | `tenant_admin` | Per tenant, server-side | All `/v1/agents...` administration endpoints in §6 | M2: policy endpoints (§6.11–§6.13); read purchase requests (§6.15, §6.16) |
 | `approver` | Per tenant, server-side | Nothing in M1 | M2: read purchase requests (§6.15, §6.16), ADR-083. M4: approval queue, approve, deny (§16; the only role that grants them — `tenant_admin` alone does not, OQ-M4-1); still no policy read (OQ-M4-6) |
+| `platform_admin` | Flag on the human subject, server-side | `POST /v1/tenants` | DLQ replay (M6). Simulator scenario configuration is **not** a core API endpoint in M5: it is the simulator's own admin API behind an operator token (§17.12.4, pending OQ-M5-11, which needs an ADR because ADR-057 names "internal endpoints") |
+
+M5: `tenant_admin` and `approver` may read executions (§17.5) and revoke an unused grant
+(§17.6, pending OQ-M5-6).
 
 In M2 no agent scope reaches a policy endpoint: policies are human-only (ADR-035), checked by
 principal type before anything else. `GET /v1/agents/me` stays the only agent endpoint that
 needs no scope.
-| `platform_admin` | Flag on the human subject, server-side | `POST /v1/tenants` | Internal endpoints: simulator scenarios (M5), DLQ replay (M6) |
 
 ---
 
@@ -1149,6 +1171,14 @@ purchase-request representation.
 | GET | `/v1/approvals` | human | `approver` | M4 |
 | POST | `/v1/purchase-requests/{request_id}/approve` | human | `approver`; `Idempotency-Key` required | M4 |
 | POST | `/v1/purchase-requests/{request_id}/deny` | human | `approver`; `Idempotency-Key` required | M4 |
+| POST | `/v1/purchase-requests/{request_id}/authorization` | agent | `execution:create`, own request; `Idempotency-Key` not accepted | M5 (§17.3) |
+| POST | `/v1/authorizations/{grant_id}/execute` | agent | `execution:create`, own grant; `Idempotency-Key` required | M5 (§17.4) |
+| GET | `/v1/executions/{execution_id}` | agent or human | agent: `execution:read` (own only); human: `tenant_admin` or `approver` | M5 (§17.5) |
+| POST | `/v1/authorizations/{grant_id}/revoke` | agent or human | agent: `execution:create` (own only); human: `tenant_admin` or `approver` | M5 (§17.6) |
+
+M5 adds the four rows above to the core API and the `grant` and `execution` members to the
+purchase-request representation (§17.11). The merchant simulator's routes (§17.12) belong to a
+separate process and are not part of this inventory or of the core OpenAPI document.
 
 FastAPI also serves `/openapi.json`, `/docs`, and `/redoc` by default; see OQ-7.
 
@@ -1730,3 +1760,538 @@ OQ-M4-2 → ADR-100 (storage ADR-106); OQ-M4-3, 8, 11 → ADR-101 (mechanism ADR
 | OQ-M4-10 | Approve whose re-evaluation denies: `200` with `status: DENIED`, or a `409`? | `200` with the representation (`status: DENIED`, `approval.outcome: DENIED`, reason codes in `revalidation`). A decision is never an error (§2.2 M2 rule), the outcome is recorded and audited, and the stored `200` replays consistently. |
 | OQ-M4-11 | Approve or deny on a pending request past its deadline. | Apply the expiry in the same transaction and return `409 purchase_request_not_pending`, `request_status: "EXPIRED"`; a retry gets the same answer. Keeps "`200` ⇔ this call changed the request by the human's action". |
 | OQ-M4-12 | Values set by this spec without an ADR. | Accept: `note` optional on both actions, 1–500 code points, never shown to agents or copied to audit; queue ordered by `expires_at` then `request_id`, listing only unexpired pending requests; error codes `purchase_request_not_pending` (`409`, extension `request_status`, renamed from `status` by ADR-112) and `purchase_request_busy` (`503`, `Retry-After: 1`); audit actions `approval.approved`, `approval.revalidation_denied`, `approval.denied`, `purchase_request.expired`, `approval.idempotency_conflict`; at most one approval per purchase request. |
+
+---
+
+## 17. Grants and execution (M5, task M5-01)
+
+Scope: grant issuance (and re-issue after a lost response), execute with a grant, execution
+read, grant revocation, the execution lifecycle driven by the worker, the purchase, grant and
+execution transitions they cause, and the merchant simulator's own API. Not in M5: outbox events
+(M6; the worker polls PostgreSQL, ADR-051), rate limits (M6), resolving an execution that needs
+reconciliation (M6 recovery, OQ-M5-8), the console (M7), refunds, partial captures and real
+payment rails (never, AGENTS.md). Storage, locking statements, retry values and the recovery
+sequence per crash point are M5-02's (`architect`).
+
+Where the plan and the ADRs leave a gap (Q3, Q6, G7, G8, G10 and others), the text below takes
+the safest simple option, marks it "pending OQ-M5-n", and lists it in §17.15 for the coordinator
+to decide; a different answer changes only the sections named there.
+
+**The rule this section protects.** The LLM is never an authorization principal. Grant issuance
+and execute are reachable only with an agent credential held by the trusted tool adapter (plan
+§8, ADR-036); neither is an LLM tool. The backend issues a grant only when every deterministic
+precondition passes (§17.3), so the caller *requests* a grant and never decides one (ADR-035,
+OQ-M5-1). No body field, header, scope or human role can create, widen, extend or rebind a grant.
+
+### 17.1 The grant token, and what is never returned
+
+| Item | Contract |
+| --- | --- |
+| Format | `grt_` followed by 32 bytes (256 bits) from a CSPRNG, base64url without padding: 43 characters of `[A-Za-z0-9_-]`. Full pattern (47 characters): `^grt_[A-Za-z0-9_-]{43}$`. The prefix lets log redaction and secret scanners recognise a leaked grant, as `agp_` does for credentials (§3.2). The token does not embed the grant ID; the path carries it. |
+| Storage | A keyed hash only, with a server-side key and its own domain-separation label, in the ADR-060 pattern (ADR-029; the label was reserved for grants by ADR-060). Byte definition: DATA_MODEL (M5-02/M5-03). Comparison is constant-time. |
+| Shown once | Only in the `201` (issue) or `200` (re-issue) response of §17.3, in `grant_token`. Never in any other response, never in an idempotency record, audit row, log line, span, outbox payload or problem `detail`, and never sent to the worker queue or the simulator (ARCHITECTURE D3: the simulator receives `execution_id` and the binding only). A lost response is recovered by re-issue (§17.3.1), not by replay. |
+| Binding | Tenant, agent, purchase request, `merchant_id`, `amount_minor`, `currency`, and `expires_at` (§17.2), all copied from the stored, locked purchase request at issuance. The client sends none of them to issuance; the execute body restates merchant, amount and currency only as an assertion that must equal the binding (§17.4). |
+| Holder | Usable only together with the bound agent's own credential. A grant ID of another agent or another tenant is `404 not_found` on every grant route (§3.6), whatever token is presented. |
+| Redaction | The log scrubber redacts `grt_` runs as it does `agp_` runs. Refusing `grt_` in stored client text (correlation ID, `Idempotency-Key`, names, `purpose`, `description`, `note`) is pending OQ-M5-10. |
+
+**Never returned by any endpoint, to anyone:** the grant hash or its key ID; the raw grant
+token after the issuing response; any idempotency key or request hash; the worker's lease or
+identity; the simulator's raw response body or error text (only the mapped codes of §17.5); the
+simulator's service or admin tokens. The purchase representation gains only the `grant` and
+`execution` summaries of §17.11.
+
+### 17.2 Deadlines: request, reservation, grant
+
+- **Grant lifetime** (pending OQ-M5-5): `grant.expires_at = min(issued_at + GRANT_TTL_SECONDS,
+  request.expires_at)`, where `GRANT_TTL_SECONDS` is a setting, default 300, range 30–3600. So
+  `grant.expires_at ≤ request.expires_at = reservation.expires_at` (ADR-101): a usable grant
+  never outlives its budget hold, which is ADR-094's M5 constraint.
+- **Usable** means stored status `ISSUED` and `now < grant.expires_at`. A stored `ISSUED` grant
+  past its `expires_at` is reported as `EXPIRED` in every response (derived at read time, like a
+  credential's `EXPIRED`, §7.2) and cannot be claimed, re-issued or extended.
+- **Once claimed, nothing expires.** An `EXECUTING` request, its `CLAIMED` grant and its `HELD`
+  reservation are never touched by the expiry job, however long retries take (A19; ADR-109's
+  candidate set already excludes `EXECUTING`). The reservation's `expires_at` stays as fixed at
+  creation; settlement may commit or release it after that instant.
+- **An unclaimed grant's request expires at the request deadline.** The expiry job's candidates
+  gain `AUTHORIZED` requests (M5-02 extends ADR-109): at `now >= request.expires_at` it moves, in
+  one transaction, grant `ISSUED → EXPIRED`, purchase `AUTHORIZED → EXPIRED`, reservation
+  `HELD → EXPIRED` (bucket decremented once), audit `grant.expired`, `purchase_request.expired`,
+  `reservation.expired`, actor `system`. Between the grant's own expiry and the request deadline
+  the hold keeps counting (the conservative direction, as §16.5); the owner can free it at once
+  by revoking (§17.6).
+- **M4 review L-2 (M5-00b): issuance re-checks the request deadline.** Issuance requires
+  `now < request.expires_at`, with `now` taken **after** the purchase-request row lock is held
+  (pending OQ-M5-16), so neither an approve that committed after the deadline (its `decided_at`
+  is taken before its transaction, §16.2) nor a lock wait can yield a grant past the deadline.
+  Past the deadline the issuing transaction applies the expiry exactly as §16.5 (b) does
+  (request `APPROVED → EXPIRED`, reservation `HELD → EXPIRED`, actor `system`), creates no grant,
+  and returns `409 purchase_request_not_approved` with `request_status: "EXPIRED"`. Test (M5-00b):
+  an approve whose transaction commits after `expires_at`, then issue → `409`, no grant row, and
+  the reservation expired once.
+
+### 17.3 `POST /v1/purchase-requests/{request_id}/authorization` — issue a grant (plan §7)
+
+| Item | Contract |
+| --- | --- |
+| Identity | Agent credential with scope `execution:create`, and the request must have been created by **this** agent (pending OQ-M5-1, Q3). Human → `403 principal_type_not_allowed` (R13). Missing scope → `403 insufficient_scope` (R16). Another agent's request in the same tenant, another tenant's request, an unknown ID, or a non-UUID path → `404 not_found` (R17, §3.6). |
+| Request | No body. A non-empty body → `422 validation_error`; a server-owned member (§1.4, e.g. `amount_minor`, `merchant_id`, `expires_at`, `status`, `grant_token`) → `422 forbidden_field` (R18). Nothing the caller sends selects or shapes the grant. |
+| Idempotency | `Idempotency-Key` **not accepted** → `400 idempotency_not_supported` (§5.1): the response carries a secret that must never be stored for replay (§3.2 precedent). Retry safety comes from re-issue (§17.3.1, pending OQ-M5-4). |
+| Checks (steps 7–8), one transaction | (1) Identity re-check (ADR-083 pattern): agent row `FOR SHARE`, presenting credential still active, else `401 credential_revoked` / `credential_expired`, rolled back. (2) Tenant- and agent-scoped lookup of the request (`404`). (3) Purchase-request row `FOR UPDATE`; then take `now` (§17.2). (4) State: `APPROVED` → issue; `AUTHORIZED` with a usable grant → re-issue (§17.3.1); `AUTHORIZED` whose grant is no longer usable → `409 grant_not_usable` with `grant_status`; any other status → `409 purchase_request_not_approved` with `request_status`. (5) Deadline: `now < request.expires_at`, else expiry applied and `409 purchase_request_not_approved`, `request_status: "EXPIRED"` (§17.2, L-2). (6) Reservation `FOR UPDATE` must be `HELD` (ADR-079 (3); from M4 every `APPROVED` request has one), else `500 internal_error`, nothing changes (fail closed: never a grant without a hold). (7) Re-evaluation against the current policy (§17.7, pending OQ-M5-2); a `DENY` or an uncovered approval requirement commits its outcome and returns `409` (§17.7). (8) Effect. Any lock wait over the timeout → `503 purchase_request_busy`. |
+| State effect (issue) | Grant `— → ISSUED` with the binding, the token's keyed hash and `expires_at` (§17.2); purchase `APPROVED → AUTHORIZED` (ADR-079: only grant issuance sets `AUTHORIZED`); reservation stays `HELD`, `expires_at` unchanged; audit `grant.issued` (actor = agent; grant ID, request ID, `expires_at`, re-evaluation policy version ID, decision and reason codes; never the token). At most one grant per purchase request (plan §6 `UNIQUE (purchase_request_id)`). |
+| Response `201` | The Grant representation **including `grant_token`**, `Cache-Control: no-store`. No `Location` (there is no grant read endpoint; grant state is read through §17.11). |
+| Never settable | Everything (no body). |
+
+**Grant representation** (issue, re-issue and revoke responses):
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `grant_id` | UUID | |
+| `request_id` | UUID | The purchase request it is bound to |
+| `agent_id` | UUID | The bound agent |
+| `merchant_id`, `amount_minor`, `currency` | as §6.14 | The binding, from the stored request; `amount_minor` always with `currency` (§1.7) |
+| `status` | `ISSUED` \| `CLAIMED` \| `CONSUMED` \| `REVOKED` \| `EXPIRED` | §17.10; `EXPIRED` also when stored `ISSUED` and `now >= expires_at` |
+| `expires_at` | timestamp | §17.2; never changes after issue |
+| `created_at` | timestamp | Issue time; unchanged by re-issue |
+| `grant_token` | string | **Issue and re-issue responses only.** Absent (not `null`) from every other response |
+
+```json
+{
+  "grant_id": "01941320-4d7e-7a1b-9c05-2e8f6b3a1d90",
+  "request_id": "019412a7-3c5e-7b20-9f41-6d8e2a0c4b13",
+  "agent_id": "8d4e2a10-5c3b-4f9e-a7d2-0b1c6e9f3a24",
+  "merchant_id": "merchant-flipkart-demo",
+  "amount_minor": 6499900,
+  "currency": "INR",
+  "status": "ISSUED",
+  "expires_at": "2026-12-18T10:26:00.000000Z",
+  "created_at": "2026-12-18T10:21:00.000000Z",
+  "grant_token": "<shown once: grt_{43-character secret}>"
+}
+```
+
+Errors: `400 idempotency_not_supported`, `401` (R1–R11, and the in-transaction re-check), `403`
+(R13, R16), `404`, `409 purchase_request_not_approved`, `409 grant_not_usable`, `409
+purchase_request_revalidation_denied`, `409 approval_required`, `413`, `415`, `422`
+(`validation_error`, `forbidden_field`), `500 internal_error` (rolled back), `503
+authentication_unavailable`, `503 purchase_request_busy`.
+
+#### 17.3.1 Re-issue after a lost response (G7, F-18; pending OQ-M5-4)
+
+The raw token is shown once and only its hash is stored, and a purchase has at most one grant,
+so a lost `201` would otherwise strand an approved purchase. Calling §17.3 again on a request
+that is `AUTHORIZED` with a **usable** grant re-keys that grant:
+
+- same `grant_id`, binding, `status: ISSUED` and `expires_at` (never extended); a new token and
+  hash replace the old ones; **the old token stops working when the transaction commits**, as
+  rotation does for credentials (§6.6);
+- checks (1)–(3), (5)–(7) run again, including re-evaluation, so a re-issue can end in the `409`
+  outcomes of §17.7;
+- response `200` (not `201`) with the Grant representation including the new `grant_token`;
+  audit `grant.reissued`;
+- once the grant is claimed, revoked or expired, re-issue is impossible (`409 grant_not_usable`
+  or `409 purchase_request_not_approved`). Two concurrent issue calls serialise on the purchase
+  row: the later one's token is the valid one.
+
+### 17.4 `POST /v1/authorizations/{grant_id}/execute` — claim execution (plan §7)
+
+| Item | Contract |
+| --- | --- |
+| Identity | Agent credential with scope `execution:create`; the grant must be bound to **this** agent. Human → `403 principal_type_not_allowed`. Missing scope → `403 insufficient_scope`. Another agent's or tenant's grant, unknown ID, non-UUID path → `404 not_found` (R17). |
+| Request | JSON body; only the members below. Server-owned members → `422 forbidden_field`; others → `422 validation_error`. |
+| Idempotency | `Idempotency-Key` **required**, a separate operation from purchase creation (plan §6, ADR-030; §17.8). |
+| Checks (steps 7–8), one transaction | (1) Identity re-check as §17.3 (1). (2) Idempotency record (replay, `409 idempotency_key_conflict`, `409 idempotency_in_progress`; §17.8). (3) Tenant- and agent-scoped lookup of the grant (`404`). (4) Purchase-request row `FOR UPDATE`, then grant row `FOR UPDATE` (ADR-050 order); take `now`. (5) Token: `grant_token` verified against the grant's current hash in constant time, else `403 invalid_grant` (audited, grant unchanged). (6) Binding: body `merchant_id`, `amount_minor`, `currency` equal the grant's, else `409 grant_binding_mismatch` (audited, grant unchanged; pending OQ-M5-9). (7) Usable: grant `ISSUED`, `now < grant.expires_at`, purchase `AUTHORIZED`; else `409 grant_not_usable` with `grant_status` (`CLAIMED` or `CONSUMED` for a grant already used under another key, A17; `REVOKED`; `EXPIRED`). (8) Reservation `FOR UPDATE` must be `HELD`, else `500`, nothing changes. (9) Re-evaluation (§17.7; ADR-027); a `DENY` or an uncovered approval requirement commits its outcome, revokes the grant, and returns `409`. (10) Claim. Lock wait over the timeout outside the idempotency record → `503 purchase_request_busy`. |
+| State effect (claim) | Grant `ISSUED → CLAIMED` (`claimed_at`), a conditional update on `status = 'ISSUED'` and the expiry (T-18); purchase `AUTHORIZED → EXECUTING`; a new execution `— → PENDING` with a new server-generated `execution_id`, `attempt_count = 0` (the durable command, ADR-051); reservation stays `HELD`; audit `execution.requested` (actor = agent; execution ID, grant ID, request ID); stored `202` response; commit. **No simulator call and no network call** in this request (ADR-031). No outbox event in M5 (M6). |
+| Response `202` | Execution representation (§17.5) with `status: "PENDING"`, `Location: /v1/executions/{execution_id}`. |
+| Never settable | Everything except the four members below: never `execution_id`, `status`, `grant_id` (path only), `tenant_id`, `agent_id`, `request_id`, `attempt_count`, `result`, `failure_code`. |
+
+Request:
+
+| Field | Type | Required | Limits |
+| --- | --- | --- | --- |
+| `grant_token` | string | yes | `^grt_[A-Za-z0-9_-]{43}$`; any other shape → `422 validation_error`. Never echoed, logged or stored |
+| `merchant_id` | string | yes | §6.14 pattern; must equal the binding |
+| `amount_minor` | integer | yes | §1.7; must equal the binding |
+| `currency` | string | yes | §1.7 (any case, normalised to upper case); must equal the binding |
+
+`403 invalid_grant` and `409 grant_binding_mismatch` write audit `grant.rejected` (reason
+`token_mismatch` or `binding_mismatch`; grant ID; never the token or the asserted values beyond
+the field names) in their own transaction, and do not consume the key. A 256-bit token cannot be
+guessed; rate limiting of repeated rejections is M6 (ADR-034).
+
+Errors: `400 idempotency_key_required`, `400 invalid_idempotency_key`, `401`, `403` (R13, R16,
+`invalid_grant`), `404`, `409 idempotency_key_conflict`, `409 idempotency_in_progress`, `409
+grant_binding_mismatch`, `409 grant_not_usable`, `409 purchase_request_revalidation_denied`, `409
+approval_required`, `413`, `415`, `422`, `500 internal_error`, `503 authentication_unavailable`,
+`503 purchase_request_busy`.
+
+### 17.5 `GET /v1/executions/{execution_id}` — durable execution status (plan §7)
+
+| Item | Contract |
+| --- | --- |
+| Identity | Agent with `execution:read`: only executions of its own requests. Human `tenant_admin` or `approver`: any execution of its tenant (as §6.15, pending OQ-M5-15). Anything else → `404` (R17) or the R12–R16 codes. |
+| Response `200` | The Execution representation, current state. This endpoint, not an execute replay, reports progress. |
+| State effect | None. No list endpoint (plan §7 has none); executions are found through the purchase representation (§17.11). |
+
+**Execution representation:**
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `execution_id` | UUID | Server-generated at claim; the key the simulator deduplicates on (ADR-030) |
+| `request_id`, `grant_id`, `agent_id` | UUID | |
+| `merchant_id`, `amount_minor`, `currency` | as §6.14 | The binding |
+| `status` | `PENDING` \| `SUCCEEDED` \| `FAILED` \| `RECONCILIATION_REQUIRED` | §17.10 (pending OQ-M5-8). Clients must tolerate values added later |
+| `attempt_count` | integer | Simulator calls dispatched so far (0 at claim) |
+| `result` | object or `null` | On `SUCCEEDED`: `{"simulator_reference": string, "recorded_at": timestamp}` from the simulator's record, schema-validated (§17.12). Otherwise `null` |
+| `failure_code` | string or `null` | On `FAILED`: `MERCHANT_DECLINED` (definitive permanent answer) or `MERCHANT_UNAVAILABLE` (definitive transient answers until the retry bound). Otherwise `null`. Fixed codes; simulator text is never passed through |
+| `created_at`, `updated_at` | timestamp | |
+| `completed_at` | timestamp or `null` | Set when `SUCCEEDED` or `FAILED` |
+
+Errors: `401`, `403`, `404`, `422` (unknown query parameters), `503`.
+
+### 17.6 `POST /v1/authorizations/{grant_id}/revoke` — revoke an unused grant (plan §7)
+
+| Item | Contract |
+| --- | --- |
+| Identity | The bound agent with `execution:create`, or a human `tenant_admin` or `approver` of the grant's tenant (pending OQ-M5-6). Another agent's grant, another tenant's, unknown, non-UUID → `404`. |
+| Request | No body (as §6.9). |
+| Idempotency | `Idempotency-Key` not accepted (`400 idempotency_not_supported`). Naturally idempotent: revoking a `REVOKED` grant returns `200` with the current representation and writes no audit row. |
+| Checks, one transaction | Unlocked read of the grant's (immutable) request ID; purchase-request row `FOR UPDATE`; grant `FOR UPDATE`; state; reservation; bucket (ADR-050). Lock wait over the timeout → `503 purchase_request_busy`. |
+| State effect | Grant stored `ISSUED` (usable, or past its own `expires_at` but not yet expired by the job) `→ REVOKED`; purchase `AUTHORIZED → CANCELLED` (terminal; first trigger of `CANCELLED`, revisiting ADR-103 as it asked); reservation `HELD → RELEASED`, bucket reserved total down by the amount, exactly once; audit `grant.revoked` (actor = the caller, agent or human). A revoked grant can never be re-issued and the purchase can never execute; a new purchase request is needed. |
+| Refused | Grant `CLAIMED` or `CONSUMED` (execution started: it cannot be stopped in M5) or stored `EXPIRED` → `409 grant_not_revocable` with `grant_status`. Nothing changes. |
+| Response `200` | Grant representation (no `grant_token`) with `status: "REVOKED"`. |
+
+Races (F-12), all serialised on the purchase-request row: revoke first → execute gets `409
+grant_not_usable`, `grant_status: "REVOKED"`; execute first → revoke gets `409
+grant_not_revocable`, `grant_status: "CLAIMED"`. Revoke and the expiry job: whichever locks first
+wins (`CANCELLED`+`RELEASED`, or `EXPIRED`+`EXPIRED`); the other finds the request terminal and
+changes nothing (revoke answers `409 grant_not_revocable`, `grant_status: "EXPIRED"`).
+
+Errors: `400 idempotency_not_supported`, `401`, `403`, `404`, `409 grant_not_revocable`, `413`,
+`415`, `422`, `503`.
+
+### 17.7 Re-evaluation at grant issuance and execute claim (ADR-027, A14; Q6, pending OQ-M5-2)
+
+Both boundaries re-run the §16.6 evaluation inside their transaction, with one evaluation
+instant: §13.3 checks 1–9 against the agent's current status and current policy version, the
+`AGENT_REVOKED` code, and the budget re-check B′ on the reservation's own bucket (the hold is
+already counted). Outcomes:
+
+| Current evaluation | Effect (committed) | Response |
+| --- | --- | --- |
+| Any hard code, or B′ does not fit | Purchase `APPROVED → DENIED` (issue) or `AUTHORIZED → DENIED` (execute); reservation `HELD → RELEASED`; at execute the grant `ISSUED → REVOKED`; audit `purchase_request.revalidation_denied` (policy version ID, decision, reason codes; actor = agent) | `409 purchase_request_revalidation_denied`, `request_status: "DENIED"`, `reason_codes` |
+| `AUTHORIZE` | None; continue | Issue or claim proceeds |
+| `REQUIRE_HUMAN_APPROVAL`, and the request has an approval with `outcome: APPROVED` | None; continue. The approval covers the request: merchant, amount and currency are immutable, and the approval was itself evaluated against the version current when recorded (ADR-108) | Issue or claim proceeds |
+| `REQUIRE_HUMAN_APPROVAL`, and no approval exists (the request was created `AUTHORIZE` and the threshold has since dropped to or below its amount) | Purchase `→ CANCELLED`; reservation `HELD → RELEASED`; at execute the grant `ISSUED → REVOKED`; audit `purchase_request.cancelled` (reason `approval_required`) (pending OQ-M5-3) | `409 approval_required`, `request_status: "CANCELLED"` |
+
+Rules:
+
+- A decision made at these boundaries is committed even though the response is a `409`, as
+  §16.3 precondition 2 does for expiry: the response says the request did not get what was
+  asked, and the stored state says why. These `409`s are never stored for replay, so a retry gets
+  the then-current answer (`409 purchase_request_not_approved` or `409 grant_not_usable`).
+- Hard denials and `DAILY_LIMIT_EXCEEDED` are never overridable (ADR-028, ADR-093); no approval
+  turns them into a grant.
+- The top-level `decision` and `reason_codes` keep the creation-time evaluation (§16.2); the
+  boundary evaluation is recorded in the audit row (M7 timeline) and in the problem extension.
+- Fail closed: an input that cannot be loaded → `500`, rolled back, never a default grant or claim.
+
+### 17.8 Execution idempotency (ADR-023, ADR-030; plan A17)
+
+| Item | Contract |
+| --- | --- |
+| Header | `Idempotency-Key`, exactly once, syntax of §5.2 (ADR-084). Missing → `400 idempotency_key_required`; malformed → `400 invalid_idempotency_key`; never echoed or logged. |
+| Scope | `(tenant_id, agent_id, operation, key)` with `operation = execution.create`; from the credential. Independent of the purchase-creation key: the same string used for both is two keys. |
+| Canonical request hash | Over `{grant_id (path, lower-case hyphenated), merchant_id, amount_minor, currency (upper case)}` after normalisation; bytes in DATA_MODEL (M5-02; prefix `agentpay.execution-request.v1`, ADR-086 construction). **`grant_token` is not part of it**, so no form of the token beyond the grant's own keyed hash is ever stored. A replay therefore does not re-verify the token; it creates nothing and reveals only the `execution_id`, which the same agent already reads through §6.16. |
+| Replay | Same scope and hash → the stored original `202` byte-for-byte, the same `Location`, plus `Idempotency-Replayed: true`; no new claim, execution, simulator call or audit row, whatever has happened since (F-17). Current state: §17.5. |
+| Conflict | Same scope, different hash → `409 idempotency_key_conflict`; nothing changes; audit `execution.idempotency_conflict` with the key's SHA-256 hex, own transaction (ADR-084 pattern). |
+| A different key for a used grant | `409 grant_not_usable` with `grant_status: "CLAIMED"` or `"CONSUMED"`: a different key can never execute an already-claimed grant (A17). The original `execution_id` is in the purchase representation (§17.11). |
+| What is stored | Only `202` outcomes. Every `4xx` and `5xx` (including the committed-decision `409`s of §17.7) leaves the key free. |
+| Concurrent first use | Unique constraint on the scope, no application lock; the second waits, then replays or conflicts; wait over the lock timeout → `409 idempotency_in_progress`, `Retry-After: 1`. |
+| Concurrent different keys, one grant (concurrency test 4, C-4, M5-07) | Serialised on the purchase-request row lock: exactly one `202` and one `execution_id`; the other gets `409 grant_not_usable`, `grant_status: "CLAIMED"`. One execution per grant (a unique constraint, M5-02) and one simulator effect, checked in the simulator's record (§17.12.3). |
+| Retention | 24 hours (ADR-024, A11). Business uniqueness outlives it: one claim per grant, one execution per grant. |
+
+### 17.9 Execution lifecycle (worker; no endpoint)
+
+The execution worker dispatches `PENDING` executions per ADR-051 (claim with a lease in its own
+transaction, call the simulator with no transaction open, settle in a second fenced transaction;
+a janitor sweep re-dispatches an expired lease with the **same** `execution_id`). It sends the
+simulator `execution_id`, `merchant_id`, `amount_minor`, `currency` only (§17.12.2). Retry
+bound, backoff base and jitter are M5-02 settings (ADR-032).
+
+| Simulator answer (§17.12.2) | Execution | Purchase | Grant | Reservation and bucket | Audit (actor `system`) |
+| --- | --- | --- | --- | --- | --- |
+| `200`, `outcome: SUCCEEDED` (first or replayed) | `SUCCEEDED`, `result` set | `EXECUTING → SUCCEEDED` | `CLAIMED → CONSUMED` | `HELD → COMMITTED`; reserved −amount, committed +amount | `execution.succeeded` |
+| `200`, `outcome: DECLINED` (definitive permanent) | `FAILED`, `MERCHANT_DECLINED` | `EXECUTING → FAILED` | `CLAIMED → CONSUMED` (pending OQ-M5-7) | `HELD → RELEASED`; reserved −amount | `execution.failed` |
+| `503 temporarily_unavailable` (definitive "not executed now") | stays `PENDING`; retry later, same `execution_id`, backoff with jitter | `EXECUTING` | `CLAIMED` | stays `HELD` (ADR-032) | none per retry |
+| `503` again at the retry bound | `FAILED`, `MERCHANT_UNAVAILABLE` | `EXECUTING → FAILED` | `CLAIMED → CONSUMED` | `HELD → RELEASED` | `execution.failed` |
+| Timeout, no response, unparseable body, or any other status | stays `PENDING`; retry, same `execution_id` | `EXECUTING` | `CLAIMED` | stays `HELD` | none per retry |
+| The same at the retry bound | `RECONCILIATION_REQUIRED` | stays `EXECUTING` | stays `CLAIMED` | stays `HELD`, indefinitely in M5 (ADR-052) | `execution.reconciliation_required`, plus an alert log/metric |
+
+Each settlement is one transaction (ADR-051 fence on attempt state and `attempt_count`): a stale
+worker updates 0 rows and writes nothing (F-20); a repeat of a settled execution does nothing
+(F-19). A crash before the simulator call, or after the simulator recorded success and before
+settlement, converges through re-dispatch with the same `execution_id` to exactly one effect
+(M5-08, plan §4). `RECONCILIATION_REQUIRED` has no exit in M5 (pending OQ-M5-8).
+
+### 17.10 State machines after M5
+
+**Purchase request** (adds to §16.8; every transition is a conditional update under the
+purchase-request row lock, and the reservation and grant move in the same transaction):
+
+| From | To | Trigger | Reservation | Grant | Execution |
+| --- | --- | --- | --- | --- | --- |
+| (M4 rows of §16.8 unchanged) | | | | | |
+| `APPROVED` | `AUTHORIZED` | Issue, re-evaluation covered (§17.3, §17.7) | stays `HELD` | `— → ISSUED` | — |
+| `APPROVED` | `DENIED` | Issue, re-evaluation `DENY` | `HELD → RELEASED` | none | — |
+| `APPROVED` | `CANCELLED` | Issue, approval required and none exists | `HELD → RELEASED` | none | — |
+| `APPROVED` | `EXPIRED` | Expiry job, or issue past the deadline (L-2) | `HELD → EXPIRED` | none | — |
+| `AUTHORIZED` | `EXECUTING` | Execute claim (§17.4) | stays `HELD` | `ISSUED → CLAIMED` | `— → PENDING` |
+| `AUTHORIZED` | `DENIED` | Execute, re-evaluation `DENY` | `HELD → RELEASED` | `ISSUED → REVOKED` | — |
+| `AUTHORIZED` | `CANCELLED` | Revoke (§17.6); or execute, approval required and none exists | `HELD → RELEASED` | `ISSUED → REVOKED` | — |
+| `AUTHORIZED` | `EXPIRED` | Expiry job at the request deadline (grant unclaimed) | `HELD → EXPIRED` | `ISSUED → EXPIRED` | — |
+| `EXECUTING` | `SUCCEEDED` | Worker: simulator success | `HELD → COMMITTED` | `CLAIMED → CONSUMED` | `PENDING → SUCCEEDED` |
+| `EXECUTING` | `FAILED` | Worker: definitive failure | `HELD → RELEASED` | `CLAIMED → CONSUMED` | `PENDING → FAILED` |
+| `EXECUTING` | (stays) | Worker: ambiguous outcome at the bound | stays `HELD` | stays `CLAIMED` | `PENDING → RECONCILIATION_REQUIRED` |
+
+- Terminal: `DENIED`, `EXPIRED`, `SUCCEEDED`, `FAILED`, `CANCELLED`, all now reachable. Never
+  reopened (ADR-025; M5-02 replaces the body of `forbid_purchase_request_reopen`, ADR-107 (5)).
+- `AUTHORIZED` and `EXECUTING` are not terminal. `EXECUTING` never expires.
+- New since M4: a request created `AUTHORIZE` can now end `DENIED` or `CANCELLED` (boundary
+  re-evaluation), which ADR-107 (3)'s decision/status rule must allow (M5-02).
+
+**Grant** (ADR-029; plan §6 names):
+
+| From | To | Trigger |
+| --- | --- | --- |
+| — | `ISSUED` | Issue (§17.3) |
+| `ISSUED` | `ISSUED` (new token) | Re-issue (§17.3.1); binding and `expires_at` unchanged |
+| `ISSUED` | `CLAIMED` | Execute claim, only while usable |
+| `ISSUED` | `REVOKED` (terminal) | Revoke (§17.6); execute whose re-evaluation denies or needs an approval that does not exist (§17.7) |
+| `ISSUED` | `EXPIRED` (terminal) | Expiry job at the request deadline (§17.2). Reported `EXPIRED` from `grant.expires_at` on |
+| `CLAIMED` | `CONSUMED` (terminal) | Settlement, success or definitive failure (§17.9) |
+
+`CLAIMED` stays `CLAIMED` through retries and `RECONCILIATION_REQUIRED`. Revocation of a
+`CLAIMED` grant is refused.
+
+**Execution** (API view; pending OQ-M5-8): `— → PENDING` at claim; `PENDING → SUCCEEDED`,
+`FAILED` (terminal) or `RECONCILIATION_REQUIRED` (no exit in M5) by the worker. Internal states
+M5-02 may store (in flight under a lease, retry scheduled) are all reported as `PENDING`.
+
+**Reservation** (§7.6): M5 adds the `HELD → COMMITTED` trigger (success) and the `HELD → RELEASED`
+triggers above; `EXPIRED` is reached only through the request deadline.
+
+### 17.11 Purchase representation from M5
+
+Every purchase representation (§6.14, §6.15, §6.16, §16.1) gains two members, always present:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `grant` | object or `null` | `{"grant_id", "status", "expires_at"}`; `null` until a grant is issued. `status` as §17.10, `EXPIRED` derived as §17.2. Never the token or hash |
+| `execution` | object or `null` | `{"execution_id", "status"}`; `null` until claimed. Full detail: §17.5 |
+
+Agents see them for their own requests (`purchase:read`); humans with `tenant_admin` or
+`approver` for their tenant. `expires_at` (§16.5) now reads "when a `PENDING_APPROVAL`,
+`APPROVED` or unclaimed `AUTHORIZED` request stops being usable". The approver queue (§16.1)
+always shows `grant: null`, `execution: null`.
+
+### 17.12 Merchant simulator API (separate process; ADR-006, ADR-030, ADR-032, ADR-051, ADR-052)
+
+A synthetic merchant: no real payment rail, card, bank or wallet, and no real money. It lives
+in its own app folder with an importable name (ARCHITECTURE G3, e.g. `apps/merchant_simulator`),
+imports nothing from `agentpay` (ARCHITECTURE §4 rule 6), and keeps its own durable store that
+shares no table or database role with the core (G10; storage pending OQ-M5-12). It is reachable
+only on the Compose network (a host port bound to `127.0.0.1` for local tests, M5-10); no agent
+credential, human token or core route reaches it, and the core API never calls it (only the
+worker does).
+
+#### 17.12.1 Conventions
+
+| Item | Rule |
+| --- | --- |
+| Base path | `/v1` on the simulator's own port. Its own OpenAPI document; not in §10. |
+| Authentication | `Authorization: Bearer <token>`, compared in constant time with one of two settings (pending OQ-M5-11): `SIMULATOR_SERVICE_TOKEN` (the worker: §17.12.2, §17.12.3) and `SIMULATOR_ADMIN_TOKEN` (operators and tests: §17.12.3, §17.12.4). Both required, at least 32 bytes, and different from each other, or the process refuses to start. Never logged. Missing → `401 unauthenticated`; wrong value → `401 invalid_credential`; valid token on a route it does not open → `403 forbidden`. |
+| Bodies | `application/json`; problem+json errors with the §2.1 envelope (`type` prefix `urn:agentpay-simulator:problem:`); unknown fields `422 validation_error`; 64 KiB limit. |
+| Money | `amount_minor` a JSON integer, 1 to 2^53 − 1 (§1.7); `currency` exactly `INR` or `USD`, upper case (ADR-081). |
+| Data minimisation | The simulator never receives a tenant ID, agent ID, grant, credential, `purpose` or `description`. |
+
+#### 17.12.2 `POST /v1/executions` — perform a simulated purchase (service token)
+
+Request: `execution_id` (UUID), `merchant_id` (§6.14 pattern), `amount_minor`, `currency`; all
+required.
+
+Behaviour, keyed on `execution_id` (one record per `execution_id`, created on the first call,
+enforced by a unique constraint in the simulator's store):
+
+1. **Record with a definitive outcome exists.** Same binding (`merchant_id`, `amount_minor`,
+   `currency`) → return the stored outcome with `replayed: true`; no new effect;
+   `request_count` +1. Different binding → `409 execution_binding_mismatch`; nothing changes.
+2. **No record, or a record with only transient answers so far** (same binding, else as 1).
+   Apply the merchant's current scenario (§17.12.4):
+   - `SUCCESS` → store `SUCCEEDED` with a new `simulator_reference`; this is **the effect**
+     (`effect_count = 1`); `200`.
+   - `PERMANENT` → store `DECLINED` with `decline_code: "SIMULATED_DECLINE"`; no effect; `200`.
+   - `TRANSIENT` → store no outcome; `503 temporarily_unavailable` with `Retry-After: 1`.
+   - `TIMEOUT` → store `SUCCEEDED` (the effect happens), then hold the response for `delay_ms`
+     before sending it, so the worker's timeout fires first: the lost-response case (ADR-052).
+     A later call with the same `execution_id` takes path 1.
+3. **Concurrent calls with one `execution_id`** produce one record and at most one effect; every
+   caller gets the same stored outcome (or the `503`) (C-4, F-20).
+
+Response `200`:
+
+```json
+{
+  "execution_id": "01941330-9e2f-7d4a-b6c1-0a5d3e8f7b62",
+  "outcome": "SUCCEEDED",
+  "simulator_reference": "sim_01941330-a1b2-7c3d-8e4f-5a6b7c8d9e0f",
+  "decline_code": null,
+  "merchant_id": "merchant-flipkart-demo",
+  "amount_minor": 6499900,
+  "currency": "INR",
+  "recorded_at": "2026-12-18T10:21:03.000000Z",
+  "replayed": false
+}
+```
+
+`outcome` is `SUCCEEDED` or `DECLINED`; `decline_code` is `null` unless `DECLINED`.
+`simulator_reference` is `sim_` plus a UUID (no `_` after the prefix, so it can never look like a
+`grt_` or `agp_` token). The worker validates this schema; anything else is the "unparseable"
+row of §17.9.
+
+Errors: `401`, `403`, `409 execution_binding_mismatch`, `413`, `415`, `422`, `503
+temporarily_unavailable`.
+
+#### 17.12.3 `GET /v1/executions/{execution_id}` — the simulator's record (service or admin token)
+
+Returns `{execution_id, merchant_id, amount_minor, currency, outcome (SUCCEEDED | DECLINED |
+null while only transient answers were given), simulator_reference, decline_code, effect_count
+(1 only for SUCCEEDED, else 0), request_count, first_seen_at, recorded_at}`. `404 not_found` if the
+simulator never saw the `execution_id`. Read-only. This is how M5-07 and M5-08 check "one
+simulator effect", and the source a later reconciliation can read (OQ-M5-8).
+
+#### 17.12.4 Scenario configuration — admin token only (plan §7 "internal/admin-only")
+
+| Route | Effect |
+| --- | --- |
+| `PUT /v1/admin/scenarios/{merchant_id}` | Set the scenario for one merchant; `200` with the stored scenario. Replaces any previous one |
+| `GET /v1/admin/scenarios` | List configured scenarios; `200` `{"data": [...]}` |
+| `DELETE /v1/admin/scenarios/{merchant_id}` | Back to the default (`SUCCESS`); `204`; idempotent |
+
+Scenario body (pending OQ-M5-13):
+
+| Field | Type | Required | Limits |
+| --- | --- | --- | --- |
+| `outcome` | string | yes | `SUCCESS` \| `TRANSIENT` \| `PERMANENT` \| `TIMEOUT` |
+| `times` | integer or `null` | no, default `null` | 1–1000: the scenario applies to the next `times` calls that consult it (path 2 of §17.12.2), then the merchant reverts to `SUCCESS`. `null` = until changed. Calls answered from a stored outcome (path 1) never consume it |
+| `delay_ms` | integer | only with `TIMEOUT` | 1,000–120,000, default 30,000; refused with any other outcome |
+
+Merchants with no scenario answer `SUCCESS`. Scenarios are durable across simulator restarts.
+The service token cannot reach these routes (`403 forbidden`), so the worker can never change
+outcomes; agents cannot reach the simulator at all.
+
+#### 17.12.5 Simulator error codes
+
+| Code | Status | When |
+| --- | --- | --- |
+| `unauthenticated` | 401 | No `Authorization` header |
+| `invalid_credential` | 401 | Token wrong or malformed |
+| `forbidden` | 403 | Valid token on a route it does not open (service token on `/v1/admin/...`, admin token on `POST /v1/executions`) |
+| `not_found` | 404 | Unknown route or `execution_id` |
+| `execution_binding_mismatch` | 409 | Known `execution_id` with a different merchant, amount or currency |
+| `payload_too_large` | 413 | Body over 64 KiB |
+| `unsupported_media_type` | 415 | Body not `application/json` |
+| `validation_error` | 422 | Schema failure, unknown field, unsupported currency, `delay_ms` without `TIMEOUT` |
+| `temporarily_unavailable` | 503 | `TRANSIENT` scenario; `Retry-After: 1` |
+
+### 17.13 Core API error codes added in M5
+
+| Code | Status | When | Extensions |
+| --- | --- | --- | --- |
+| `purchase_request_not_approved` | 409 | Issue on a request whose status is not `APPROVED` (and not `AUTHORIZED` with a usable grant), or past its deadline, in which case the expiry is applied first (§17.2, L-2) | `request_status` |
+| `purchase_request_revalidation_denied` | 409 | Issue or execute whose re-evaluation is `DENY`; the denial and release are committed (§17.7) | `request_status` (`"DENIED"`), `reason_codes` |
+| `approval_required` | 409 | Issue or execute whose re-evaluation requires an approval the request does not have; cancellation and release committed (§17.7) | `request_status` (`"CANCELLED"`) |
+| `grant_not_usable` | 409 | Execute (or re-issue) on a grant that is not usable: already claimed or consumed (another key), revoked, or expired | `grant_status` |
+| `grant_binding_mismatch` | 409 | Execute body's `merchant_id`, `amount_minor` or `currency` differs from the binding; nothing claimed | — (asserted values are not echoed) |
+| `grant_not_revocable` | 409 | Revoke on a `CLAIMED`, `CONSUMED` or stored-`EXPIRED` grant | `grant_status` |
+| `invalid_grant` | 403 | Execute whose `grant_token` does not match the grant's hash; nothing claimed; audited | — |
+
+Reused: `idempotency_key_required`, `invalid_idempotency_key`, `idempotency_key_conflict`,
+`idempotency_in_progress` (execute); `idempotency_not_supported` (issue, revoke);
+`purchase_request_busy` (all three mutations, `Retry-After: 1`); the identity codes; `not_found`;
+`forbidden_field`; `validation_error`; `internal_error`. `invalid_grant` is `403`, not `401`: the
+request is authenticated, and the grant is a capability presented in the body, not a
+credential in `Authorization`.
+
+### 17.14 Fields never settable, audit, and the agent/LLM boundary
+
+**Never settable in M5.** Issue and revoke take no body. Execute accepts only `grant_token`,
+`merchant_id`, `amount_minor`, `currency`, and the last three only as assertions. No caller can set
+`tenant_id`, `agent_id`, `request_id`, `grant_id` (path only), `execution_id`, any `status`
+(purchase, grant, execution, reservation), `decision`, `reason_codes`, `expires_at` of a grant or
+request, `attempt_count`, `result`, `failure_code`, `simulator_reference`, the binding, the grant
+TTL, or which policy version re-evaluates (→ `422 forbidden_field` where named in §1.4, else
+`422 validation_error`). No human role sets anything on a grant except revoking it; no agent scope
+reaches the simulator's admin API.
+
+**Audit actions (M5).** Same transaction as the change unless noted; never the token, hash, key,
+note or description:
+
+| Action | Actor | Written by |
+| --- | --- | --- |
+| `grant.issued`, `grant.reissued` | agent | §17.3, §17.3.1 |
+| `grant.revoked` | agent or human | §17.6 (first revocation only) |
+| `grant.rejected` | agent | §17.4 `invalid_grant`, `grant_binding_mismatch`; own transaction |
+| `grant.expired` | `system` | Expiry job (§17.2), beside `purchase_request.expired` and `reservation.expired` |
+| `purchase_request.revalidation_denied` | agent | §17.7 `DENY` at issue or execute |
+| `purchase_request.cancelled` | agent | §17.7 approval required (revocation records `grant.revoked`, which names the cancellation) |
+| `execution.requested` | agent | §17.4 claim |
+| `execution.succeeded`, `execution.failed`, `execution.reconciliation_required` | `system` | §17.9 settlement |
+| `execution.idempotency_conflict` | agent | §17.8; own transaction; key SHA-256 only |
+
+A replay writes no audit row. `503 purchase_request_busy` writes none.
+
+### 17.15 Open questions for M5 (M5-01)
+
+Each row is already written into the spec above as the recommendation. The coordinator decides;
+rows that change an accepted ADR's wording are marked "needs ADR".
+
+| ID | Question | Recommendation (as specified) |
+| --- | --- | --- |
+| OQ-M5-1 (Q3) | Who calls `POST .../authorization`? Plan §8 step 7 has the trusted execution adapter obtain the grant; A22/ADR-035 say agents cannot issue grants directly. | The **owning agent's credential**, held by the trusted adapter, with scope `execution:create` (one scope for issue, execute and revoke: an agent has exactly one current credential, ADR-059 (3), so a separate `grant:create` scope would isolate nothing). Read ADR-035's "cannot issue grants directly" as "cannot decide a grant": the backend issues only after every deterministic check (state, deadline, hold, re-evaluation) passes, and the endpoint is never an LLM tool (plan §8). Needs ADR recording this reading. Rejected: automatic issuance at approval (the raw token would have to be stored or pushed to the adapter). |
+| OQ-M5-2 (Q6, G16) | Is policy re-evaluated at grant issuance as well as at execution (ADR-027)? | Yes, at both, with the §16.6 checks including B′ and `AGENT_REVOKED`. A `DENY` commits `DENIED` + release (and at execute the grant `REVOKED`) and answers `409 purchase_request_revalidation_denied` with `reason_codes`. Matches ARCHITECTURE §8.1, which already re-evaluates at both. |
+| OQ-M5-3 | A request created `AUTHORIZE` whose policy now requires approval (threshold lowered) has no approval to cover it. | `CANCELLED` + release (+ grant `REVOKED` at execute), `409 approval_required`; the agent creates a new request, which goes to the queue. Uniform at both boundaries and needs no backward transition. Rejected: `APPROVED → PENDING_APPROVAL` at issuance (adds a backward edge; at execute it would need a second grant, which plan §6 forbids). |
+| OQ-M5-4 (G7, F-18) | Lost issuance response: hash only, one grant per purchase. | Re-issue: calling issue again while the grant is usable re-keys it (same grant ID, binding and expiry; old token dead at commit; `200`; audited). No `Idempotency-Key` on issue, since a replay would need the raw token stored. |
+| OQ-M5-5 | Grant lifetime, and what happens to an `AUTHORIZED` request whose grant expires unclaimed. | `GRANT_TTL_SECONDS` default 300 (30–3600), capped by the request deadline. The request stays `AUTHORIZED` until its deadline, then the expiry job (candidates widened to `AUTHORIZED`, extending ADR-109) expires grant, request and reservation together, so the reservation `CHECK` "never `EXPIRED` before `expires_at`" (ADR-091) holds. Owner may revoke earlier to free the hold. |
+| OQ-M5-6 (Q9 revisit, ADR-103) | Who may revoke, and what revocation does to the purchase. | The owning agent (`execution:create`) and human `tenant_admin` or `approver` (revocation only removes authority). Effect: grant `REVOKED`, purchase `AUTHORIZED → CANCELLED`, reservation `RELEASED`. Naturally idempotent; no key. `CLAIMED`/`CONSUMED` → `409 grant_not_revocable`. First trigger of `CANCELLED`; needs ADR (supersedes ADR-103's "no cancellation" for this path). |
+| OQ-M5-7 (G8, second half) | Grant state after a definitive execution failure. | `CONSUMED`: the one use happened; the execution's `FAILED` carries the outcome. A failed purchase needs a new request. |
+| OQ-M5-8 | Execution status names (the plan names none), failure codes, and the exit from reconciliation. | API values `PENDING`, `SUCCEEDED`, `FAILED`, `RECONCILIATION_REQUIRED`; failure codes `MERCHANT_DECLINED`, `MERCHANT_UNAVAILABLE`; finer internal states are M5-02's and map to `PENDING`. `RECONCILIATION_REQUIRED` has no exit in M5 (hold stays, alert); resolution, reading the simulator record of §17.12.3, belongs to M6's recovery work (M6 gate: "no unreconciled execution"). |
+| OQ-M5-9 | Execute body: where the token travels, and whether the caller restates the purchase. | Token in the body (`grant_token`), never a header, never in the idempotency hash. Body also restates `merchant_id`, `amount_minor`, `currency`; a mismatch is `409 grant_binding_mismatch`, nothing claimed. Gives M5-09's "grant bound to another merchant/amount" a real HTTP target and makes the adapter state what it thinks it is buying. |
+| OQ-M5-10 | Should stored client text refuse `grt_` as it refuses `agp_` (ADR-069, ADR-072, ADR-084, ADR-089, ADR-090)? | Yes: correlation IDs, `Idempotency-Key`, request paths in `security_events`, names, `purpose`, `description`, `note` refuse or redact `grt_` in any case with the same rules, plus database `CHECK`s alongside the `agp_` ones. Log scrubber redacts `grt_` runs. Needs ADR (extends five accepted ADRs). |
+| OQ-M5-11 | Simulator admin authentication. Plan §7 wants admin-only scenario config; ADR-057 and §4.2 say platform admin (a human JWT whose flag lives in the core database) guards "internal endpoints"; the simulator may not share the core's tables or role (G10) or import `agentpay`. | Two operator tokens from the environment (§17.12.1), admin and service separate; the simulator reachable only on the Compose network. Treat its admin API like the CLI (operator interface, ADR-064), not a core internal endpoint. Needs ADR narrowing ADR-057's "internal endpoints" to core API routes. Rejected: a platform-admin core route that proxies to the simulator (more code, a synchronous simulator call from the API). |
+| OQ-M5-12 (G10) | Simulator durable store. | Its own database and login role in the same PostgreSQL container (no shared tables or role; unique constraint on `execution_id`; survives restarts; bootstrap via the existing init script). Alternative: SQLite file on a Compose volume (simpler, weaker under concurrent writers). M5-04 implements. |
+| OQ-M5-13 | Scenario model. | Per merchant: `outcome` + optional `times` + `delay_ms` for `TIMEOUT`; default `SUCCESS`; `TIMEOUT` records the effect before delaying (the dangerous ambiguous case). Enough for F-08–F-11, M5-07, M5-08; no per-execution scripting. |
+| OQ-M5-14 | Values and names set by this spec. | Accept: token `grt_` + 43 base64url; `GRANT_TTL_SECONDS` 300 (30–3600); error codes and extensions of §17.13 and §17.12.5; audit actions of §17.14; `simulator_reference` `sim_<uuid>`; `delay_ms` 1,000–120,000 default 30,000; `times` 1–1000; operation name `execution.create`; hash prefix `agentpay.execution-request.v1`. |
+| OQ-M5-15 | Who reads executions. | Agent: own only, `execution:read`. Humans: `tenant_admin` and `approver` (same as purchase reads, ADR-083). Purchase representation gains `grant` and `execution` summaries for the same readers. |
+| OQ-M5-16 (L-2 detail) | Which `now` the issuance deadline check uses. | An instant taken after the purchase-request row lock is held (or the database clock at that point), not before the transaction, so a lock wait or an approve committed after the deadline cannot produce a grant. M5-00b's test: approve committing past `expires_at`, then issue → `409`, `request_status: "EXPIRED"`, no grant. |
+
+### 17.16 Traceability: M5 acceptance → this spec
+
+| M5 criterion | Spec |
+| --- | --- |
+| Gate: replay or concurrent consumption cannot create a duplicate simulator effect | §17.8 (replay, different key, concurrent keys), §17.4 claim, §17.12.2 path 1 and 3, §17.12.3 `effect_count` |
+| Gate: crash-after-success recovers through the stable execution ID | §17.9 (re-dispatch with the same `execution_id`), §17.12.2 path 1, `TIMEOUT` scenario |
+| Gate: the reservation settles correctly | §17.9 table (commit on success; release on definitive failure; hold on ambiguity), §17.10 |
+| M5-00b (L-2): approved past the deadline → no grant | §17.2 last bullet, §17.3 check (5), OQ-M5-16 |
+| M5-01 issue, execute (202 + `execution_id`), get execution, revoke; simulator API | §17.3, §17.4, §17.5, §17.6, §17.12 |
+| M5-03 256-bit token, hash stored, binding, expiry, revoke | §17.1, §17.2, §17.6 |
+| M5-04 simulator idempotent on `execution_id`, success/transient/permanent/timeout, admin-only config | §17.12.2, §17.12.4, OQ-M5-11 |
+| M5-05 validate grant, execution idempotency, `ISSUED → CLAIMED`, purchase `EXECUTING`, attempt row, `202` | §17.4, §17.8 |
+| M5-06 worker, bounded retries with backoff and jitter, settle in one transaction | §17.9 |
+| M5-07 concurrency test 4 | §17.8 last rows, §17.12.3 |
+| M5-08 worker dies before the call / after success before persistence | §17.9 last paragraph |
+| M5-09 expiry and revocation racing execution; grant bound to another merchant/amount; grant from another tenant | §17.2, §17.6 races, §17.4 checks (5)–(7), `grant_binding_mismatch`, `404` for other agents and tenants (§17.1 Holder) |
+| INV-4 one grant per purchase, one effect per grant | §17.3 state effect, §17.8, §17.12.2 |
+| INV-5 same execution key, same durable result | §17.8 Replay |
+| Agents cannot approve or issue grants directly; LLM never authorizes | §17 preamble, §17.3 Identity, §17.14, OQ-M5-1 |
+| Secrets shown once, hash only, never logged | §17.1 |
