@@ -58,6 +58,9 @@ ALL_TABLES = (
     # DATA_MODEL §19.3 (M5-03)
     "authorization_grants",
     "execution_attempts",
+    # DATA_MODEL §20.3 (M6-02a)
+    "outbox_events",
+    "consumer_inbox",
 )
 EVENT_TABLES = ("audit_events", "security_events")
 
@@ -245,6 +248,9 @@ NULLABLE: dict[str, set[str]] = {
         "result_recorded_at",
         "completed_at",
     },
+    # DATA_MODEL §20.3: set by M6-07 / a failed delivery / the ack only.
+    "outbox_events": {"trace_context", "last_error_code", "published_at"},
+    "consumer_inbox": set(),
 }
 
 
@@ -365,6 +371,26 @@ def test_every_required_column_rejects_an_explicit_null(
             "created_at": NOW,
             "updated_at": NOW,
         },
+        "outbox_events": {
+            "event_id": _id(),
+            "tenant_id": tenant.tenant_id,
+            "aggregate_type": "purchase_request",
+            "aggregate_id": _id(),
+            "event_type": "purchase_request.created",
+            "schema_version": 1,
+            "topic": "agentpay.purchase-requests.v1",
+            "correlation_id": "null-probe",
+            "payload": Jsonb({}),
+            "created_at": NOW,
+            "next_attempt_at": NOW,
+            "attempt_count": 0,
+        },
+        "consumer_inbox": {
+            "consumer_name": "null-probe",
+            "event_id": _id(),
+            "event_type": "execution.requested",
+            "processed_at": NOW,
+        },
     }
 
     checked = 0
@@ -379,8 +405,12 @@ def test_every_required_column_rejects_an_explicit_null(
     # 21 in §17.3, 1 of them nullable. M4 (§18.3): §16.3 tables gain 2 columns, both nullable,
     # and idempotency_records.agent_id becomes nullable; approvals has 12, 4 of them nullable.
     # M5 (§19.3): authorization_grants has 15, 2 of them nullable; execution_attempts has 20,
-    # 6 of them nullable.
-    assert checked == (57 - 15) + ((51 + 2) - (6 + 3)) + (21 - 1) + (12 - 4) + (15 - 2) + (20 - 6)
+    # 6 of them nullable. M6 (§20.3): outbox_events has 15, 3 of them nullable; consumer_inbox
+    # has 4, none nullable.
+    assert checked == (
+        (57 - 15) + ((51 + 2) - (6 + 3)) + (21 - 1) + (12 - 4) + (15 - 2) + (20 - 6)
+        + (15 - 3) + 4
+    )  # fmt: skip
 
 
 def _valid_m2_rows(tenant: Tenant) -> dict[str, dict[str, Any]]:

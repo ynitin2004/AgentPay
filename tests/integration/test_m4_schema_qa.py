@@ -33,6 +33,8 @@ M4 = "69a91957fb9a"
 M3 = "f86fd9327d90"
 # The M5 revision follows M4 (DATA_MODEL §19.3); the migration tests below pin M4.
 M5 = "3ce4f2d51d45"
+# M5's single next revision (DATA_MODEL §20.3).
+M6 = "083e20abea67"
 # Among M4 states, the one move M5 adds (ADR-127: boundary re-evaluation denies an approved
 # request); test_m5_schema.py owns it.
 M5_LEGAL = {("APPROVED", "DENIED")}
@@ -306,11 +308,13 @@ def _probe_expiry_presence(w: World) -> None:
 
 
 def test_m4_follows_m3_and_precedes_the_m5_head(postgres: PostgresInstance) -> None:
-    # Was "M4 is the head"; M5 (3ce4f2d51d45) is the single next revision.
+    # Was "M4 is the head", then "M5 is the head"; M5 (3ce4f2d51d45) is M4's single next
+    # revision and M6 (083e20abea67) is M5's. The chain order is asserted, not which is the head.
     heads = postgres.alembic("heads")
     assert heads.returncode == 0, heads.stderr
-    assert heads.stdout.split()[0] == M5
-    assert KNOWN_SCHEMA_REVISIONS[-3:] == (M3, M4, M5)
+    assert heads.stdout.split()[0] == KNOWN_SCHEMA_REVISIONS[-1]
+    at = KNOWN_SCHEMA_REVISIONS.index(M3)
+    assert KNOWN_SCHEMA_REVISIONS[at : at + 4] == (M3, M4, M5, M6)
 
 
 # ---- purchase_requests trigger (§18.4) ---------------------------------------------------------
