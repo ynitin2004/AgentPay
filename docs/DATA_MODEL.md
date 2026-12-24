@@ -3773,7 +3773,7 @@ already holds `FOR UPDATE`. Lock timeout mapping: §19.18.
 | `SIMULATOR_BASE_URL` | URL, required for the execution worker | client |
 | `SIMULATOR_TIMEOUT_SECONDS` | `float`, 5, 1–60 | client |
 | `SIMULATOR_SERVICE_TOKEN` | secret, ≥ 32 bytes, required for the execution worker | client |
-| Simulator process (`SIMULATOR_` prefix, its own settings module) | `SERVICE_TOKEN`, `ADMIN_TOKEN` (≥ 32 bytes, different; refuse to start otherwise), `POSTGRES_HOST/PORT/DB/USER/PASSWORD` | `apps/merchant_simulator` |
+| Simulator process (`SIMULATOR_` prefix, its own settings module) | `SERVICE_TOKEN`, `ADMIN_TOKEN` (≥ 32 bytes, different; refuse to start otherwise), `POSTGRES_HOST/PORT/DB/USER/PASSWORD` (`DB` and `USER` default `merchant_simulator`), `HOST`/`PORT` for `serve` (default `127.0.0.1`, `8090`) | `apps/merchant_simulator` |
 
 Values are recorded as ADR-130 so they are not re-argued; none is a performance claim.
 

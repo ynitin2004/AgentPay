@@ -70,7 +70,7 @@ flowchart LR
   end
 
   subgraph MZ["Simulated external merchant"]
-    MS["apps/merchant-simulator: separate process, dedupes on execution_id (M5)"]
+    MS["apps/merchant_simulator: separate process, dedupes on execution_id (M5)"]
   end
 
   OBS["OTel collector, Prometheus, Grafana (M6)"]
@@ -102,7 +102,7 @@ flowchart LR
 | Janitor | `apps/worker`, role `janitor` | Idempotency retention (M2), reservation and request expiry (M3, M4), grant expiry and stale-execution sweep (M5, ADR-051) | PostgreSQL | M2 (M2-11): `python -m apps.worker`, Compose service `worker` |
 | Outbox publisher | `apps/worker`, role `outbox-publisher` | Publishes unpublished outbox rows, marks them after broker ack | PostgreSQL, Redpanda | M6 |
 | Webhook sender | `apps/worker`, role `webhook-sender` | Signed customer webhooks | PostgreSQL | M8, only if M8-05 says yes |
-| Merchant simulator | `apps/merchant-simulator` | Simulated purchase; one durable result per `execution_id`; admin-only scenario config | Its own durable store (see gap G10) | M5 |
+| Merchant simulator | `apps/merchant_simulator` (G3) | Simulated purchase; one durable result per `execution_id`; admin-only scenario config | Its own database and role in the same PostgreSQL (ADR-116, ADR-131) | M5 |
 | Agent demo | `apps/agent-demo` | Deterministic scripted agent; optional LLM extraction; trusted tool adapter | API over HTTP only | M8 |
 | Web console | `apps/web` | Approval queue, purchase detail, policy history, agent status, audit timeline | API over HTTP only | M7 |
 
