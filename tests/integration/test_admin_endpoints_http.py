@@ -279,6 +279,36 @@ def test_post_tenants_name_conflict_is_409_and_writes_nothing(
     assert _audit(app, cid) == []
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["Team grt_Zq7marker", "GRT_Zq7marker", "g\u00adrt_Zq7marker", "Line\u2028Zq7marker"],
+    ids=["grt", "upper", "soft-hyphen", "line-separator"],
+)
+def test_a_name_holding_the_grant_prefix_or_a_line_separator_is_refused_unechoed(
+    client: TestClient, caller: Caller, app: psycopg.Connection, name: str
+) -> None:
+    """ADR-120 over HTTP, for both name fields; nothing is written."""
+    cid = _cid()
+    tenant = client.post("/v1/tenants", json={"name": name}, headers={"X-Correlation-ID": cid})
+    _create_tenant(client, caller)
+    agent = client.post(
+        "/v1/agents",
+        json={"name": name, "scopes": ["purchase:read"]},
+        headers={"X-Correlation-ID": cid},
+    )
+
+    for response in (tenant, agent):
+        assert response.status_code == 422, response.text
+        assert response.json()["code"] == "validation_error"
+        assert "Zq7marker" not in response.text
+    assert _audit(app, cid) == []
+    stored = app.execute(
+        "SELECT (SELECT count(*) FROM agentpay.tenants WHERE name LIKE '%%Zq7marker%%')"
+        " + (SELECT count(*) FROM agentpay.agents WHERE name LIKE '%%Zq7marker%%')"
+    ).fetchone()
+    assert stored == (0,)
+
+
 def test_post_agents_registers_with_agent_created_in_the_same_transaction(
     client: TestClient, caller: Caller, app: psycopg.Connection
 ) -> None:

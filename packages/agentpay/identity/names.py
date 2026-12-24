@@ -3,9 +3,10 @@
 The rules are at least as strict as the database checks (``*_name_length``, ``*_name_chars``),
 so a name that passes here never trips a ``CHECK`` and becomes a 500:
 
-- Control characters: every Unicode ``Cc`` character is rejected, not only the ASCII ones the
-  API text names. PostgreSQL's ``[[:cntrl:]]`` also matches the C1 range (U+0080 to U+009F) in a
-  UTF-8 locale.
+- Control characters (the shared rule of ``agentpay.domain.text``, ADR-120): every Unicode
+  ``Cc`` character is rejected, not only the ASCII ones the API text names. PostgreSQL's
+  ``[[:cntrl:]]`` also matches the C1 range (U+0080 to U+009F) in a UTF-8 locale. Also, as a
+  defensive choice the database does not mirror, U+2028, U+2029 and U+FFF9-U+FFFB anywhere.
 - Leading or trailing whitespace: anything ``str.isspace`` accepts is rejected, which covers
   PostgreSQL's ``\\s`` in a UTF-8 locale and also U+00A0; so is any separator (``Zs``, ``Zl``,
   ``Zp``) or invisible format character (``Cf``: U+200B, U+FEFF, ...) at either end. The
@@ -26,17 +27,19 @@ so a name that passes here never trips a ``CHECK`` and becomes a 500:
   be encoded as UTF-8, so it would fail at the driver as a 500); bidirectional controls, which
   reorder what a reviewer reads; and the Hangul fillers, which render blank but are letters, so
   the edge rule above does not see them (QA-M1-04-2).
-- Rejected anywhere (ADR-089): ``agp_`` in any letter case, after NFKC folding and with
-  every default-ignorable code point removed (ADR-090), so a stored name can never hold an
-  agent credential. The message does not repeat the value. The check is shared with purchase
-  text (``agentpay.domain.credential_marker``).
+- Rejected anywhere (ADR-089, ADR-120): ``agp_`` or ``grt_`` in any letter case, after NFKC
+  folding and with every default-ignorable code point removed (ADR-090), so a stored name can
+  never hold an agent credential or a grant token. The message does not repeat the value. The
+  check is shared with purchase text and approval notes
+  (``agentpay.domain.credential_marker``).
 """
 
 from __future__ import annotations
 
 import unicodedata
 
-from agentpay.domain.credential_marker import contains_credential_prefix, is_default_ignorable
+from agentpay.domain.credential_marker import contains_secret_prefix, is_default_ignorable
+from agentpay.domain.text import ControlCharacterError, refuse_control_characters
 
 MIN_NAME_LENGTH = 1
 MAX_NAME_LENGTH = 100
@@ -55,8 +58,10 @@ def normalize_name(value: str) -> str:
         raise InvalidNameError(
             f"name must be {MIN_NAME_LENGTH} to {MAX_NAME_LENGTH} characters long"
         )
-    if any(unicodedata.category(character) == "Cc" for character in name):
-        raise InvalidNameError("name must not contain control characters")
+    try:
+        refuse_control_characters(name)
+    except ControlCharacterError:
+        raise InvalidNameError("name must not contain control characters") from None
     if any(
         unicodedata.category(character) == "Cs" or character in _REJECTED_ANYWHERE
         for character in name
@@ -69,9 +74,10 @@ def normalize_name(value: str) -> str:
         raise InvalidNameError(
             "name must not start or end with whitespace or an invisible character"
         )
-    # ADR-089, ADR-090: stricter than the database CHECK, which sees only the stored NFC text.
-    if contains_credential_prefix(name):
-        raise InvalidNameError("name must not contain the agent credential prefix")
+    # ADR-089, ADR-090, ADR-120: stricter than the database CHECK, which sees only the stored
+    # NFC text.
+    if contains_secret_prefix(name):
+        raise InvalidNameError("name must not contain a credential or grant token prefix")
     return name
 
 

@@ -11,7 +11,7 @@ import pytest
 
 from agentpay.application.create_purchase_request import PurchaseDraft, build_purchase_input
 from agentpay.application.errors import InvalidPurchaseRequestError
-from agentpay.domain.credential_marker import contains_credential_prefix
+from agentpay.domain.credential_marker import contains_secret_prefix
 
 SOFT_HYPHEN = chr(0x00AD)
 ZERO_WIDTH_SPACE = chr(0x200B)
@@ -44,12 +44,12 @@ def _draft(purpose: str = "Buy a laptop", description: str | None = None) -> Pur
     ],
 )
 def test_hidden_prefix_is_found(text: str) -> None:
-    assert contains_credential_prefix(text)
+    assert contains_secret_prefix(text)
 
 
 @pytest.mark.parametrize("text", ["agp", "ag p_", "a-g-p_", f"Bot {HEART_EMOJI}", ""])
 def test_text_without_the_prefix_passes(text: str) -> None:
-    assert not contains_credential_prefix(text)
+    assert not contains_secret_prefix(text)
 
 
 @pytest.mark.parametrize("hidden", [SOFT_HYPHEN, ZERO_WIDTH_JOINER, WORD_JOINER, BOM])

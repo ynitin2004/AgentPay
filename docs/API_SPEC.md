@@ -50,10 +50,10 @@ C-4; open questions Q3, Q6. M5 contract and open questions: §17.
 ### 1.2 Correlation ID (M0, `X-Correlation-ID`)
 
 - A caller may send `X-Correlation-ID`. It is accepted only if it matches
-  `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` **and does not contain `agp_` in any letter case**
-  (ADR-069); anything else is replaced (not sanitised) by a new UUID. The exclusion keeps an
-  agent credential sent in the wrong header out of responses, logs, and stored rows (§9); the
-  refused value is not logged.
+  `[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` **and does not contain `agp_` or `grt_` in any letter
+  case** (ADR-069, ADR-120); anything else is replaced (not sanitised) by a new UUID. The
+  exclusion keeps an agent credential or a grant token sent in the wrong header out of
+  responses, logs, and stored rows (§9); the refused value is not logged.
 - Every response, success or error, carries `X-Correlation-ID` with the value in effect.
 - The same value appears as `correlation_id` in problem bodies and is stored on audit and
   security-event rows written by the request.
@@ -101,9 +101,16 @@ C-4; open questions Q3, Q6. M5 contract and open questions: §17.
 - **No request header other than `Authorization` influences identity or tenant.** Headers such
   as `X-Tenant-ID` are not part of the contract and are ignored.
 - Strings: no control characters (Unicode category `Cc`, which includes C0, U+007F and C1
-  U+0080–U+009F); no leading or trailing whitespace or invisible characters (categories `Zs`, `Zl`,
-  `Zp`, `Cf`, e.g. U+00A0, U+200B, U+FEFF); names are NFC-normalised before validation and
-  uniqueness; lengths are counted in Unicode code points after JSON decoding and normalisation.
+  U+0080–U+009F), and also none of U+2028 LINE SEPARATOR, U+2029 PARAGRAPH SEPARATOR,
+  U+FFF9 INTERLINEAR ANNOTATION ANCHOR, U+FFFA INTERLINEAR ANNOTATION SEPARATOR and U+FFFB
+  INTERLINEAR ANNOTATION TERMINATOR anywhere in the value (ADR-120: invisible line and format
+  controls that can hide text from a reader; a defensive choice the database does not mirror).
+  This control-character rule applies to tenant and agent names, `purpose`, `description` and
+  `note`, and to the human issuer and subject (a token whose `sub` holds one is refused as
+  §3.5 R9 with `jwt_claims`; a configured issuer holding one stops the API at startup). No
+  leading or trailing whitespace or invisible characters (categories `Zs`, `Zl`, `Zp`, `Cf`,
+  e.g. U+00A0, U+200B, U+FEFF); names are NFC-normalised before validation and uniqueness;
+  lengths are counted in Unicode code points after JSON decoding and normalisation.
 - Names also reject, anywhere in the value, with `422 validation_error`: surrogate code points
   (category `Cs`, e.g. a lone `\ud800` JSON escape, which is not valid UTF-8); bidirectional
   controls (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069); and the Hangul fillers
@@ -122,14 +129,15 @@ C-4; open questions Q3, Q6. M5 contract and open questions: §17.
   the other variation selectors (U+FE00–U+FE0D, U+180B–U+180F) and tag-block code points
   stay refused at either end. Inside a name all of these stay allowed, as do the
   edge-restricted categories above.
-- Names also reject `agp_` anywhere, in any letter case, with `422 validation_error` (ADR-089,
-  M2-13). The check runs on the NFKC case fold of the NFC name, so compatibility look-alikes
-  (full-width `ａｇｐ＿`, U+FE4D–U+FE4F for `_`) are refused too, and default-ignorable code
-  points (U+00AD, U+200B–U+200F, U+2060, ...) are removed before the check, so `ag` + U+200D +
-  `p_` is refused (ADR-090); the stored name stays NFC and unchanged. The
-  refused value is not echoed in the problem body or logged. Purchase `purpose` and
-  `description` (§6.14) use the same `agp_` check (ADR-090, M2-08); their stored text is
-  unchanged too.
+- Names also reject `agp_` and `grt_` (the grant-token prefix, §17.1; ADR-120) anywhere, in
+  any letter case, with `422 validation_error` (ADR-089, M2-13). The check runs on the NFKC
+  case fold of the NFC name, so compatibility look-alikes (full-width `ａｇｐ＿`, U+FE4D–U+FE4F
+  for `_`) are refused too, and default-ignorable code points (U+00AD, U+200B–U+200F, U+2060,
+  ...) are removed before the check, so `ag` + U+200D + `p_` and `g` + U+00AD + `rt_` are
+  refused (ADR-090); the stored name stays NFC and unchanged. The refused value is not echoed
+  in the problem body or logged. Purchase `purpose` and `description` (§6.14) and the approval
+  `note` (§16.3) use the same `agp_`/`grt_` check (ADR-090, M2-08, ADR-120); their stored text
+  is unchanged too.
 
 ### 1.5 Pagination (list endpoints)
 
@@ -294,7 +302,7 @@ Every response that carries `amount_minor` also carries its `currency` in the sa
 | Code | Status | When | Extensions |
 | --- | --- | --- | --- |
 | `idempotency_key_required` | 400 | `POST /v1/purchase-requests` without an `Idempotency-Key` header | — |
-| `invalid_idempotency_key` | 400 | `Idempotency-Key` present but empty, over 128 characters, outside `[A-Za-z0-9._:-]`, containing `agp_` in any case, or sent more than once (§5.2). The value is never echoed or logged | — |
+| `invalid_idempotency_key` | 400 | `Idempotency-Key` present but empty, over 128 characters, outside `[A-Za-z0-9._:-]`, containing `agp_` or `grt_` in any case, or sent more than once (§5.2). The value is never echoed or logged | — |
 | `idempotency_key_conflict` | 409 | Same `(tenant, agent, operation, key)` already used with a different canonical request hash (ADR-023). Nothing is created or evaluated | — |
 | `idempotency_in_progress` | 409 | The first request with this key is still running and did not finish within the lock wait (§5.2). Carries `Retry-After: 1`. Nothing is created | — |
 | `policy_not_found` | 404 | `GET .../policies/current` for an agent of the caller's tenant that has no policy version yet | — |
@@ -437,9 +445,9 @@ authorized for nothing in M1: every M1 human endpoint returns `403 insufficient_
 "Recorded in" follows ADR-058: a failure that cannot be tied to a tenant goes to
 `security_events`; once a credential's possession is proven or a human's tenant is known, the
 rejection goes to that tenant's `audit_events`. No row ever contains a secret, a full token, or
-the presented credential; at most the `agp_<credential_id>` prefix. A credential a client puts
-in the URL path is replaced by `[REDACTED]` in the stored request path (ADR-072, accepted
-2026-12-17; DATA_MODEL §3.7 "Request path redaction").
+the presented credential; at most the `agp_<credential_id>` prefix. A credential or grant
+token a client puts in the URL path is replaced by `[REDACTED]` in the stored request path
+(ADR-072, accepted 2026-12-17; ADR-120 for `grt_`; DATA_MODEL §3.7 "Request path redaction").
 
 | # | Situation | Status | Code | Recorded in (reason) |
 | --- | --- | --- | --- | --- |
@@ -556,7 +564,7 @@ needs no scope.
 
 | Item | Contract |
 | --- | --- |
-| Header | `Idempotency-Key`, exactly once. 1–128 characters from `[A-Za-z0-9._:-]`; must not contain `agp_` in any letter case (same reason as ADR-069: the key is stored, and a credential pasted into the wrong header must not be). Clients should send a fresh UUID per purchase intent. Missing → `400 idempotency_key_required`; anything else wrong → `400 invalid_idempotency_key`. Values: ADR-084. |
+| Header | `Idempotency-Key`, exactly once. 1–128 characters from `[A-Za-z0-9._:-]`; must not contain `agp_` or `grt_` in any letter case (same reason as ADR-069: the key is stored, and a credential or grant token pasted into the wrong header must not be; `grt_` from ADR-120, for every keyed operation). Clients should send a fresh UUID per purchase intent. Missing → `400 idempotency_key_required`; anything else wrong → `400 invalid_idempotency_key`. Values: ADR-084. |
 | Scope | `(tenant_id, agent_id, operation, key)` (ADR-023), with `operation = purchase_request.create`. `tenant_id` and `agent_id` come from the authenticated credential, never the request. The same key from two agents, or two tenants, is two independent keys. Rotating the agent's credential does not change the scope, so a retry with the new credential still replays. |
 | Canonical request hash | SHA-256 over the request body **after** JSON decoding, §1.4 normalisation and §1.7 currency upper-casing, serialised canonically (sorted keys, fixed number and string encoding) (plan §6). Key order, insignificant whitespace and currency case do not change it (M2-06). Headers, the credential and the correlation ID are not part of it. The byte-level definition is owned by `docs/DATA_MODEL.md` (M2-02). |
 | First use | Inside the create transaction, before policy evaluation, the record is inserted. The purchase request, its decision and policy snapshot, the audit row, and the stored response commit together with it (M2-07, ADR-050 lock order: idempotency record → purchase request). |
@@ -1107,8 +1115,9 @@ reservation (ADR-092).
 ## 9. Audit and security-event effects (M1)
 
 Action names are proposed for M1-02 to adopt in `docs/DATA_MODEL.md`. Every row carries
-`correlation_id`; none carries a secret, a JWT, or a full credential (the correlation ID
-cannot carry one either: §1.2, ADR-069).
+`correlation_id`; none carries a secret, a JWT, a full credential or a grant token (the
+correlation ID cannot carry one either: §1.2, ADR-069, ADR-120; a `security_events.request_path`
+has every `agp_` or `grt_` run replaced by `[REDACTED]`: ADR-072, ADR-120).
 
 | Action | Table | Written by |
 | --- | --- | --- |
@@ -1569,7 +1578,7 @@ Request:
 
 | Field | Type | Required | Limits |
 | --- | --- | --- | --- |
-| `note` | string | no | 1–500 code points; §1.4 string rules (no control characters, so no newlines); `agp_` refused as for `purpose` (ADR-089, ADR-090), never echoed. `null` → `422 validation_error` (omit it instead). Stored with the approval and shown to humans only; never interpreted, never shown to the agent, never copied into audit metadata |
+| `note` | string | no | 1–500 code points; §1.4 string rules (no control characters, so no newlines, and none of U+2028, U+2029, U+FFF9–U+FFFB); `agp_` and `grt_` refused as for `purpose` (ADR-089, ADR-090, ADR-120), never echoed. `null` → `422 validation_error` (omit it instead). Stored with the approval and shown to humans only; never interpreted, never shown to the agent, never copied into audit metadata |
 
 Errors: `400 idempotency_key_required`, `400 invalid_idempotency_key`, `401` (R1–R11), `403`
 (R12, R14), `404`, `409 idempotency_key_conflict`, `409 idempotency_in_progress`, `409
@@ -1792,7 +1801,7 @@ OQ-M5-1). No body field, header, scope or human role can create, widen, extend o
 | Shown once | Only in the `201` (issue) or `200` (re-issue) response of §17.3, in `grant_token`. Never in any other response, never in an idempotency record, audit row, log line, span, outbox payload or problem `detail`, and never sent to the worker queue or the simulator (ARCHITECTURE D3: the simulator receives `execution_id` and the binding only). A lost response is recovered by re-issue (§17.3.1), not by replay. |
 | Binding | Tenant, agent, purchase request, `merchant_id`, `amount_minor`, `currency`, and `expires_at` (§17.2), all copied from the stored, locked purchase request at issuance. The client sends none of them to issuance; the execute body restates merchant, amount and currency only as an assertion that must equal the binding (§17.4). |
 | Holder | Usable only together with the bound agent's own credential. A grant ID of another agent or another tenant is `404 not_found` on every grant route (§3.6), whatever token is presented. |
-| Redaction | The log scrubber redacts `grt_` runs as it does `agp_` runs. Refusing `grt_` in stored client text (correlation ID, `Idempotency-Key`, names, `purpose`, `description`, `note`) is pending OQ-M5-10. |
+| Redaction | The log scrubber turns any `grt_` run, in any letter case, into `grt_[REDACTED]`. Stored client text refuses or redacts `grt_` as it does `agp_` (ADR-120): correlation ID replaced (§1.2), `Idempotency-Key` refused (§5.2), `security_events.request_path` runs redacted (§9), names, `purpose`, `description` and `note` refused with `422` (§1.4). |
 
 **Never returned by any endpoint, to anyone:** the grant hash or its key ID; the raw grant
 token after the issuing response; any idempotency key or request hash; the worker's lease or

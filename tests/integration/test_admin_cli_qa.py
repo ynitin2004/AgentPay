@@ -33,7 +33,7 @@ from typing import Any
 import psycopg
 import pytest
 
-from agentpay.identity.human_tokens import check_human_identifier
+from agentpay.identity.human_tokens import InvalidHumanIdentifierError, check_human_identifier
 
 from .conftest import REPO_ROOT, PostgresInstance
 
@@ -512,12 +512,9 @@ def test_revoking_a_human_never_seen_records_nothing_and_sets_no_flag(
         "\U0001f600" * 255,  # astral, at the length limit in code points
         "s" * 255,
         "with space and " + chr(0xE9),
-        "line" + chr(0x2028) + "separator",
-        "para" + chr(0x2029) + "separator",
-        "interlinear" + chr(0xFFF9) + "anchor",
         "zero" + chr(0x200B) + "width",
     ],
-    ids=["astral-255", "ascii-255", "latin", "u2028", "u2029", "ufff9", "u200b"],
+    ids=["astral-255", "ascii-255", "latin", "u200b"],
 )
 def test_a_subject_the_use_case_accepts_is_stored(
     postgres: PostgresInstance, app: psycopg.Connection, subject_text: str
@@ -529,3 +526,11 @@ def test_a_subject_the_use_case_accepts_is_stored(
 
     _assert_exit(result, 0)
     assert len(_principal(app, unique)) == 1
+
+
+@pytest.mark.parametrize("character", [0x2028, 0x2029, 0xFFF9, 0xFFFA, 0xFFFB])
+def test_an_invisible_control_in_a_subject_is_refused_by_the_domain(character: int) -> None:
+    # ADR-120 / DATA_MODEL §19.15: the shared validator refuses these five as a defensive
+    # choice (M1-era code accepted them; the database still would).
+    with pytest.raises(InvalidHumanIdentifierError):
+        check_human_identifier("qa" + chr(character) + "subject", "subject")

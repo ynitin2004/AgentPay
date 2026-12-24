@@ -81,7 +81,8 @@ What is redacted, and where:
 
    a. an agent credential ``agp_<credential_id>_<secret>`` (docs/API_SPEC.md) keeps
       ``agp_<credential_id>_`` and loses the secret; any other ``agp_...`` token becomes
-      ``agp_[REDACTED]``;
+      ``agp_[REDACTED]``; a grant token or any other ``grt_...`` run, in any letter case,
+      becomes ``grt_[REDACTED]`` (ADR-120);
    b. ``Authorization`` / ``Proxy-Authorization`` followed by ``:`` or ``=`` keeps the header
       name and an auth scheme (``Bearer``, ``Basic``, ``Digest``, ...) and loses the credential;
    c. ``Bearer <token>`` anywhere (not directly after ``=``, so ``token_type=bearer`` stays)
@@ -153,6 +154,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from agentpay.domain.credential_marker import GRANT_PREFIX
 from agentpay.domain.secret import REDACTED, Secret
 from agentpay.observability.correlation import current_correlation_id
 
@@ -263,16 +265,18 @@ _AGENT_CREDENTIAL = re.compile(r"agp_(?P<rest>[A-Za-z0-9_-]++)(?!\[REDACTED\])",
 _AGENT_CREDENTIAL_PREFIX = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_"
 )
+# Rule 5a, ADR-120: a grant token embeds no identifier, so nothing after the prefix is kept.
+_GRANT_TOKEN = re.compile(r"grt_[A-Za-z0-9_-]++(?!\[REDACTED\])", re.IGNORECASE)
 # Rule 5b. The scheme is possessive so "Bearer" is never taken for the credential itself.
 _AUTHORIZATION_HEADER = re.compile(
     r"\b(?P<head>(?:proxy[-_ ])?authorization[ \t]*+[:=][ \t]*+"
     r"(?:(?:bearer|basic|digest|negotiate|ntlm|token|apikey)[ \t]++)?+)"
-    r"(?!agp_)[^\s,;\"']++",
+    r"(?!agp_|grt_)[^\s,;\"']++",
     re.IGNORECASE,
 )
 # Rule 5c: RFC 6750 / RFC 7235 token68 characters.
 _BEARER_TOKEN = re.compile(
-    r"(?<![=\w])(?P<head>bearer[ \t]++)(?!agp_)[A-Za-z0-9\-._~+/]++=*+", re.IGNORECASE
+    r"(?<![=\w])(?P<head>bearer[ \t]++)(?!agp_|grt_)[A-Za-z0-9\-._~+/]++=*+", re.IGNORECASE
 )
 _BASIC_CREDENTIAL = re.compile(
     r"(?<![=\w])(?P<head>basic[ \t]++)(?P<token>[A-Za-z0-9\-._~+/]++)(?P<pad>=*+)",
@@ -307,7 +311,8 @@ _REST_OF_LINE = re.compile(r"[^\r\n]++")
 _NON_SPACE_RUN = re.compile(r"\S*+")
 # What rules 5a-5c and earlier passes leave behind; a later pass does not redact it again.
 _ALREADY_REDACTED = re.compile(
-    r"(?:(?:bearer|basic|digest|negotiate|ntlm|token|apikey)[ \t]++(?:agp_[A-Za-z0-9_-]*+)?)?"
+    r"(?:(?:bearer|basic|digest|negotiate|ntlm|token|apikey)[ \t]++"
+    r"(?:(?:agp|grt)_[A-Za-z0-9_-]*+)?)?"
     r"\[REDACTED\](?![^\s,;\"'&#)\]}])",
     re.IGNORECASE,
 )
@@ -526,6 +531,7 @@ def _scrub_pairs(
 
 def _scrub(text: str) -> str:
     text = _AGENT_CREDENTIAL.sub(_scrub_agent_credential, text)
+    text = _GRANT_TOKEN.sub(GRANT_PREFIX + REDACTED, text)
     text = _AUTHORIZATION_HEADER.sub(lambda m: m["head"] + REDACTED, text)
     text = _BEARER_TOKEN.sub(lambda m: m["head"] + REDACTED, text)
     text = _BASIC_CREDENTIAL.sub(_scrub_basic_credential, text)

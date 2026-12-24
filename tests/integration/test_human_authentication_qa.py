@@ -312,8 +312,9 @@ def _database_accepts(app: psycopg.Connection, value: str) -> bool:
     return True
 
 
-_PYTHON_REFUSES = {"U+0085", "U+009F"}
-"""Unicode category Cc. The rest are not Cc, so the verifier lets them through."""
+_PYTHON_REFUSES = {"U+0085", "U+009F", "U+2028", "U+2029"}
+"""Unicode category Cc, plus U+2028/U+2029, which the shared validator refuses as a defensive
+choice (ADR-120, DATA_MODEL §19.15). The rest pass the verifier."""
 
 
 @pytest.mark.parametrize("name", list(_EDGE_CHARACTERS))

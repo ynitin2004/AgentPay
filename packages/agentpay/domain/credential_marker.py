@@ -1,19 +1,30 @@
-"""Whether stored caller text hides the agent credential prefix ``agp_`` (ADR-089, ADR-090).
+"""Whether caller text holds a secret prefix: the agent credential's ``agp_`` or the grant
+token's ``grt_`` (ADR-089, ADR-090, ADR-120; DATA_MODEL §19.15).
 
-Shared by tenant and agent names (``agentpay.identity.names``) and purchase ``purpose`` and
-``description`` (``agentpay.application.create_purchase_request``). The text is judged after
-removing every Unicode ``Default_Ignorable_Code_Point`` and then applying NFKC and case
-folding: those code points render as nothing, so a reader still sees the prefix in
-``ag`` + U+00AD + ``p_``, and a compatibility look-alike (full-width letters, U+FF3F) reads
-as the prefix too. Only the check sees the folded text; callers store their own NFC text
-unchanged. The database ``CHECK (... !~* 'agp_')`` is the simpler backstop.
+``contains_secret_prefix`` is for stored free text: tenant and agent names
+(``agentpay.identity.names``), purchase ``purpose`` and ``description``
+(``agentpay.application.create_purchase_request``) and approval notes
+(``agentpay.domain.approval``). The text is judged after removing every Unicode
+``Default_Ignorable_Code_Point`` and then applying NFKC and case folding: those code points
+render as nothing, so a reader still sees the prefix in ``ag`` + U+00AD + ``p_``, and a
+compatibility look-alike (full-width letters, U+FF3F) reads as the prefix too. Only the check
+sees the folded text; callers store their own NFC text unchanged. The database
+``CHECK (... !~* 'agp_' AND ... !~* 'grt_')`` is the simpler backstop.
+
+``contains_plain_secret_prefix`` is for values already limited to ASCII by their pattern
+(``Idempotency-Key``, correlation IDs, encoded request paths): a case-insensitive substring
+search, the rule the database's ``!~*`` applies, with nothing to fold.
 """
 
 from __future__ import annotations
 
 import unicodedata
+from typing import Final
 
-CREDENTIAL_PREFIX = "agp_"
+CREDENTIAL_PREFIX: Final = "agp_"
+GRANT_PREFIX: Final = "grt_"
+"""The grant token's prefix (API_SPEC §17.1)."""
+SECRET_PREFIXES: Final = (CREDENTIAL_PREFIX, GRANT_PREFIX)
 
 # Default_Ignorable_Code_Point, DerivedCoreProperties.txt of Unicode 15.0 (the version Python
 # 3.12's unicodedata ships). The standard library exposes no lookup for this property.
@@ -43,6 +54,12 @@ def is_default_ignorable(character: str) -> bool:
     return any(first <= code_point <= last for first, last in _DEFAULT_IGNORABLE_RANGES)
 
 
-def contains_credential_prefix(text: str) -> bool:
+def contains_secret_prefix(text: str) -> bool:
     visible = "".join(character for character in text if not is_default_ignorable(character))
-    return CREDENTIAL_PREFIX in unicodedata.normalize("NFKC", visible).casefold()
+    folded = unicodedata.normalize("NFKC", visible).casefold()
+    return any(prefix in folded for prefix in SECRET_PREFIXES)
+
+
+def contains_plain_secret_prefix(text: str) -> bool:
+    lowered = text.lower()
+    return any(prefix in lowered for prefix in SECRET_PREFIXES)
