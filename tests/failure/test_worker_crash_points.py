@@ -367,6 +367,70 @@ def test_a_slow_worker_whose_lease_expired_writes_nothing(
     assert _row(world, execution_id)["attempt_count"] == settled_state[0]["attempt_count"]
 
 
+def _stalled_tick(worker: Worker, errors: list[BaseException]) -> threading.Thread:
+    def run() -> None:
+        try:
+            worker.tick()
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_a_stale_answer_while_a_newer_dispatch_holds_the_lease_writes_nothing(
+    world: World, workers: MakeWorker, simulator: Simulator
+) -> None:
+    """W7, F-20 with the row still ``PENDING``: worker A stalls before its call; its lease
+    expires and worker B leases the row (attempt 2) and stalls too. A's call then succeeds,
+    but its TX-B is fenced on ``attempt_count = 1`` and must write nothing while B owns the
+    row; B then settles once. (Pass B, written for the mutation check: the request-status
+    early return in TX-B hides a missing fence once the row is settled, so only a stale
+    answer that lands while the row is still ``PENDING`` and leased tests the fence.)"""
+    grant, execution_id = _claimed(world)
+    gates = {name: (threading.Event(), threading.Event()) for name in ("a", "b")}
+
+    def stall(name: str) -> Callable[[], None]:
+        def wait() -> None:
+            entered, release = gates[name]
+            entered.set()
+            assert release.wait(timeout=60), f"the test never released worker {name}"
+
+        return wait
+
+    slow_a = workers(execution_id=execution_id, before=stall("a"))
+    slow_b = workers(execution_id=execution_id, before=stall("b"))
+    errors: list[BaseException] = []
+    threads: list[threading.Thread] = []
+    try:
+        threads.append(_stalled_tick(slow_a, errors))
+        assert gates["a"][0].wait(timeout=30), "worker A never reached the simulator call"
+        _expire_lease(world, execution_id)
+        threads.append(_stalled_tick(slow_b, errors))
+        assert gates["b"][0].wait(timeout=30), "worker B never reached the simulator call"
+        _assert_leased_untouched(world, grant, execution_id, attempts=2)
+        leased_by_b = _row(world, execution_id)
+
+        gates["a"][1].set()
+        threads[0].join(timeout=60)
+        assert not threads[0].is_alive()
+        stored = simulator.record(execution_id)
+        assert stored is not None and stored["effect_count"] == 1  # A's call did run
+        assert _row(world, execution_id) == leased_by_b  # ...and A wrote nothing
+        _assert_leased_untouched(world, grant, execution_id, attempts=2)
+        assert world.audit("execution.succeeded", grant.request_id) == []
+    finally:
+        for _entered, release in gates.values():
+            release.set()
+        for thread in threads:
+            thread.join(timeout=60)
+    assert errors == [], errors
+    record = _assert_succeeded_once(world, simulator, grant, execution_id)
+    assert record["request_count"] == 2
+    assert _row(world, execution_id)["attempt_count"] == 2
+
+
 # ---- W6, W8: lost answers and death on the last attempt --------------------------------------
 
 
@@ -395,11 +459,17 @@ def test_crash_before_retry_is_scheduled(
 
 
 def test_a_lost_unavailable_answer_makes_the_bound_reconcile_not_release(
-    world: World, workers: MakeWorker, simulator: Simulator
+    world: World, workers: MakeWorker, simulator: Simulator, caplog: pytest.LogCaptureFixture
 ) -> None:
     """W6 at the bound: every answer the simulator gave was a definitive ``503``, but one was
     lost with a dead worker, so the worker cannot prove nothing ran: ``RECONCILIATION_REQUIRED``,
-    hold kept (sticky ``outcome_uncertain``, EX-4)."""
+    hold kept (sticky ``outcome_uncertain``, EX-4).
+
+    The worker itself must reach that decision on the second answer (``attempt_count`` 2,
+    ``TEMPORARILY_UNAVAILABLE``, no failed settlement): a dispatcher that ignored the stored
+    flag would try ``FAILED MERCHANT_UNAVAILABLE``, be refused by the database ``CHECK`` and
+    only reach reconciliation later through the finalize scan (pass B mutation (c))."""
+    caplog.set_level(logging.INFO)
     grant, execution_id = _claimed(world)
     simulator.set_scenario(world.merchant, "TRANSIENT")
     doomed = workers(execution_id=execution_id, after=die_after, max_attempts=2)
@@ -407,8 +477,10 @@ def test_a_lost_unavailable_answer_makes_the_bound_reconcile_not_release(
         doomed.tick()
     restarted = workers(max_attempts=2)
     _expire_lease(world, execution_id)
-    tick_until(restarted, world, execution_id, settled)
-    _assert_held_for_reconciliation(world, simulator, grant, execution_id)
+    tick_until(restarted, world, execution_id, settled, follow_schedule=False)
+    row = _assert_held_for_reconciliation(world, simulator, grant, execution_id)
+    assert (row["attempt_count"], row["last_error_code"]) == (2, "TEMPORARILY_UNAVAILABLE")
+    assert _errors(caplog, "execution.settle_failed") == []
 
 
 def test_crash_on_the_last_attempt_needs_reconciliation(
@@ -484,6 +556,25 @@ def test_timeouts_to_the_bound_hold_the_budget_although_the_effect_happened(
 # ---- simulator refuses the worker (ADR-135 (1); user decision 2026-12-24) --------------------
 
 
+@contextlib.contextmanager
+def _simulator_token_rotated(simulator: Simulator) -> Iterator[str]:
+    """Restart the simulator with a different service token (an operator rotated it on the
+    simulator side only) and restore the original afterwards. A worker that passed its
+    startup probe before the rotation keeps dispatching and now gets ``401`` per call, the
+    only way a running worker meets ADR-135 (1) for a wrong token: the startup probe
+    (coordinator decision 2026-12-24) stops a worker that starts with a wrong token before it
+    dispatches anything."""
+    original = simulator.environment["SIMULATOR_SERVICE_TOKEN"]
+    rotated = "rot-" + secrets.token_urlsafe(36)
+    simulator.environment["SIMULATOR_SERVICE_TOKEN"] = rotated
+    simulator.restart()
+    try:
+        yield rotated
+    finally:
+        simulator.environment["SIMULATOR_SERVICE_TOKEN"] = original
+        simulator.restart()
+
+
 @pytest.mark.parametrize("credential", ["wrong-service-token", "admin-token"])
 def test_auth_rejected_answers_keep_the_hold_and_reconcile_at_the_bound(
     world: World,
@@ -494,23 +585,63 @@ def test_auth_rejected_answers_keep_the_hold_and_reconcile_at_the_bound(
 ) -> None:
     """``401`` (wrong token) and ``403`` (a valid token on the wrong route) prove nothing about
     the effect: retried, hold kept, ``RECONCILIATION_REQUIRED`` at the bound, ``AUTH_REJECTED``,
-    one ERROR log per answer, and never a token in a log line."""
+    one ERROR log per answer, and never a token in a log line.
+
+    Pass B setup change (the assertions are unchanged): the ``401`` case uses a worker that
+    passed the startup probe and then meets a rotated simulator token; the ``403`` case passes
+    the probe as is (the admin token may read ``GET /v1/executions/{id}``)."""
     caplog.set_level(logging.INFO)
-    if credential == "admin-token":
-        token = simulator.admin_token
-    else:
-        token = "wrong-" + secrets.token_urlsafe(36)
     grant, execution_id = _claimed(world)
-    worker = workers(token=token, max_attempts=2)
-    tick_until(worker, world, execution_id, settled)
+    secrets_in_play = {simulator.service_token, simulator.admin_token}
+    with contextlib.ExitStack() as stack:
+        if credential == "admin-token":
+            worker = workers(token=simulator.admin_token, max_attempts=2)
+        else:
+            # The worker keeps sending simulator.service_token, which the simulator now
+            # refuses with 401.
+            worker = workers(max_attempts=2)
+            assert worker.dispatcher.simulator_ready()
+            secrets_in_play.add(stack.enter_context(_simulator_token_rotated(simulator)))
+        caplog.clear()
+        tick_until(worker, world, execution_id, settled)
 
     row = _assert_held_for_reconciliation(world, simulator, grant, execution_id)
     assert (row["attempt_count"], row["last_error_code"]) == (2, "AUTH_REJECTED")
     assert simulator.record(execution_id) is None
     assert len(_errors(caplog, "execution.simulator_auth_rejected")) == 2
     logged = "\n".join(r.getMessage() + repr(r.__dict__) for r in caplog.records)
+    for secret in secrets_in_play:
+        assert secret not in logged
+
+
+def test_a_worker_started_with_a_refused_token_dispatches_nothing(
+    world: World, workers: MakeWorker, simulator: Simulator, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Startup probe (coordinator decision 2026-12-24, beside ADR-135): a worker whose service
+    token the simulator refuses never claims a row, so a misconfigured deploy cannot drive
+    executions to ``RECONCILIATION_REQUIRED``. It keeps probing (an ERROR each time), never
+    logs a token, and a correctly configured worker then settles the row once."""
+    caplog.set_level(logging.INFO)
+    grant, execution_id = _claimed(world)
+    token = "wrong-" + secrets.token_urlsafe(36)
+    refused = workers(token=token)
+    for _ in range(3):
+        refused.tick()
+        world.clock.advance(seconds=60)
+    row = _row(world, execution_id)
+    assert (row["status"], row["attempt_count"], row["lease_expires_at"]) == ("PENDING", 0, None)
+    assert row["last_error_code"] is None and row["outcome_uncertain"] is False
+    assert simulator.record(execution_id) is None
+    assert world.hold(grant.request_id)["status"] == "HELD"
+    assert len(_errors(caplog, "execution.simulator_probe_auth_rejected")) == 3
+    logged = "\n".join(r.getMessage() + repr(r.__dict__) for r in caplog.records)
     for secret in {token, simulator.service_token, simulator.admin_token}:
         assert secret not in logged
+
+    row = tick_until(workers(), world, execution_id, settled)
+    assert row["attempt_count"] == 1
+    record = _assert_succeeded_once(world, simulator, grant, execution_id)
+    assert record["request_count"] == 1
 
 
 # ---- certain non-delivery (ADR-135 (2); user decision 2026-12-24) ----------------------------
@@ -547,20 +678,26 @@ def test_one_ambiguous_answer_then_refusals_still_reconciles(
     world: World, workers: MakeWorker, simulator: Simulator
 ) -> None:
     """``outcome_uncertain`` is sticky: a single ``401`` before refused connections means the
-    worker cannot prove nothing ran."""
+    worker cannot prove nothing ran. (Pass B setup: the ``401`` comes from a rotated simulator
+    token after the worker's startup probe passed; see ``_simulator_token_rotated``.)"""
     grant, execution_id = _claimed(world)
-    rejected = workers(token="wrong-" + secrets.token_urlsafe(36), max_attempts=3)
+    rejected = workers(max_attempts=3)
+    assert rejected.dispatcher.simulator_ready()
     refused = workers(base_url=f"http://127.0.0.1:{free_port()}", max_attempts=3)
-    tick_until(rejected, world, execution_id, lambda r: r["attempt_count"] >= 1)
+    with _simulator_token_rotated(simulator):
+        tick_until(rejected, world, execution_id, lambda r: r["attempt_count"] >= 1)
+    assert _row(world, execution_id)["last_error_code"] == "AUTH_REJECTED"
     tick_until(refused, world, execution_id, settled)
     _assert_held_for_reconciliation(world, simulator, grant, execution_id)
 
 
 def test_refusals_with_a_death_in_between_reconcile(
-    world: World, workers: MakeWorker, simulator: Simulator
+    world: World, workers: MakeWorker, simulator: Simulator, caplog: pytest.LogCaptureFixture
 ) -> None:
     """F-94 last sentence: an expired lease marks the outcome uncertain, so refusals that would
-    otherwise have released end ``RECONCILIATION_REQUIRED``."""
+    otherwise have released end ``RECONCILIATION_REQUIRED``, decided by the dispatch of the
+    third refused call itself (no failed settlement, no finalize-scan rescue)."""
+    caplog.set_level(logging.INFO)
     grant, execution_id = _claimed(world)
     closed = f"http://127.0.0.1:{free_port()}"
     refused = workers(base_url=closed, max_attempts=3)
@@ -570,8 +707,12 @@ def test_refusals_with_a_death_in_between_reconcile(
     with pytest.raises(WorkerDied):
         doomed.tick()
     _expire_lease(world, execution_id)
-    tick_until(refused, world, execution_id, settled)
-    _assert_held_for_reconciliation(world, simulator, grant, execution_id)
+    # No clock movement from here: a failed settlement would leave the row leased (the
+    # finalize scan could only take it after the lease), so only the dispatch can settle it.
+    tick_until(refused, world, execution_id, settled, follow_schedule=False)
+    row = _assert_held_for_reconciliation(world, simulator, grant, execution_id)
+    assert (row["attempt_count"], row["last_error_code"]) == (3, "CONNECT_FAILED")
+    assert _errors(caplog, "execution.settle_failed") == []
 
 
 def test_the_retry_schedule_survives_a_worker_restart(
