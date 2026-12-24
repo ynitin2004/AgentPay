@@ -245,3 +245,52 @@ names are intended, not evidence; the task in brackets writes the test.
 | F-114 | Downgrade of the M6 revision with an unpublished event or a resolved execution; upgrade → downgrade → upgrade on a clean database | Migration | M6 rows | Refuses, nothing changed, while either exists; otherwise clean and the M5 function body restored byte-identical | Downgrade refusal (ADR-147) | OB-2, data integrity | M6 | planned: `tests/integration/test_m6_migration.py` [M6-02a] |
 | F-115 | Fresh volume: `make up` starts the stack before any migration has run; or the migration fails | Compose | Empty database | `migrate` completes first; `api`, `worker`, `execution-worker`, `outbox-publisher` start only after it succeeds; a failed migration leaves them not started and `make up` exits non-zero; no `42P01` in worker logs | `depends_on: service_completed_successfully` (ADR-148) | — (operability) | M6 | planned: recorded command in `docs/reports/M6.md` (`docker compose down -v && make up`, then `docker compose logs worker execution-worker outbox-publisher` grep for `42P01`: no lines) [M6-00a] |
 | F-116 | Recovery drill: API, publisher, execution worker, Redpanda and Redis each killed mid-load and restarted | Whole stack | Live purchases in every state | After restart and settle: `scripts/reconcile.py` exits 0 ((a)–(e), (f), (g) empty); every simulator `effect_count ≤ 1`; every outbox row published | Leases, outbox, inbox, poll, janitor | INV-1 to INV-9 | M6 | planned: `tests/failure/test_recovery_drill.py` and the drill log in `docs/reports/M6.md` [M6-09] |
+
+### 9.1 M6-08 QA status (2026-12-24, `m6/qa` at 6853a71 plus the two uncommitted QA files)
+
+Every test listed here was read for whether it can fail, and run over real PostgreSQL,
+Redpanda and Redis in this session. "Passing" means it passed in the tier runs recorded in
+`docs/TESTING.md` (M6-08). QA files: `tests/failure/test_m6_failure_qa.py` (QA-F) and
+`tests/failure/test_m6_event_dispatch_qa.py` (QA-E).
+
+| Row | Status | Covering tests (developer, then QA) |
+| --- | --- | --- |
+| F-02 | passing | `test_redis_unavailable.py` (approve, register, issue refused; the rest allowed; paused Redis); QA-F `test_redis_down_refuses_every_other_authority_grant_route_and_correctness_holds` (execute, create tenant, `PUT` policy, `PATCH` agent refused with nothing changed; one WARNING; a purchase still reserves; (a)–(e) empty) |
+| F-03 | passing | QA-F `test_purchases_continue_while_the_broker_is_paused_and_the_backlog_drains` (Redpanda container paused under the same long-lived publisher; API over its own database keeps creating and approving; rows `DELIVERY_TIMEOUT`/`BROKER_UNAVAILABLE`, gauges rise; after unpause the same publisher drains every row, per-aggregate order kept; (a)–(e), (g) empty). Developer `test_outbox_publisher.py::test_broker_unreachable_...` covers a second publisher pointed at a closed port |
+| F-04 | passing | `test_publisher_crash_points.py::test_crash_after_ack_before_mark_republishes_and_the_consumer_dedupes` (dedupe by a direct inbox insert); the consumer-side dedupe is F-05 |
+| F-05 | passing | `test_consumer_crash_points.py::test_crash_after_db_commit_before_offset_commit_is_a_duplicate` |
+| F-15 | passing | QA-F `test_a_restarted_publisher_drains_every_row_once_and_never_republishes` (`run_publisher` after a restart: never-claimed, leased-by-a-dead-publisher and rescheduled rows each published once, the already-published row never again, nothing claimable afterwards) |
+| F-19 | passing | M5 part: `test_worker_crash_points.py::test_a_slow_worker_whose_lease_expired_writes_nothing`, `test_execution_worker.py::test_a_settled_execution_is_never_redispatched`. M6 part: `test_execution_event_crash_points.py::test_event_after_settlement_claims_nothing`; QA-E `test_a_late_or_duplicate_event_claims_nothing` (worker process; second distinct event after settlement) |
+| F-23 | passing | `test_consumer_crash_points.py::test_crash_before_db_commit_processes_on_redelivery` |
+| F-24 | passing | `test_dlq_replay_idempotent.py::test_dead_lettered_then_replayed_twice_applies_once`; the "still progresses through the poll" clause by F-108's tests |
+| F-97 | passing | `test_outbox_writes_m2_m4.py`, `test_outbox_writes_m5.py`, `test_purchase_db_lost_mid_transaction.py::test_lost_connection_after_the_outbox_insert_...`; the `CHECK`-refused insert only at schema level (`test_m6_schema.py::test_an_outbox_check_rejects_a_violating_insert`), not inside a use case |
+| F-98 | passing | `test_publisher_crash_points.py::test_crash_after_claim_publishes_after_the_lease` |
+| F-99 | passing | `test_publish_outbox.py::test_partial_batch_marks_only_acked_rows` (unit), `test_outbox_publisher.py::test_a_message_the_broker_refuses_...`, `::test_unknown_topic_times_out_and_is_retried` |
+| F-100 | passing | `test_publisher_races.py` (both tests) |
+| F-101 | passing | `test_delivery_retention.py`, `test_m6_schema.py` trigger cases |
+| F-102 | passing | `test_m6_schema.py::test_the_outbox_trigger`, `::..._binds_the_table_owner_too` |
+| F-103 | passing | `test_consumer_base.py::test_poison_messages_go_to_the_dlq_and_unknown_types_are_ignored` |
+| F-104 | passing | `test_consumer_base.py::test_exhausted_retries_dead_letter_after_the_dlq_ack` |
+| F-105 | passing | `test_replay_dlq.py` |
+| F-106 | passing | `test_execution_event_crash_points.py::test_crash_after_event_claim_recovers_by_lease`; QA-E `test_crash_after_event_claim_recovers_by_lease` (worker process killed while its call is held short of the simulator; restart re-dispatches after the lease with `outcome_uncertain`; one inbox row, one effect) |
+| F-107 | passing | `test_execution_events.py::test_a_late_or_duplicate_event_claims_nothing`, `::test_an_event_for_a_leased_or_unknown_execution_claims_nothing`; QA-E `test_a_late_or_duplicate_event_claims_nothing` |
+| F-108 | passing | `test_execution_events.py::test_dispatch_continues_with_the_broker_down`, `::..._at_start`; QA-E `test_dispatch_continues_with_the_broker_unreachable_at_start`, `::test_dispatch_continues_when_the_broker_pauses_mid_run` |
+| F-109 | passing | `tests/security/test_rate_limit.py`, `test_rate_limits.py` |
+| F-110 | passing | `tests/unit/test_api_startup.py::test_hosted_requires_the_redis_rate_limiter` and neighbours |
+| F-111 | passing | `test_resolve_execution.py` |
+| F-112 | passing | `test_resolve_execution_races.py`; QA-F `test_the_resolution_update_matches_only_a_reconciliation_required_row` (the SQL fence itself, which no developer test reaches) |
+| F-113 | passing | `test_m6_schema.py::test_the_reconciliation_exit` (and owner variant) |
+| F-114 | passing | `test_m6_migration.py` |
+| F-115 | not run by QA | Compose scenario (M6-00a recorded command); not a pytest row |
+| F-116 | not yet | M6-09 recovery drill |
+
+Mutation checks (each restored with `git checkout -- packages apps`, `git diff HEAD --stat --
+packages apps` empty afterwards):
+
+| Mutation | Tests that fail |
+| --- | --- |
+| P1 claim without `published_at IS NULL` | only QA-F F-03 and F-15 tests (all 11 developer publisher tests pass) |
+| Inbox insert without `ON CONFLICT DO NOTHING` | `test_consumer_crash_points` (F-05), `test_dlq_replay_idempotent`, `test_consumer_base::test_a_duplicate_event_has_one_effect`, `test_replay_dlq::test_replay_applies_once_...` |
+| Offset committed before the inbox transaction | `test_consumer_crash_points` (both), `test_consumer_base::test_exhausted_retries_dead_letter_after_the_dlq_ack` |
+| `resolve_reconciliation` without `status = 'RECONCILIATION_REQUIRED'` | only QA-F fence test (both cases); the 78 developer resolve tests (unit, integration, concurrency) pass |
+| Event-path claim by ID without `status = 'PENDING'` (extra) | QA-E `test_a_late_or_duplicate_event_claims_nothing` |

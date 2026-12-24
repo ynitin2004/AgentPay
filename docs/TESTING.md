@@ -151,6 +151,19 @@ small (`--smp 1 --memory 512M --overprovisioned`, 1 GiB container limit) with br
 off; each test module wraps it in its own module-scoped fixture so it meets a broker with no
 topics (`test_broker_producer.py`). Redis joins with rate limits (M6-06).
 
+M6-08 failure-injection QA (2026-12-24, `m6/qa` at 6853a71 plus the two QA files):
+`tests/failure/test_m6_failure_qa.py` (F-02 remaining routes, F-03 broker paused under a
+long-lived publisher, F-15 publisher restart, the resolution SQL fence) and
+`tests/failure/test_m6_event_dispatch_qa.py` (F-19 M6 part, F-106, F-107, F-108 against the
+real `python -m apps.worker execution` process). A broker outage is a `docker pause` of the
+Redpanda container: the host port is kept, so the same producer must recover, which a
+`docker stop`/`start` (new port, stale advertised address) would not test. Row statuses and
+the mutation results are in `docs/FAILURE_MATRIX.md` §9.1. Runs through the shared Docker-slot
+helper: `uv run pytest tests/integration tests/security -q -p no:cacheprovider` → 3906 passed,
+7 xfailed, 854 s; `uv run pytest tests/concurrency -q -p no:cacheprovider` → 77 passed, 149 s;
+`uv run pytest tests/failure -q -p no:cacheprovider` → 65 passed, 220 s;
+`uv run pytest tests/unit -q -p no:cacheprovider` → 6012 passed, 45 s.
+
 When the role tests were written (M0-12) they were run once against a deliberately broken
 database (bootstrap without the PUBLIC revoke; `agentpay_app` given CREATE on the schema,
 CREATEDB, and TRUNCATE by default privilege) and failed as expected.
