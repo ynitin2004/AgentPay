@@ -77,7 +77,7 @@ def topic_check(settings: Settings) -> Callable[[], bool]:
             # The message holds topic names, partition counts and librdkafka code names only.
             logger.warning("publisher.topics_unavailable", extra={"reason": str(error)})
             return False
-        logger.info("publisher.topics_ready", extra={"created": [t.value for t in created]})
+        logger.info("publisher.topics_ready", extra={"topics_created": [t.value for t in created]})
         return True
 
     return prepare
