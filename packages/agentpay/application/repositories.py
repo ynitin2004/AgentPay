@@ -22,6 +22,8 @@ from typing import Protocol
 from agentpay.application.purchase_views import PurchaseRequestView
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
+from agentpay.domain.execution import AttemptErrorCode, ExecutionStatus, FailureCode
+from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
@@ -531,6 +533,20 @@ class PurchaseRequestRepository(Protocol):
         changed. ``to_status`` is ``APPROVED`` or ``DENIED``."""
         ...
 
+    # M5-06 (execution worker, DATA_MODEL §19.10 TX-B step 4).
+    def settle_execution(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        to_status: PurchaseStatus,
+        now: datetime,
+    ) -> bool:
+        """``UPDATE ... SET status = to_status, updated_at = GREATEST(updated_at, now) WHERE
+        tenant_id AND id AND status = 'EXECUTING'``; ``True`` if one row changed. ``to_status``
+        is ``SUCCEEDED`` or ``FAILED``."""
+        ...
+
 
 class IdempotencyRecordRepository(Protocol):
     """``idempotency_records`` claim-first protocol (DATA_MODEL §16.8 steps 3, 3a, 8)."""
@@ -770,4 +786,130 @@ class SecurityEventRepository(Protocol):
     def add(self, record: SecurityEventRecord) -> None:
         """Insert. The table has no foreign key, so this takes no lock on any other row and
         cannot change the identity lock order of the transaction it runs in (ADR-063)."""
+        ...
+
+
+# --- M5-06: execution worker (DATA_MODEL §19.10). Grouped so the M5 chain merges additively. ---
+
+
+@dataclass(frozen=True, slots=True)
+class LockedGrant:
+    """The grant columns TX-B reads under the grant row lock (§19.10 step 2)."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    status: GrantStatus
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchedExecution:
+    """An execution leased by TX-A: the row after the claim (§19.10). ``attempt_count`` is the
+    fence every later write of this dispatch carries."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    merchant_id: str
+    amount_minor: int
+    currency: str
+    attempt_count: int
+    outcome_uncertain: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ExhaustedExecution:
+    """A due ``PENDING`` execution at or past the dispatch bound (the finalize scan, §19.10).
+    ``leased`` is whether its last dispatch's lease was still set (the worker died in flight)."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    purchase_request_id: uuid.UUID
+    attempt_count: int
+    outcome_uncertain: bool
+    leased: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SettledExecution:
+    """What TX-B step 3 wrote (``RETURNING``), for the audit row."""
+
+    id: uuid.UUID
+    grant_id: uuid.UUID
+    status: ExecutionStatus
+    attempt_count: int
+    last_error_code: AttemptErrorCode | None
+
+
+class AuthorizationGrantRepository(Protocol):
+    """``authorization_grants`` (DATA_MODEL §19.3). Never ``DELETE``."""
+
+    def lock_for_purchase(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> LockedGrant | None:
+        """``SELECT ... FOR UPDATE`` the purchase's grant (position 7 of the lock order,
+        §19.17); ``None`` when it has none."""
+        ...
+
+    def consume(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, now: datetime) -> bool:
+        """``CLAIMED -> CONSUMED``, ``closed_at = now``, ``updated_at = GREATEST(updated_at,
+        now)``, conditional on ``status = 'CLAIMED'``; ``True`` if one row changed."""
+        ...
+
+
+class ExecutionAttemptRepository(Protocol):
+    """``execution_attempts`` (DATA_MODEL §19.3, §19.10). Every write is fenced on ``status =
+    'PENDING' AND attempt_count = :n`` (ADR-051); a write that matches nothing is not an error."""
+
+    def exhausted(
+        self, now: datetime, *, max_attempts: int, limit: int
+    ) -> list[ExhaustedExecution]:
+        """The finalize scan: ``PENDING``, ``next_attempt_at <= now``, ``attempt_count >=
+        max_attempts``, all tenants, in ``(next_attempt_at, id)`` order. No lock."""
+        ...
+
+    def claim_due(
+        self, now: datetime, *, lease_seconds: int, max_attempts: int
+    ) -> DispatchedExecution | None:
+        """TX-A's one statement: lease the first due row below the bound (``FOR UPDATE SKIP
+        LOCKED``), ``attempt_count + 1``; a re-dispatch after an expired lease sets
+        ``outcome_uncertain`` and ``LEASE_EXPIRED``. ``None`` when nothing is due."""
+        ...
+
+    def schedule_retry(
+        self,
+        tenant_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        *,
+        attempt_count: int,
+        now: datetime,
+        delay_seconds: float,
+        error_code: AttemptErrorCode,
+        outcome_uncertain: bool,
+    ) -> bool:
+        """TX-R's one statement (fenced, ``lease_expires_at IS NOT NULL``): clear the lease,
+        ``next_attempt_at = now + delay``, ``outcome_uncertain = outcome_uncertain OR :flag``
+        (never cleared); ``True`` if one row changed."""
+        ...
+
+    def settle(
+        self,
+        tenant_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        *,
+        attempt_count: int,
+        now: datetime,
+        to_status: ExecutionStatus,
+        failure_code: FailureCode | None,
+        simulator_reference: str | None,
+        result_recorded_at: datetime | None,
+        error_code: AttemptErrorCode | None,
+        outcome_uncertain: bool,
+        finalize_leased: bool | None,
+    ) -> SettledExecution | None:
+        """TX-B step 3. Fenced. ``finalize_leased`` ``None`` (after a dispatch): also
+        ``lease_expires_at IS NOT NULL``. From the finalize scan: also ``next_attempt_at <= now``
+        and the lease still set exactly when ``finalize_leased`` (the state the decision was made
+        on). ``error_code`` ``None`` keeps the stored one; ``outcome_uncertain`` is OR'd in.
+        ``None`` when no row matched (stale worker or already settled)."""
         ...

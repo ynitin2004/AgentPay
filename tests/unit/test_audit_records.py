@@ -63,6 +63,10 @@ def test_catalogue_matches_data_model() -> None:
         "approval.revalidation_denied",
         "approval.denied",
         "approval.idempotency_conflict",
+        # M5-06 (DATA_MODEL §19.16): the execution worker's settlement actions.
+        "execution.succeeded",
+        "execution.failed",
+        "execution.reconciliation_required",
     }
     # DATA_MODEL §18.11: never the note, a key or a request hash.
     approve_keys = {

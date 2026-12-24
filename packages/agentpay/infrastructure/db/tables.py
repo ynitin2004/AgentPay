@@ -1017,3 +1017,53 @@ sa.Index(
     spending_reservations.c.budget_period,
     spending_reservations.c.status,
 )
+
+# --- TEMPORARY M5-06 STAND-IN: columns only, so the worker's repositories can build queries.
+# M5-03 owns the real definitions (DATA_MODEL §19.3: constraints, indexes, names); at the merge
+# its version replaces this block whole. ---
+authorization_grants = sa.Table(
+    "authorization_grants",
+    metadata,
+    _uuid("id"),
+    _uuid("tenant_id"),
+    _uuid("agent_id"),
+    _uuid("purchase_request_id"),
+    _text("merchant_id"),
+    sa.Column("amount_minor", sa.BigInteger(), nullable=False),
+    sa.Column("currency", sa.CHAR(3), nullable=False),
+    sa.Column("grant_hash", sa.LargeBinary(), nullable=False),
+    _text("hash_key_id"),
+    _text("status"),
+    _timestamp("expires_at"),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+    _timestamp("claimed_at", nullable=True),
+    _timestamp("closed_at", nullable=True),
+    sa.PrimaryKeyConstraint("id", name="authorization_grants_pkey"),
+)
+
+execution_attempts = sa.Table(
+    "execution_attempts",
+    metadata,
+    _uuid("id"),
+    _uuid("tenant_id"),
+    _uuid("agent_id"),
+    _uuid("purchase_request_id"),
+    _uuid("grant_id"),
+    _text("merchant_id"),
+    sa.Column("amount_minor", sa.BigInteger(), nullable=False),
+    sa.Column("currency", sa.CHAR(3), nullable=False),
+    _text("status"),
+    sa.Column("attempt_count", sa.SmallInteger(), nullable=False),
+    _timestamp("next_attempt_at"),
+    _timestamp("lease_expires_at", nullable=True),
+    sa.Column("outcome_uncertain", sa.Boolean(), nullable=False),
+    _text("last_error_code", nullable=True),
+    _text("failure_code", nullable=True),
+    _text("simulator_reference", nullable=True),
+    _timestamp("result_recorded_at", nullable=True),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+    _timestamp("completed_at", nullable=True),
+    sa.PrimaryKeyConstraint("id", name="execution_attempts_pkey"),
+)

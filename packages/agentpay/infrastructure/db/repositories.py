@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 import sqlalchemy as sa
@@ -42,14 +42,18 @@ from agentpay.application.repositories import (
     ApprovalRow,
     BudgetBucketRow,
     CredentialRow,
+    DispatchedExecution,
+    ExhaustedExecution,
     HumanAuthorityRow,
     HumanIdempotencyRecordRow,
     HumanPrincipalRow,
     IdempotencyRecordRow,
+    LockedGrant,
     LockedPurchaseRequest,
     PolicyLimitRow,
     PolicyVersionRow,
     PurchaseRequestRow,
+    SettledExecution,
     SpendingPolicyRow,
     SpendingReservationRow,
     TenantMembershipRow,
@@ -57,6 +61,8 @@ from agentpay.application.repositories import (
 )
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
+from agentpay.domain.execution import AttemptErrorCode, ExecutionStatus, FailureCode
+from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.identity.agents import AgentStatus
@@ -73,7 +79,9 @@ from agentpay.infrastructure.db.tables import (
     agents,
     approvals,
     audit_events,
+    authorization_grants,
     budget_buckets,
+    execution_attempts,
     human_principals,
     idempotency_records,
     policy_limits,
@@ -1104,6 +1112,31 @@ class SqlPurchaseRequestRepository:
         )
         return result.rowcount == 1
 
+    # M5-06 (execution worker TX-B step 4, DATA_MODEL §19.10).
+    def settle_execution(
+        self,
+        tenant_id: uuid.UUID,
+        request_id: uuid.UUID,
+        *,
+        to_status: PurchaseStatus,
+        now: datetime,
+    ) -> bool:
+        if to_status not in (PurchaseStatus.SUCCEEDED, PurchaseStatus.FAILED):
+            raise ValueError("an execution settles SUCCEEDED or FAILED")
+        result = self._connection.execute(
+            sa.update(purchase_requests)
+            .where(
+                _pr.tenant_id == tenant_id,
+                _pr.id == request_id,
+                _pr.status == PurchaseStatus.EXECUTING.value,
+            )
+            .values(
+                status=to_status.value,
+                updated_at=sa.func.greatest(_pr.updated_at, sa.literal(now, _pr.updated_at.type)),
+            )
+        )
+        return result.rowcount == 1
+
 
 def _select_purchase_views(tenant_id: uuid.UUID) -> sa.Select[Any]:
     """Every representation column and the judged version's number; never ``policy_snapshot``
@@ -1715,4 +1748,237 @@ class SqlSecurityEventRepository:
                 client_address=record.client_address,
                 correlation_id=record.correlation_id,
             )
+        )
+
+
+# --- M5-06: execution worker (DATA_MODEL §19.10). Grouped so the M5 chain merges additively. ---
+
+_ag = authorization_grants.c
+_ea = execution_attempts.c
+
+
+class SqlAuthorizationGrantRepository:
+    """Implements ``agentpay.application.repositories.AuthorizationGrantRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def lock_for_purchase(
+        self, tenant_id: uuid.UUID, purchase_request_id: uuid.UUID
+    ) -> LockedGrant | None:
+        row = self._connection.execute(
+            sa.select(_ag.id, _ag.tenant_id, _ag.purchase_request_id, _ag.status)
+            .where(_ag.tenant_id == tenant_id, _ag.purchase_request_id == purchase_request_id)
+            .with_for_update()
+        ).one_or_none()
+        if row is None:
+            return None
+        return LockedGrant(
+            id=row.id,
+            tenant_id=row.tenant_id,
+            purchase_request_id=row.purchase_request_id,
+            status=GrantStatus(row.status),
+        )
+
+    def consume(self, tenant_id: uuid.UUID, grant_id: uuid.UUID, now: datetime) -> bool:
+        result = self._connection.execute(
+            sa.update(authorization_grants)
+            .where(
+                _ag.tenant_id == tenant_id,
+                _ag.id == grant_id,
+                _ag.status == GrantStatus.CLAIMED.value,
+            )
+            .values(
+                status=GrantStatus.CONSUMED.value,
+                closed_at=now,
+                updated_at=sa.func.greatest(_ag.updated_at, sa.literal(now, _ag.updated_at.type)),
+            )
+        )
+        return result.rowcount == 1
+
+
+# TX-A (§19.10) as one statement. SET expressions read the old row, so a re-dispatch after an
+# expired lease is recognised here; this predicate is ADR-051's janitor sweep (ADR-125). The
+# outer status test repeats the inner one so the UPDATE can never touch a settled row.
+_CLAIM_DUE = sa.text(
+    """
+UPDATE agentpay.execution_attempts e
+   SET attempt_count     = e.attempt_count + 1,
+       lease_expires_at  = :lease_until,
+       next_attempt_at   = :lease_until,
+       outcome_uncertain = e.outcome_uncertain OR e.lease_expires_at IS NOT NULL,
+       last_error_code   = CASE WHEN e.lease_expires_at IS NOT NULL THEN 'LEASE_EXPIRED'
+                                ELSE e.last_error_code END,
+       updated_at        = GREATEST(e.updated_at, :now)
+ WHERE e.id = (SELECT id FROM agentpay.execution_attempts
+                WHERE status = 'PENDING' AND next_attempt_at <= :now AND attempt_count < :max
+                ORDER BY next_attempt_at, id LIMIT 1
+                FOR UPDATE SKIP LOCKED)
+   AND e.status = 'PENDING'
+RETURNING e.id, e.tenant_id, e.purchase_request_id, e.merchant_id, e.amount_minor, e.currency,
+          e.attempt_count, e.outcome_uncertain
+"""
+).bindparams(
+    sa.bindparam("lease_until", type_=sa.DateTime(timezone=True)),
+    sa.bindparam("now", type_=sa.DateTime(timezone=True)),
+    sa.bindparam("max", type_=sa.SmallInteger()),
+)
+
+
+class SqlExecutionAttemptRepository:
+    """Implements ``agentpay.application.repositories.ExecutionAttemptRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def exhausted(
+        self, now: datetime, *, max_attempts: int, limit: int
+    ) -> list[ExhaustedExecution]:
+        # Served by execution_attempts_dispatch_idx (next_attempt_at, id) WHERE status = 'PENDING'.
+        rows = self._connection.execute(
+            sa.select(
+                _ea.id,
+                _ea.tenant_id,
+                _ea.purchase_request_id,
+                _ea.attempt_count,
+                _ea.outcome_uncertain,
+                _ea.lease_expires_at.is_not(None).label("leased"),
+            )
+            .where(
+                _ea.status == ExecutionStatus.PENDING.value,
+                _ea.next_attempt_at <= now,
+                _ea.attempt_count >= max_attempts,
+            )
+            .order_by(_ea.next_attempt_at, _ea.id)
+            .limit(limit)
+        ).all()
+        return [
+            ExhaustedExecution(
+                id=row.id,
+                tenant_id=row.tenant_id,
+                purchase_request_id=row.purchase_request_id,
+                attempt_count=row.attempt_count,
+                outcome_uncertain=row.outcome_uncertain,
+                leased=row.leased,
+            )
+            for row in rows
+        ]
+
+    def claim_due(
+        self, now: datetime, *, lease_seconds: int, max_attempts: int
+    ) -> DispatchedExecution | None:
+        row = self._connection.execute(
+            _CLAIM_DUE,
+            {
+                "lease_until": now + timedelta(seconds=lease_seconds),
+                "now": now,
+                "max": max_attempts,
+            },
+        ).one_or_none()
+        if row is None:
+            return None
+        return DispatchedExecution(
+            id=row.id,
+            tenant_id=row.tenant_id,
+            purchase_request_id=row.purchase_request_id,
+            merchant_id=row.merchant_id,
+            amount_minor=row.amount_minor,
+            currency=row.currency,
+            attempt_count=row.attempt_count,
+            outcome_uncertain=row.outcome_uncertain,
+        )
+
+    def schedule_retry(
+        self,
+        tenant_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        *,
+        attempt_count: int,
+        now: datetime,
+        delay_seconds: float,
+        error_code: AttemptErrorCode,
+        outcome_uncertain: bool,
+    ) -> bool:
+        result = self._connection.execute(
+            sa.update(execution_attempts)
+            .where(
+                _ea.tenant_id == tenant_id,
+                _ea.id == execution_id,
+                _ea.status == ExecutionStatus.PENDING.value,
+                _ea.attempt_count == attempt_count,
+                _ea.lease_expires_at.is_not(None),
+            )
+            .values(
+                lease_expires_at=None,
+                next_attempt_at=now + timedelta(seconds=delay_seconds),
+                last_error_code=error_code.value,
+                outcome_uncertain=sa.or_(_ea.outcome_uncertain, sa.literal(outcome_uncertain)),
+                updated_at=sa.func.greatest(_ea.updated_at, sa.literal(now, _ea.updated_at.type)),
+            )
+        )
+        return result.rowcount == 1
+
+    def settle(
+        self,
+        tenant_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        *,
+        attempt_count: int,
+        now: datetime,
+        to_status: ExecutionStatus,
+        failure_code: FailureCode | None,
+        simulator_reference: str | None,
+        result_recorded_at: datetime | None,
+        error_code: AttemptErrorCode | None,
+        outcome_uncertain: bool,
+        finalize_leased: bool | None,
+    ) -> SettledExecution | None:
+        if to_status is ExecutionStatus.PENDING:
+            raise ValueError("a settlement leaves PENDING")
+        fence = [
+            _ea.tenant_id == tenant_id,
+            _ea.id == execution_id,
+            _ea.status == ExecutionStatus.PENDING.value,
+            _ea.attempt_count == attempt_count,
+        ]
+        if finalize_leased is None:
+            fence.append(_ea.lease_expires_at.is_not(None))
+        else:
+            # The decision was made on the scan's lease state; pin it so a row that changed
+            # since then is left alone rather than settled on a stale reading.
+            fence.append(_ea.next_attempt_at <= now)
+            fence.append(
+                _ea.lease_expires_at.is_not(None)
+                if finalize_leased
+                else _ea.lease_expires_at.is_(None)
+            )
+        last_error_code: Any = _ea.last_error_code if error_code is None else error_code.value
+        uncertain = sa.or_(_ea.outcome_uncertain, sa.literal(outcome_uncertain))
+        finished = to_status in (ExecutionStatus.SUCCEEDED, ExecutionStatus.FAILED)
+        row = self._connection.execute(
+            sa.update(execution_attempts)
+            .where(*fence)
+            .values(
+                status=to_status.value,
+                lease_expires_at=None,
+                failure_code=None if failure_code is None else failure_code.value,
+                simulator_reference=simulator_reference,
+                result_recorded_at=result_recorded_at,
+                last_error_code=last_error_code,
+                outcome_uncertain=uncertain,
+                completed_at=now if finished else None,
+                updated_at=sa.func.greatest(_ea.updated_at, sa.literal(now, _ea.updated_at.type)),
+            )
+            .returning(_ea.id, _ea.grant_id, _ea.status, _ea.attempt_count, _ea.last_error_code)
+        ).one_or_none()
+        if row is None:
+            return None
+        return SettledExecution(
+            id=row.id,
+            grant_id=row.grant_id,
+            status=ExecutionStatus(row.status),
+            attempt_count=row.attempt_count,
+            last_error_code=None
+            if row.last_error_code is None
+            else AttemptErrorCode(row.last_error_code),
         )

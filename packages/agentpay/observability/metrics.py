@@ -1,5 +1,6 @@
 """Prometheus metrics (ADR-012, ADR-064, ADR-070). M1 has three counters: security events,
-``503 authentication_unavailable`` responses, and lost rejection records.
+``503 authentication_unavailable`` responses, and lost rejection records. M5 adds the execution
+worker's reconciliation-required counter.
 
 Each class satisfies its ``agentpay.application.ports`` counter protocol structurally; the
 application layer never imports this module (ARCHITECTURE §4 rule 3). Exposure over HTTP
@@ -130,6 +131,28 @@ class RejectionRecordFailureMetrics:
         if label not in self._tables:
             raise ValueError("not a table this counter was built with")
         self._counter.labels(table=label).inc()
+
+
+EXECUTIONS_RECONCILIATION_REQUIRED_METRIC = "agentpay_executions_reconciliation_required"
+"""Exported as ``agentpay_executions_reconciliation_required_total`` (M5-06, ADR-052, ADR-130)."""
+
+
+class ReconciliationRequiredMetrics:
+    """``agentpay_executions_reconciliation_required_total`` (M5-06): executions the worker
+    settled ``RECONCILIATION_REQUIRED``, counted after the commit. No labels, so no execution
+    data can become a series. Satisfies
+    ``agentpay.application.dispatch_executions.ReconciliationRequiredCounter``."""
+
+    def __init__(self, registry: CollectorRegistry) -> None:
+        self.registry = registry
+        self._counter = Counter(
+            EXECUTIONS_RECONCILIATION_REQUIRED_METRIC,
+            "Executions settled RECONCILIATION_REQUIRED (hold kept; ADR-052 alert).",
+            registry=registry,
+        )
+
+    def increment(self) -> None:
+        self._counter.inc()
 
 
 @dataclass(frozen=True, slots=True)
