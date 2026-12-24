@@ -97,7 +97,8 @@ What is redacted, and where:
       a percent-encoded query inside a value (``?next=%2Fcb%3Ftoken%3D[REDACTED]``): ``%3F``,
       ``%26``, ``%3B``, ``%23`` before the name and ``%3D`` after it, each possibly encoded
       again up to four times (``%253F``); such a value also ends at an encoded ``%26``,
-      ``%3B`` or ``%23``;
+      ``%3B`` or ``%23``. A partly encoded query, with only the separator or only the ``=``
+      encoded (``/cb%3Ftoken=S``, ``/cb?token%3DS``, ``/cb%26token=S``), is read the same way;
    f. a quoted ``"name": value`` / ``'name': value`` pair (JSON, a Python ``dict`` repr) is
       decided by rule 4 on its name; a quoted value keeps its quotes. Escaped JSON (a JSON
       document inside a string, ``{\\"password\\": \\"S\\"}``, up to eight backslashes) is
@@ -315,9 +316,13 @@ _ASCII_LETTER = re.compile(r"[A-Za-z]")
 _QUERY_HEAD = re.compile(r"[?&;#](?P<name>[^=&;#?\s]++)=")
 # Rule 5e, percent-encoded: '?', '&', ';', '#' and '=' as %3F, %26, %3B, %23 and %3D, each
 # possibly encoded again (%253F). The repeat is bounded so a run of '%25' costs constant work
-# per position.
+# per position. A partly encoded query (``%3Ftoken=S``, ``?token%3DS``) is read here too; a
+# head with both separators literal is left to _QUERY_HEAD, so no pair is decided twice.
 _ENCODED_QUERY_HEAD = re.compile(
-    r"%(?:25){0,4}+(?:3F|26|3B|23)(?P<name>[^%=&;#?\s]++)%(?:25){0,4}+3D", re.IGNORECASE
+    r"(?P<enc>%(?:25){0,4}+(?:3F|26|3B|23))?(?(enc)|[?&;#])"
+    r"(?P<name>[^%=&;#?\s]++)"
+    r"(?(enc)(?:=|%(?:25){0,4}+3D)|%(?:25){0,4}+3D)",
+    re.IGNORECASE,
 )
 # Rule 5f. ``esc`` is the backslashes of an escaped JSON document (``\"password\": ...``); it
 # is bounded so a long run of backslashes costs constant work per position.
