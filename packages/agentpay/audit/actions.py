@@ -52,7 +52,7 @@ class AuditAction(StrEnum):
     EXECUTION_RECONCILIATION_RESOLVED = "execution.reconciliation_resolved"
     # M8 webhook endpoints, actor the tenant admin (DATA_MODEL §22.11, API_SPEC §21.11.2).
     WEBHOOK_ENDPOINT_CREATED = "webhook_endpoint.created"
-    WEBHOOK_ENDPOINT_SECRET_ROTATED = "webhook_endpoint.secret_rotated"  # noqa: S105 - an action name
+    WEBHOOK_ENDPOINT_SECRET_ROTATED = "webhook_endpoint.secret_rotated"  # noqa: S105  # nosec B105 - an action name
     WEBHOOK_ENDPOINT_DISABLED = "webhook_endpoint.disabled"
 
 

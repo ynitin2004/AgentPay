@@ -69,7 +69,7 @@ class ProblemCode(StrEnum):
     WEBHOOK_ENDPOINT_URL_CONFLICT = "webhook_endpoint_url_conflict"
     WEBHOOK_ENDPOINT_LIMIT_REACHED = "webhook_endpoint_limit_reached"
     WEBHOOK_ENDPOINT_DISABLED = "webhook_endpoint_disabled"
-    WEBHOOK_SECRET_ROTATION_CONFLICT = "webhook_secret_rotation_conflict"  # noqa: S105 - a code
+    WEBHOOK_SECRET_ROTATION_CONFLICT = "webhook_secret_rotation_conflict"  # noqa: S105  # nosec B105 - a code
 
 
 _TITLES: dict[ProblemCode, str] = {
