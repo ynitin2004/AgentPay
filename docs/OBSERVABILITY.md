@@ -108,6 +108,20 @@ Defined in DATA_MODEL §20.14. Prometheus scrapes the outbox publisher as job
 | `agentpay_executions_awaiting_reconciliation` | execution worker (ADR-144 (5)) | awaiting reconciliation |
 | `agentpay_reconciliation_discrepancies{check}` | janitor, every `RECONCILIATION_INTERVAL_SECONDS` and on its first tick | discrepancies |
 
+### M8 webhook sender metrics
+
+Defined in DATA_MODEL §22.13 (M8-06c). Served by the `webhook-sender` process on
+`webhook-sender:9100` (Compose network only). No tenant, endpoint, URL or host label. Prometheus
+does not scrape it yet: `infra/observability/prometheus.yml` has no `webhook-sender` job.
+
+| Metric | Process | Alert (§6) |
+| --- | --- | --- |
+| `agentpay_webhook_deliveries_created_total` | webhook sender, fan-out consumer (counted after its commit) | |
+| `agentpay_webhook_attempts_total{result}` | webhook sender; `result` is `succeeded` or a `last_failure` code (API_SPEC §21.4.3, plus `secret_unavailable`) | |
+| `agentpay_webhook_deliveries_completed_total{status}` | webhook sender: `SUCCEEDED`, `DEAD` (an 8th failure, or an 8th attempt whose lease expired unrecorded). `CANCELLED` is exported at 0 and never incremented by the sender: a cancellation is the API's disable, not a sender outcome | |
+| `agentpay_webhook_pending_deliveries`, `agentpay_webhook_oldest_pending_age_seconds` | webhook sender, refreshed every 15 s | |
+| `agentpay_consumer_events_total{consumer="webhook-fanout"}`, `agentpay_consumer_lag_messages`, `agentpay_dlq_events_total` | webhook sender, once its `webhook-fanout` consumer runs | |
+
 ### Plan §11 items not yet measured
 
 Rate-limit responses arrive with M6-06. Approval queue size and approval latency, policy evaluation latency by stage, and

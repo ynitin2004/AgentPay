@@ -30,6 +30,7 @@ from prometheus_client import (
 )
 
 from agentpay.events.catalogue import EVENT_TOPICS, TOPIC_PARTITIONS, Topic
+from agentpay.events.webhook_delivery import DeliveryFailure
 
 SECURITY_EVENTS_METRIC = "agentpay_security_events"
 """Exported as ``agentpay_security_events_total`` (DATA_MODEL §11.2)."""
@@ -687,3 +688,83 @@ class RateLimitMetrics:
         class_label = _require(limit_class, self._classes, "rate-limit class")
         outcome_label = _require(outcome, RATE_LIMIT_UNAVAILABLE_OUTCOMES, "outcome")
         self._unavailable.labels(class_label, outcome_label).inc()
+
+
+# ======================================================================================
+# M8 (M8-06c): the webhook sender (DATA_MODEL §22.13; ADR-186). No tenant, endpoint, URL or
+# host label; every series is exported at zero from construction.
+# ======================================================================================
+
+WEBHOOK_DELIVERIES_CREATED_METRIC = "agentpay_webhook_deliveries_created"
+"""Exported as ``agentpay_webhook_deliveries_created_total``."""
+WEBHOOK_ATTEMPTS_METRIC = "agentpay_webhook_attempts"
+"""Exported as ``agentpay_webhook_attempts_total``."""
+WEBHOOK_DELIVERIES_COMPLETED_METRIC = "agentpay_webhook_deliveries_completed"
+"""Exported as ``agentpay_webhook_deliveries_completed_total``."""
+WEBHOOK_PENDING_DELIVERIES_METRIC = "agentpay_webhook_pending_deliveries"
+WEBHOOK_OLDEST_PENDING_AGE_METRIC = "agentpay_webhook_oldest_pending_age_seconds"
+
+WEBHOOK_ATTEMPT_RESULTS: Final = ("succeeded", *(failure.value for failure in DeliveryFailure))
+WEBHOOK_COMPLETED_STATUSES: Final = ("SUCCEEDED", "DEAD", "CANCELLED")
+
+
+class WebhookSenderMetrics:
+    """The ``webhook-sender``'s families (DATA_MODEL §22.13). ``CANCELLED`` is a label of the
+    completed counter but the sender never increments it: a cancellation is the API's disable
+    (DATA_MODEL §22.6 W-D), not a sender outcome, so the series stays 0 here."""
+
+    def __init__(self, registry: CollectorRegistry) -> None:
+        self.registry = registry
+        self._created = Counter(
+            WEBHOOK_DELIVERIES_CREATED_METRIC,
+            "Webhook deliveries created by the fan-out consumer (after its commit).",
+            registry=registry,
+        )
+        self._attempts = Counter(
+            WEBHOOK_ATTEMPTS_METRIC,
+            "Webhook delivery attempts, by result (succeeded or the last_failure code).",
+            ["result"],
+            registry=registry,
+        )
+        self._completed = Counter(
+            WEBHOOK_DELIVERIES_COMPLETED_METRIC,
+            "Webhook deliveries that reached a terminal status, by status.",
+            ["status"],
+            registry=registry,
+        )
+        self._pending = Gauge(
+            WEBHOOK_PENDING_DELIVERIES_METRIC,
+            "Webhook deliveries currently PENDING.",
+            registry=registry,
+        )
+        self._oldest_age = Gauge(
+            WEBHOOK_OLDEST_PENDING_AGE_METRIC,
+            "Age of the oldest PENDING webhook delivery (0 when none).",
+            registry=registry,
+        )
+        for result in WEBHOOK_ATTEMPT_RESULTS:
+            self._attempts.labels(result)
+        for status in WEBHOOK_COMPLETED_STATUSES:
+            self._completed.labels(status)
+
+    def record_created(self, count: int = 1) -> None:
+        self._created.inc(_count(count, "count"))
+
+    def record_attempt(self, result: str) -> None:
+        self._attempts.labels(_require(result, WEBHOOK_ATTEMPT_RESULTS, "attempt result")).inc()
+
+    def record_completed(self, status: str, count: int = 1) -> None:
+        label = _require(status, WEBHOOK_COMPLETED_STATUSES, "completed status")
+        self._completed.labels(label).inc(_count(count, "count"))
+
+    def set_backlog(self, *, pending: int, oldest_age_seconds: float) -> None:
+        count = _count(pending, "pending")
+        if (
+            isinstance(oldest_age_seconds, bool)
+            or not isinstance(oldest_age_seconds, int | float)
+            or not math.isfinite(oldest_age_seconds)
+            or oldest_age_seconds < 0
+        ):
+            raise ValueError("oldest_age_seconds must be a non-negative finite number")
+        self._pending.set(count)
+        self._oldest_age.set(oldest_age_seconds if count else 0)
