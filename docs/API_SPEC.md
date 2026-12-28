@@ -3315,6 +3315,8 @@ def verify_delivery(
     presented = [
         part.strip()[3:] for part in signature_header.split(",") if part.strip().startswith("v1=")
     ]
+    # compare_digest raises TypeError on non-ASCII str; such a value can never match.
+    presented = [candidate if candidate.isascii() else "" for candidate in presented]
     valid = any(
         hmac.compare_digest(
             hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest(), candidate
