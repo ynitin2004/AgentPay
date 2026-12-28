@@ -601,11 +601,13 @@ def _concurrently(calls: int, threads: int, call: Callable[[], Any]) -> list[Any
         return list(pool.map(one, range(calls)))
 
 
-@pytest.mark.parametrize("round_trip", [0.001, 0.005])
-def test_every_concurrent_call_to_a_healthy_redis_is_counted(round_trip: float) -> None:
-    client = HealthyRedis(round_trip)
-    counter = RedisWindowCounter(client, TIMEOUT)  # type: ignore[arg-type]
+@pytest.mark.parametrize("wave", [50, 10])
+def test_every_concurrent_call_to_a_healthy_redis_is_counted(wave: int) -> None:
+    # wave 50: all 50 INCRs in flight at once; wave 10: five overlapping groups of ten.
+    client = WaveRedis(wave)
+    counter = _answered_in_time(client)
     results = _concurrently(50, 50, lambda: counter.increment("purchase_create", "agent", AGENT))
+    assert client.waves == 50 // wave
     assert [r for r in results if r is None] == []
     assert sorted(r.count for r in results) == list(range(1, 51))
     assert sum(client.counts.values()) == 50
@@ -673,20 +675,25 @@ class WavePipeline:
 ANSWERED_IN_TIME = 3600.0
 """A call bound no answer here reaches. With the monotonic clock frozen, the only way a call
 can be unavailable is Redis not answering at all, never the machine being slow to schedule a
-thread (which made this test fail open on a loaded runner)."""
+thread (which made these tests fail open, or closed, on a loaded runner)."""
+
+
+def _answered_in_time(client: WaveRedis) -> RedisWindowCounter:
+    """The default worker pool (more workers than the API's 40 threads, M6 security review F1):
+    a smaller pool could never fill a wave, so the barrier would break and the test fail."""
+    return RedisWindowCounter(
+        client,  # type: ignore[arg-type]
+        ANSWERED_IN_TIME,
+        Clock(T0),
+        monotonic=lambda: 0.0,
+    )
 
 
 def test_one_agent_cannot_exceed_its_limit_by_sending_concurrently() -> None:
     calls = 200
     client = WaveRedis(API_THREADPOOL_SIZE)
     measured, registry = metrics()
-    counter = RedisWindowCounter(
-        client,  # type: ignore[arg-type]
-        ANSWERED_IN_TIME,
-        Clock(T0),
-        monotonic=lambda: 0.0,
-    )
-    limiter = RateLimiter(counter, measured)
+    limiter = RateLimiter(_answered_in_time(client), measured)
 
     def create() -> int:
         try:
@@ -705,8 +712,10 @@ def test_one_agent_cannot_exceed_its_limit_by_sending_concurrently() -> None:
 
 
 def test_concurrent_authority_grants_are_not_refused_while_redis_answers() -> None:
+    # Two waves of 25: the 40 API threads keep 25 fail-closed calls in flight at once, twice.
+    client = WaveRedis(25)
     measured, registry = metrics()
-    limiter = RateLimiter(RedisWindowCounter(HealthyRedis(0.002), TIMEOUT), measured)  # type: ignore[arg-type]
+    limiter = RateLimiter(_answered_in_time(client), measured)
 
     def execute() -> int:
         # 50 calls from one approver: under the limit of 60, so every one must be admitted.
@@ -717,6 +726,8 @@ def test_concurrent_authority_grants_are_not_refused_while_redis_answers() -> No
         return 200
 
     statuses = _concurrently(50, API_THREADPOOL_SIZE, execute)
+    assert client.waves == 2
+    assert sum(client.counts.values()) == 50
     assert statuses == [200] * 50
     assert unavailable(registry, "authority_grant", "refused") == 0.0
 
