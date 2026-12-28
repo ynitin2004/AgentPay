@@ -7,6 +7,8 @@ Run after ``alembic upgrade head`` (``make verify-db-roles``). Connects with the
   or databases;
 - the token-service role (ADR-166) has SELECT on exactly its identity columns, no table privilege,
   no write, and the same TEMPORARY and CONNECT limits as the application role;
+- the application role may SELECT and INSERT the two webhook tables, UPDATE only the columns of
+  DATA_MODEL §22.8, and never DELETE or TRUNCATE them (ADR-185);
 - the application role cannot create anything (table, temporary table, schema) and can read
   but not change Alembic's version table (ADR-071);
 - the application role has TEMPORARY on no database in the cluster and CONNECT on none but
@@ -45,6 +47,39 @@ TOKEN_SERVICE_COLUMNS = {
     ("tenant_memberships", "approver"),
     ("tenants", "id"),
     ("tenants", "name"),
+}
+# Migration 054dda388d6a (ADR-185, DATA_MODEL §22.8): SELECT and INSERT, UPDATE on these
+# columns only, no DELETE (no retention in M8, DM-32).
+WEBHOOK_UPDATE_COLUMNS = {
+    "webhook_endpoints": {
+        "status",
+        "updated_at",
+        "disabled_at",
+        "secret_id",
+        "secret_created_at",
+        "secret_ciphertext",
+        "secret_key_id",
+        "previous_secret_id",
+        "previous_secret_ciphertext",
+        "previous_secret_key_id",
+        "previous_secret_expires_at",
+    },
+    "webhook_deliveries": {
+        "status",
+        "attempt_count",
+        "next_attempt_at",
+        "last_attempt_at",
+        "last_response_status",
+        "last_failure",
+        "completed_at",
+    },
+}
+WEBHOOK_TABLE_PRIVILEGES = {
+    "SELECT": True,
+    "INSERT": True,
+    "UPDATE": False,
+    "DELETE": False,
+    "TRUNCATE": False,
 }
 
 
@@ -151,6 +186,35 @@ def main() -> int:
         checks.record(
             not token_other, f"{TOKEN_SERVICE_ROLE} holds no table privilege and no write"
         )
+
+        # ADR-185: the webhook tables' privileges are exactly DATA_MODEL §22.8.
+        for table, update_columns in WEBHOOK_UPDATE_COLUMNS.items():
+            qualified = f"{SCHEMA}.{table}"
+            held = {
+                privilege: migrator.execute(
+                    "SELECT has_table_privilege(%s, %s, %s)", (APP_ROLE, qualified, privilege)
+                ).fetchone()
+                == (True,)
+                for privilege in WEBHOOK_TABLE_PRIVILEGES
+            }
+            checks.record(
+                held == WEBHOOK_TABLE_PRIVILEGES,
+                f"{APP_ROLE} may SELECT and INSERT {qualified}, not UPDATE every column,"
+                " DELETE or TRUNCATE",
+            )
+            granted = {
+                str(row[0])
+                for row in migrator.execute(
+                    "SELECT column_name FROM information_schema.column_privileges"
+                    " WHERE grantee = %s AND table_schema = %s AND table_name = %s"
+                    " AND privilege_type = 'UPDATE'",
+                    (APP_ROLE, SCHEMA, table),
+                )
+            }
+            checks.record(
+                granted == update_columns,
+                f"{APP_ROLE} may UPDATE exactly the documented columns of {qualified}",
+            )
 
         migrator.execute(
             sql.SQL("CREATE TABLE {} (id uuid PRIMARY KEY, note text NOT NULL)").format(probe)

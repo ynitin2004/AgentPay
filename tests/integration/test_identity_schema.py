@@ -60,7 +60,9 @@ M4_TABLES = ("approvals",)
 M5_TABLES = ("authorization_grants", "execution_attempts")
 # Revision 083e20abea67 (DATA_MODEL §20); its rules are tests/integration/test_m6_schema.py's.
 M6_TABLES = ("outbox_events", "consumer_inbox")
-SCHEMA_TABLES = ALL_TABLES + M2_TABLES + M3_TABLES + M4_TABLES + M5_TABLES + M6_TABLES
+# Revision 054dda388d6a (DATA_MODEL §22); its rules are tests/integration/test_m8_schema.py's.
+M8_TABLES = ("webhook_endpoints", "webhook_deliveries")
+SCHEMA_TABLES = ALL_TABLES + M2_TABLES + M3_TABLES + M4_TABLES + M5_TABLES + M6_TABLES + M8_TABLES
 IDENTITY_REVISION = "18bb3aa4fb5a"
 FUNCTION_DEFAULT_REVISION = "da22c6d2308c"
 HARDENING_REVISION = "4f0ffc4a5b5a"
@@ -1324,6 +1326,8 @@ def test_the_only_functions_in_the_schema_are_the_migrations_own(
         "agentpay.forbid_outbox_rewrite()",  # 083e20abea67
         "agentpay.forbid_purchase_request_reopen()",  # 69a91957fb9a
         "agentpay.forbid_reservation_reopen()",  # f86fd9327d90
+        "agentpay.forbid_webhook_delivery_reopen()",  # 054dda388d6a
+        "agentpay.forbid_webhook_endpoint_reopen()",  # 054dda388d6a
     ]
 
 
@@ -1361,8 +1365,9 @@ def test_each_downgrade_removes_exactly_what_its_upgrade_added(
         tables_and_indexes, functions, function_defaults = _objects(conn)
         # forbid_identity_reopen, forbid_reservation_reopen (f86fd9327d90),
         # forbid_purchase_request_reopen (69a91957fb9a), forbid_grant_reopen and
-        # forbid_execution_reopen (3ce4f2d51d45), forbid_outbox_rewrite (083e20abea67).
-        assert functions == 6
+        # forbid_execution_reopen (3ce4f2d51d45), forbid_outbox_rewrite (083e20abea67),
+        # forbid_webhook_endpoint_reopen and forbid_webhook_delivery_reopen (054dda388d6a).
+        assert functions == 8
         assert function_defaults == 1
         assert tables_and_indexes > len(ALL_TABLES)
 
@@ -1380,11 +1385,11 @@ def test_each_downgrade_removes_exactly_what_its_upgrade_added(
         assert row == (0,)
 
     # To head, where the counts were taken: f4472ce48603, f86fd9327d90, 69a91957fb9a,
-    # 3ce4f2d51d45 and 083e20abea67 add relations (and the last four functions) after the
-    # identity ones.
+    # 3ce4f2d51d45, 083e20abea67 and 054dda388d6a add relations (and every function but
+    # forbid_identity_reopen) after the identity ones.
     _ok(postgres.alembic("upgrade", "head", database=db), "upgrade again")
     with postgres.connect_migrator(db) as conn:
-        assert _objects(conn) == (tables_and_indexes, 6, 1)
+        assert _objects(conn) == (tables_and_indexes, 8, 1)
 
 
 # ---- M1-22 schema hardening (4f0ffc4a5b5a) ---------------------------------------------------

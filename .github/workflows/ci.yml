@@ -112,6 +112,10 @@ jobs:
       # Grant hash key (ADR-124): the local-only literal, for any step that starts the API.
       AGENTPAY_GRANT_HASH_KEY: agentpay-local-only
       AGENTPAY_GRANT_HASH_KEY_ID: local
+      # Webhook signing-secret encryption key (ADR-179): the local-only literal, base64url of
+      # 32 bytes, for any step that starts the API or the webhook sender.
+      AGENTPAY_WEBHOOK_ENCRYPTION_KEY: YWdlbnRwYXktbG9jYWwtb25seS13ZWJob29rLWtleS0
+      AGENTPAY_WEBHOOK_ENCRYPTION_KEY_ID: local
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

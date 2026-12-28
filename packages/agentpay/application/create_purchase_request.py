@@ -156,8 +156,9 @@ class PurchaseCreation:
 
 
 def check_idempotency_key(value: str) -> str:
-    """The key if it is 1-128 of ``[A-Za-z0-9._:-]`` without ``agp_`` or ``grt_`` in any letter
-    case (API_SPEC §5.2, ADR-084, ADR-120); else ``InvalidIdempotencyKeyError``."""
+    """The key if it is 1-128 of ``[A-Za-z0-9._:-]`` without ``agp_``, ``grt_`` or ``whsec_`` in
+    any letter case (API_SPEC §5.2, §21.9.1, ADR-084, ADR-120, ADR-180); else
+    ``InvalidIdempotencyKeyError``."""
     if (
         type(value) is not str
         or _IDEMPOTENCY_KEY.fullmatch(value) is None

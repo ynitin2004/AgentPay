@@ -1,7 +1,7 @@
 """The SQLAlchemy tables name the same tables, columns, constraints, and indexes as the M1
 identity migration, the M2 migration (f4472ce48603), the M3 migration (f86fd9327d90), the
-M4 migration (69a91957fb9a), the M5 migration (3ce4f2d51d45) and the M6 migration
-(083e20abea67), without a database.
+M4 migration (69a91957fb9a), the M5 migration (3ce4f2d51d45), the M6 migration
+(083e20abea67) and the M8 migration (054dda388d6a), without a database.
 
 This is the fast drift check. The authoritative one builds a database from the metadata and
 compares its catalog with the migrated database
@@ -63,6 +63,8 @@ M5_ALTERATIONS = ("REQUEST_CHANGES",)
 M6 = MIGRATION.with_name("20261224_083e20abea67_m6_outbox_inbox.py")
 M6_TABLE_DDL = ("OUTBOX_EVENTS", "CONSUMER_INBOX")
 M7 = MIGRATION.with_name("20261228_7d3e5a91c2b4_m7_audit_index_token_role.py")
+M8 = MIGRATION.with_name("20261228_054dda388d6a_m8_webhooks.py")
+M8_TABLE_DDL = ("WEBHOOK_ENDPOINTS", "WEBHOOK_DELIVERIES")
 
 _CREATE_TABLE = re.compile(r"CREATE TABLE agentpay\.(\w+) \(")
 _COLUMN = re.compile(
@@ -132,6 +134,11 @@ def m7() -> ModuleType:
     return _load("m7_audit_index_token_role_migration", M7)
 
 
+@pytest.fixture(scope="module")
+def m8() -> ModuleType:
+    return _load("m8_webhooks_migration", M8)
+
+
 def _m4_alterations(
     m4: ModuleType, names: tuple[str, ...] = M4_ALTERATIONS
 ) -> list[tuple[str, str]]:
@@ -166,6 +173,7 @@ def _all_tables(
     m4: ModuleType,
     m5: ModuleType,
     m6: ModuleType,
+    m8: ModuleType,
 ) -> dict[str, str]:
     return (
         _migration_tables(migration)
@@ -174,6 +182,7 @@ def _all_tables(
         | _tables_in(m4, M4_TABLE_DDL)
         | _tables_in(m5, M5_TABLE_DDL)
         | _tables_in(m6, M6_TABLE_DDL)
+        | _tables_in(m8, M8_TABLE_DDL)
     )
 
 
@@ -199,9 +208,10 @@ def test_the_metadata_has_exactly_the_migrations_tables(
     m4: ModuleType,
     m5: ModuleType,
     m6: ModuleType,
+    m8: ModuleType,
 ) -> None:
     assert set(tables.metadata.tables) == {
-        f"agentpay.{name}" for name in _all_tables(migration, m2, m3, m4, m5, m6)
+        f"agentpay.{name}" for name in _all_tables(migration, m2, m3, m4, m5, m6, m8)
     }
 
 
@@ -212,8 +222,9 @@ def test_columns_types_and_nullability_match(
     m4: ModuleType,
     m5: ModuleType,
     m6: ModuleType,
+    m8: ModuleType,
 ) -> None:
-    for name, ddl in _all_tables(migration, m2, m3, m4, m5, m6).items():
+    for name, ddl in _all_tables(migration, m2, m3, m4, m5, m6, m8).items():
         expected = [(c, t, n == "NULL") for c, t, n in _COLUMN.findall(ddl)]
         # M4 appends nullable columns and drops one NOT NULL on earlier tables.
         for table_name, statement in _m4_alterations(m4):
@@ -235,9 +246,10 @@ def test_constraint_names_match(
     m4: ModuleType,
     m5: ModuleType,
     m6: ModuleType,
+    m8: ModuleType,
 ) -> None:
     alterations = _m4_alterations(m4) + _m4_alterations(m5, M5_ALTERATIONS)
-    for name, ddl in _all_tables(migration, m2, m3, m4, m5, m6).items():
+    for name, ddl in _all_tables(migration, m2, m3, m4, m5, m6, m8).items():
         table = tables.metadata.tables[f"agentpay.{name}"]
         actual = {str(c.name) for c in table.constraints}
         expected = set(_CONSTRAINT.findall(ddl))
@@ -258,6 +270,7 @@ def test_index_names_match(
     m5: ModuleType,
     m6: ModuleType,
     m7: ModuleType,
+    m8: ModuleType,
 ) -> None:
     statements = "\n".join(
         (
@@ -270,6 +283,8 @@ def test_index_names_match(
             m6.OUTBOX_UNPUBLISHED_INDEX,
             m6.EXECUTION_RECONCILIATION_INDEX,
             m7.RESOURCE_INDEX,
+            *m8.ENDPOINT_INDEXES,
+            *m8.DELIVERY_INDEXES,
         )
     )
     expected = {(index, table) for index, table in _INDEX.findall(statements)}
@@ -339,6 +354,7 @@ def test_the_metadata_checks_are_the_latest_definitions(
     m3: ModuleType,
     m4: ModuleType,
     m5: ModuleType,
+    m8: ModuleType,
 ) -> None:
     checks = _check_texts()
     latest = {constraint: after for _t, constraint, _b, after in hardening.CHANGES}
@@ -366,6 +382,13 @@ def test_the_metadata_checks_are_the_latest_definitions(
         latest |= {constraint: after for constraint, _before, after in backstops}
     # ADR-137: the grant and execution resource types.
     latest["audit_events_resource_type_valid"] = m5._resource_type_check(m5.RESOURCE_TYPES_M5)
+    # M8 (DATA_MODEL §22.5, §22.11): every grt_ backstop gains whsec_ (ADR-180), and the
+    # webhook_endpoint resource type.
+    for _table, backstops in m8.BACKSTOPS:
+        latest |= {constraint: after for constraint, _before, after in backstops}
+    latest["audit_events_resource_type_valid"] = (
+        "resource_type IN (" + ", ".join(f"'{r}'" for r in m8.RESOURCE_TYPES_M8) + ")"
+    )
     for constraint, definition in latest.items():
         assert checks[constraint] == definition, constraint
     assert "purchase_requests_decision_status_m2" not in checks
@@ -461,11 +484,8 @@ def test_the_m5_revision_restores_the_earlier_definitions_and_follows_m4(
     assert f"operation IN ({operations})" == m5.OPERATION_M5
 
 
-def test_the_m7_revision_follows_m6_and_is_the_expected_head(
-    m6: ModuleType, m7: ModuleType
-) -> None:
+def test_the_m7_revision_follows_m6(m6: ModuleType, m7: ModuleType) -> None:
     assert m7.down_revision == m6.revision
-    assert m7.revision == EXPECTED_SCHEMA_REVISION
     # The metadata index is the migration's (DATA_MODEL §21.2).
     index = next(i for i in tables.audit_events.indexes if i.name == m7.INDEX_NAME)
     assert [str(e).rsplit(".", 1)[-1] for e in index.expressions] == [
@@ -476,6 +496,52 @@ def test_the_m7_revision_follows_m6_and_is_the_expected_head(
         "id DESC",
     ]
     assert "(tenant_id, resource_type, resource_id, created_at DESC, id DESC)" in m7.RESOURCE_INDEX
+
+
+def test_the_m8_revision_follows_m7_is_the_expected_head_and_restores_m7(
+    m5: ModuleType, m6: ModuleType, m7: ModuleType, m8: ModuleType
+) -> None:
+    assert m8.down_revision == m7.revision
+    assert m8.revision == EXPECTED_SCHEMA_REVISION
+
+    def squeezed(text: str) -> str:
+        return "".join(text.split())
+
+    # The downgrade restores the M7 definitions verbatim: M5's backstops and key format, M6's
+    # two outbox CHECKs, and M5's resource types (M6 and M7 changed none of them).
+    m7_definitions = {c: after for _t, checks in m5.BACKSTOPS for c, _before, after in checks}
+    m7_definitions["idempotency_records_key_format"] = m5.KEY_FORMAT_M5
+    assert m8.RESOURCE_TYPES_M7 == m5.RESOURCE_TYPES_M5
+    backstops = [check for _table, checks in m8.BACKSTOPS for check in checks]
+    for constraint, before, after in backstops:
+        if constraint.startswith("outbox_events_"):
+            assert squeezed(f"{constraint} CHECK ({before})") in squeezed(m6.OUTBOX_EVENTS)
+        else:
+            assert before == m7_definitions[constraint], constraint
+        # The upgrade only adds one whsec_ refusal beside the grt_ one.
+        assert "whsec_" not in before, constraint
+        assert after.count("whsec_") == after.count("grt_") == 1, constraint
+        column = re.search(r"(\S+) !~\* 'grt_'", before)
+        assert column is not None, constraint
+        clause = f"{column.group(1)} !~* 'whsec_'"
+        assert after in (f"{before} AND {clause}", f"{before[:-1]} AND {clause})"), constraint
+    # Every M7 constraint that refused grt_ is in the list (DATA_MODEL §22.5), once.
+    assert {c for c, _b, _a in backstops} == set(m7_definitions) | {
+        "outbox_events_correlation_id_format",
+        "outbox_events_payload_valid",
+    }
+    assert len(backstops) == len({c for c, _b, _a in backstops}) == 11
+    # In the metadata, every CHECK that refuses grt_ also refuses whsec_, and the two new
+    # tables refuse all three prefixes in their URL and body.
+    for constraint, definition in _check_texts().items():
+        assert definition.count("whsec_") == definition.count("grt_"), constraint
+    assert (*m8.RESOURCE_TYPES_M7, "webhook_endpoint") == m8.RESOURCE_TYPES_M8
+    # The metadata lists are the migration's (API_SPEC §21.6.1, §21.4.3).
+    assert tuple(re.findall(r"'([a-z_.]+)'", m8.EVENT_TYPES)) == tables.WEBHOOK_EVENT_TYPES
+    assert "policy.version_created" not in tables.WEBHOOK_EVENT_TYPES
+    assert all(f"'{f}'" in m8.WEBHOOK_DELIVERIES for f in tables.WEBHOOK_FAILURES)
+    assert all(f"'{s}'" in m8.WEBHOOK_DELIVERIES for s in tables.WEBHOOK_DELIVERY_STATUSES)
+    assert all(f"'{s}'" in m8.WEBHOOK_ENDPOINTS for s in tables.WEBHOOK_ENDPOINT_STATUSES)
 
 
 def test_the_m6_revision_restores_the_m5_execution_trigger_and_follows_m5(

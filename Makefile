@@ -17,6 +17,10 @@ export SIMULATOR_ADMIN_TOKEN ?= agentpay-local-only-simulator-admin
 # Grant hash key for a host-run API (ADR-124): local-only literal, refused when hosted.
 export AGENTPAY_GRANT_HASH_KEY ?= agentpay-local-only
 export AGENTPAY_GRANT_HASH_KEY_ID ?= local
+# Webhook signing-secret encryption key for a host-run API or webhook sender (ADR-179):
+# base64url of 32 bytes, local-only literal, refused when hosted.
+export AGENTPAY_WEBHOOK_ENCRYPTION_KEY ?= YWdlbnRwYXktbG9jYWwtb25seS13ZWJob29rLWtleS0
+export AGENTPAY_WEBHOOK_ENCRYPTION_KEY_ID ?= local
 
 .PHONY: up obs-up obs-down down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench bench-m6 demo web-install web-lint web-test web-e2e web-api dev-auth-up bootstrap-roles
 
