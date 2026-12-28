@@ -7,7 +7,10 @@ the only hash allowed is a non-secret content hash where DATA_MODEL §16.12 name
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from enum import StrEnum
+from typing import Any, Final
 
 
 class AuditAction(StrEnum):
@@ -297,3 +300,45 @@ SERVER_OWNED_FIELDS = frozenset(
 """API_SPEC §1.4: names a caller can never set, except where an endpoint allows one. The API
 answers them with ``422 forbidden_field``; ``request.rejected`` stores only names from this set
 (DATA_MODEL §9.8), so neither a value nor a caller-chosen name reaches the audit."""
+
+
+# ---- M7 read path (API_SPEC §19, ADR-167, ADR-169 (3)) ----------------------------------------
+
+ACTION_FORMAT: Final = re.compile(r"[a-z][a-z_]*(\.[a-z][a-z_]*)+", re.ASCII)
+"""``audit_events_action_format`` (DATA_MODEL §3.6); an ``action`` filter must match it whole."""
+
+MAX_ACTION_LENGTH: Final = 64
+"""The longest ``action`` filter accepted (API_SPEC §19.2)."""
+
+APPROVER_AUDIT_RESOURCE_TYPES: Final = frozenset(
+    {ResourceType.PURCHASE_REQUEST, ResourceType.SPENDING_RESERVATION}
+)
+"""ADR-167: the only rows a caller holding ``approver`` without ``tenant_admin`` may read.
+A resource type added later is not here unless a new ADR adds it."""
+
+_WITHHELD_ON_READ: Final = frozenset({"idempotency_key_sha256"})
+"""Written for operators, never returned by the API (OQ-M7-3)."""
+
+READ_METADATA_KEYS: Final[Mapping[AuditAction, frozenset[str]]] = {
+    action: keys - _WITHHELD_ON_READ for action, keys in METADATA_KEYS.items()
+}
+"""The second, read-side allow-list (API_SPEC §19.3): each action's write keys minus
+``idempotency_key_sha256``. Derived, so a new action is readable only once its write keys are
+listed."""
+
+
+def is_valid_action_filter(value: str) -> bool:
+    """Whether ``value`` may be sent as the ``action`` filter (API_SPEC §19.2). A well-formed
+    action that is not in the catalogue is valid: it matches nothing."""
+    return len(value) <= MAX_ACTION_LENGTH and ACTION_FORMAT.fullmatch(value) is not None
+
+
+def visible_metadata(action: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
+    """The stored ``metadata`` reduced to the read allow-list of its action; ``{}`` for an
+    action this server does not know. Defence in depth: the write path already lists keys."""
+    try:
+        known = AuditAction(action)
+    except ValueError:
+        return {}
+    keys = READ_METADATA_KEYS.get(known, frozenset())
+    return {key: value for key, value in metadata.items() if key in keys}

@@ -233,6 +233,46 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/repo" "$GITLEAKS_IMAGE"
           git /repo --config /repo/.gitleaks.toml --redact --verbose --exit-code 1
 
+  web:
+    name: Web console (lint, types, unit tests, schema drift, Playwright and axe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.16.0"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      # Python only to export the API's OpenAPI document for the drift check.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: npm ci
+      - name: ESLint (with jsx-a11y) and Prettier
+        run: npm run lint
+      - name: TypeScript
+        run: npm run typecheck
+      - name: Unit and component tests (Vitest)
+        run: npm test
+      # openapi.json must equal a fresh export of the API, and schema.d.ts must equal what
+      # openapi-typescript generates from it; either difference fails (`make web-api` fixes).
+      - name: OpenAPI schema and generated types match the API
+        working-directory: .
+        run: |
+          uv sync --frozen
+          uv run python -m scripts.export_openapi --check
+          npm --prefix apps/web run api:check
+      - name: Install Chromium for Playwright
+        run: npx playwright install --with-deps chromium
+      - name: Playwright smoke and axe
+        run: npm run e2e
+
   workflow-lint:
     name: Workflow lint (actionlint)
     runs-on: ubuntu-24.04

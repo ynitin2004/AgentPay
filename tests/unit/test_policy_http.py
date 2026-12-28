@@ -12,15 +12,19 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
+from agentpay.application.context import RequestOrigin
+from agentpay.domain.problem_details import ProblemCode
 from agentpay.infrastructure.readiness import ReadinessCheck
 from agentpay.infrastructure.settings import Settings
 from apps.api.app import create_app
+from apps.api.errors import ProblemError
 from apps.api.pagination import (
     InvalidCursorError,
     decode_policy_version_cursor,
     encode_agent_cursor,
     encode_policy_version_cursor,
 )
+from apps.api.routers.policies import _timestamp as policy_timestamp
 
 AGENT = "/v1/agents/8d4e2a10-5c3b-4f9e-a7d2-0b1c6e9f3a24"
 DOCUMENT = {
@@ -91,3 +95,16 @@ def test_an_app_without_policy_wiring_fails_closed() -> None:
         ):
             assert response.status_code == 503
             assert response.json()["code"] == "authentication_unavailable"
+
+
+@pytest.mark.parametrize("raw", ["9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00"])
+def test_a_valid_until_outside_the_utc_range_is_a_validation_error(raw: str) -> None:
+    # The offset moves the instant outside years 1-9999; the parser must answer 422, not
+    # let OverflowError become a 500 (the gap QA-M7-00c-1 found in the audit filters).
+    origin = RequestOrigin("PUT", AGENT + "/policy", AGENT + "/policy", None, "req-1")
+    with pytest.raises(ProblemError) as raised:
+        policy_timestamp(raw, origin)
+    problem = raised.value.problem
+    assert problem.status == 422
+    assert problem.code is ProblemCode.VALIDATION_ERROR
+    assert [item["location"] for item in problem.extensions["errors"]] == [["body", "valid_until"]]

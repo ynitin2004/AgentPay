@@ -4,6 +4,10 @@
 #   agentpay_migrator  owns the schema and every table; the only role Alembic connects as.
 #   agentpay_app       runtime role for the API and workers: DML on tables the migrator
 #                      creates (granted by the Alembic baseline's default privileges), no DDL.
+#   agentpay_token_service  the local dev token service (M7, ADR-164, ADR-166): column SELECT
+#                      on three identity tables (granted by migration 7d3e5a91c2b4). LOGIN
+#                      only when AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD is set; otherwise
+#                      NOLOGIN with no password (CI, test containers, any hosted bootstrap).
 #
 # Neither role is a superuser or can create roles or databases. The application role cannot
 # create anything: PUBLIC loses CREATE and TEMPORARY on the database, and the application role
@@ -28,6 +32,8 @@
 # Required environment:
 #   AGENTPAY_POSTGRES_MIGRATION_PASSWORD   password for agentpay_migrator
 #   AGENTPAY_POSTGRES_APP_PASSWORD         password for agentpay_app
+# Optional:
+#   AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD  local Compose only; makes agentpay_token_service LOGIN
 # Passwords are read by psql's \getenv, so they never appear on a command line.
 # Needs psql 15 or newer (for \getenv).
 #
@@ -58,16 +64,25 @@ agentpay_bootstrap_roles() (
     : "${AGENTPAY_POSTGRES_MIGRATION_PASSWORD:?must be set}"
     : "${AGENTPAY_POSTGRES_APP_PASSWORD:?must be set}"
 
+    # The token-service role can log in only where its password is given (local Compose).
+    if [ -n "${AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD:-}" ]; then
+        token_service_login=on
+    else
+        token_service_login=off
+    fi
+
     psql --no-psqlrc --set=ON_ERROR_STOP=1 --quiet \
+        --set=token_service_login="$token_service_login" \
         --username="${PGUSER:-${POSTGRES_USER:-postgres}}" \
         --dbname="${PGDATABASE:-${POSTGRES_DB:-postgres}}" <<'SQL'
 \getenv migration_password AGENTPAY_POSTGRES_MIGRATION_PASSWORD
 \getenv app_password AGENTPAY_POSTGRES_APP_PASSWORD
+\getenv token_service_password AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD
 
 BEGIN;
 
 SELECT format('CREATE ROLE %I', r.name)
-FROM (VALUES ('agentpay_migrator'), ('agentpay_app')) AS r(name)
+FROM (VALUES ('agentpay_migrator'), ('agentpay_app'), ('agentpay_token_service')) AS r(name)
 WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = r.name)
 \gexec
 
@@ -82,6 +97,19 @@ SELECT format(
     'NOBYPASSRLS PASSWORD %L',
     'agentpay_app', :'app_password')
 \gexec
+-- Dev token service (ADR-164, ADR-166). Without its password the role cannot log in
+-- and has no password, so it is inert outside local Compose; the M7 migration still grants it
+-- its column SELECTs, which is why it exists everywhere.
+\if :token_service_login
+SELECT format(
+    'ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION '
+    'NOBYPASSRLS PASSWORD %L',
+    'agentpay_token_service', :'token_service_password')
+\gexec
+\else
+ALTER ROLE agentpay_token_service WITH NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+    NOREPLICATION NOBYPASSRLS PASSWORD NULL;
+\endif
 
 -- PUBLIC gets CONNECT and TEMPORARY on every new database by default; take both away so the
 -- application role cannot create even temporary tables.
@@ -90,6 +118,8 @@ SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', current_database())
 SELECT format('GRANT CONNECT, CREATE ON DATABASE %I TO agentpay_migrator', current_database())
 \gexec
 SELECT format('GRANT CONNECT ON DATABASE %I TO agentpay_app', current_database())
+\gexec
+SELECT format('GRANT CONNECT ON DATABASE %I TO agentpay_token_service', current_database())
 \gexec
 
 -- The same revocation on every other connectable database in the (dedicated) cluster, so

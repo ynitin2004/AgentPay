@@ -18,7 +18,7 @@ export SIMULATOR_ADMIN_TOKEN ?= agentpay-local-only-simulator-admin
 export AGENTPAY_GRANT_HASH_KEY ?= agentpay-local-only
 export AGENTPAY_GRANT_HASH_KEY_ID ?= local
 
-.PHONY: up obs-up obs-down down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench bench-m6 demo
+.PHONY: up obs-up obs-down down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench bench-m6 demo web-install web-lint web-test web-e2e web-api dev-auth-up bootstrap-roles
 
 # Migrates first: the one-shot `migrate` service must exit 0 before the API and workers start
 # (ADR-148).
@@ -38,7 +38,7 @@ obs-down:
 	docker compose --profile observability stop prometheus grafana jaeger
 
 down:
-	docker compose --profile observability down
+	docker compose --profile observability --profile local down
 
 ps:
 	docker compose ps
@@ -133,3 +133,40 @@ demo:
 	$(DEMO_COMPOSE) up -d --wait api
 	uv run alembic upgrade head
 	uv run python scripts/demo.py --api http://127.0.0.1:8080 --simulator http://127.0.0.1:8090 --private-key .local/demo-jwt/private.pem
+
+# Approval console (apps/web, M7). npm, not pnpm. Each recipe line also works without make:
+# run it from the repository root. web-e2e builds the app and serves it on 127.0.0.1:3100.
+web-install:
+	npm --prefix apps/web ci
+	npm --prefix apps/web exec -- playwright install chromium
+
+web-lint:
+	npm --prefix apps/web run lint
+	npm --prefix apps/web run typecheck
+
+web-test:
+	npm --prefix apps/web test
+
+web-e2e:
+	npm --prefix apps/web run e2e
+
+# Regenerates apps/web/openapi.json from the API and the TypeScript types from it. Commit both;
+# CI fails when either differs from a fresh export.
+web-api:
+	uv run python -m scripts.export_openapi
+	npm --prefix apps/web run api:types
+
+# The stack plus the dev token service (profile `local`, ADR-164, CONSOLE §4) and the API with
+# human tokens verified against the local key pair (infra/compose.dev-auth.yaml). Generates the
+# key pair under the git-ignored .local/dev-jwt/ on first use. LOCAL DEVELOPMENT ONLY: never used
+# by CI or a hosted target. Token service http://127.0.0.1:8095 (GET /people, POST /tokens).
+DEV_AUTH_COMPOSE = docker compose -f compose.yaml -f infra/compose.dev-auth.yaml --profile local
+dev-auth-up:
+	uv run python -c "import pathlib; pathlib.Path('.local/dev-jwt/private.pem').exists() or exit(1)" || uv run python scripts/dev_jwt.py generate-keys --dir .local/dev-jwt
+	$(DEV_AUTH_COMPOSE) up -d --build --wait
+
+# For a PostgreSQL volume bootstrapped before M7, which has no agentpay_token_service role (the
+# M7 migration stops without it, ADR-170). Idempotent; re-runs the mounted bootstrap as the
+# superuser, which also makes the role LOGIN with the local password from compose.yaml.
+bootstrap-roles:
+	docker compose exec postgres sh /docker-entrypoint-initdb.d/10-bootstrap-roles.sh

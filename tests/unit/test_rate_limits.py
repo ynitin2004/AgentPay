@@ -154,9 +154,12 @@ def test_every_route_of_the_inventory_has_exactly_one_class() -> None:
         RateLimitClass.AUTHORITY_GRANT: 7,
         RateLimitClass.AUTHORITY_REMOVAL: 4,
         RateLimitClass.PURCHASE_CREATE: 1,
-        RateLimitClass.READ: 9,
+        RateLimitClass.READ: 11,
     }
-    assert len(ROUTE_CLASSES) == 21
+    assert len(ROUTE_CLASSES) == 23
+    # M7 (API_SPEC §19.6): both new routes are reads.
+    assert route_class("GET", "/v1/audit-events") is RateLimitClass.READ
+    assert route_class("GET", "/v1/humans/me") is RateLimitClass.READ
     assert {method for (method, _), c in ROUTE_CLASSES.items() if c is RateLimitClass.READ} == {
         "GET"
     }
@@ -204,7 +207,7 @@ def _app() -> FastAPI:
 
 def test_the_app_serves_exactly_the_classified_v1_routes() -> None:
     served = route_methods(_app().routes)
-    assert len(served) == len(set(served)) == 21
+    assert len(served) == len(set(served)) == 23
     assert set(served) == set(ROUTE_CLASSES)
 
 
@@ -758,7 +761,7 @@ def test_unavailable_fails_closed_for_authority_grant_only() -> None:
     assert unavailable(registry, "authority_grant", "allowed") == 0.0
     assert unavailable(registry, "authority_removal", "allowed") == 4.0
     assert unavailable(registry, "purchase_create", "allowed") == 1.0
-    assert unavailable(registry, "read", "allowed") == 9.0
+    assert unavailable(registry, "read", "allowed") == 11.0
     for limit_class in ("authority_removal", "purchase_create", "read"):
         assert unavailable(registry, limit_class, "refused") == 0.0
     assert sum(limited(registry, c.value, p) for c in RateLimitClass for p in PRINCIPAL_TYPES) == 0

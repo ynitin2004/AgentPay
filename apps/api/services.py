@@ -1,5 +1,6 @@
 """The use cases the routers call; built by the composition root (``apps.api.app``:
-``identity_admin_services``, ``policy_services``, ``purchase_services``, ``grant_services``)."""
+``identity_admin_services``, ``policy_services``, ``purchase_services``, ``grant_services``,
+``audit_services``)."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from agentpay.application.get_purchase_request import GetPurchaseRequest
 from agentpay.application.issue_grant import IssueGrant
 from agentpay.application.list_agents import ListAgents
 from agentpay.application.list_approval_queue import ListApprovalQueue
+from agentpay.application.list_audit_events import ListAuditEvents
 from agentpay.application.list_policy_versions import ListPolicyVersions
 from agentpay.application.list_purchase_requests import ListPurchaseRequests
 from agentpay.application.record_rejection import RecordRejection
@@ -73,4 +75,12 @@ class GrantServices:
     execute_grant: ExecuteGrant
     revoke_grant: RevokeGrant
     get_execution: GetExecution
+    record_rejection: RecordRejection
+
+
+@dataclass(frozen=True, slots=True)
+class AuditServices:
+    """What the audit-history route calls (API_SPEC §19, ADR-169)."""
+
+    list_audit_events: ListAuditEvents
     record_rejection: RecordRejection

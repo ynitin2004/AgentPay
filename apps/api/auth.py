@@ -35,6 +35,8 @@ from agentpay.application.context import (
     RequestOrigin,
 )
 from agentpay.application.errors import AuthenticationUnavailableError
+from agentpay.application.get_current_human import CurrentHumanContext
+from agentpay.application.list_audit_events import AuditReaderContext
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.audit.records import Actor, client_address_from_peer, normalise_request_path
 from agentpay.domain.problem_details import ProblemCode, ProblemDetails
@@ -227,17 +229,52 @@ class HumanAccess:
             principal=human,
         )
 
+    def audit_reader(self, request: Request) -> AuditReaderContext:
+        """A human with ``tenant_admin`` or ``approver`` in its tenant (``GET
+        /v1/audit-events``, API_SPEC §19.1), or a ``401`` / ``403`` / ``503``. Any agent is
+        R12; a human with neither role is R14 with ``required_role: approver``, the least
+        role that is enough. Which rows the roles show is the use case's (ADR-167)."""
+        origin = request_origin(request)
+        services = _require(self._services, origin)
+        human = self._any_human(services, request, origin)
+        if not any(
+            check_human_authority(human, role).allowed
+            for role in (HumanAuthority.TENANT_ADMIN, HumanAuthority.APPROVER)
+        ):
+            raise _insufficient_role(services, human, HumanAuthority.APPROVER, origin)
+        return AuditReaderContext.of(human, origin.correlation_id)
+
+    def current_human(self, request: Request) -> CurrentHumanContext:
+        """Any verified human with a principal row, roles or not (``GET /v1/humans/me``,
+        API_SPEC §19.10), or a ``401`` / ``403`` / ``503``. Any agent is R12. A token whose
+        subject has no principal row is R14 with ``required_role: approver``, recorded as a
+        tenantless security event, as on every limited route (ADR-156 (1), ADR-168)."""
+        origin = request_origin(request)
+        services = _require(self._services, origin)
+        human = self._any_human(services, request, origin)
+        if human.human_principal_id is None:
+            raise _insufficient_role(services, human, HumanAuthority.APPROVER, origin)
+        return CurrentHumanContext.of(human, origin.correlation_id)
+
     def _human(
         self, request: Request, origin: RequestOrigin, required: HumanAuthority
     ) -> HumanPrincipal:
         services = _require(self._services, origin)
+        result = self._any_human(services, request, origin)
+        decision = check_human_authority(result, required)
+        if not decision.allowed:
+            raise _insufficient_role(services, result, required, origin)
+        return result
+
+    @staticmethod
+    def _any_human(
+        services: AgentAuthServices, request: Request, origin: RequestOrigin
+    ) -> HumanPrincipal:
+        """R1-R11, then R12 for any agent."""
         result = _authenticate(services, request, origin)
         if isinstance(result, AgentPrincipal):
             services.record_rejection.principal_type_not_allowed(result, HUMAN_ONLY, origin)
             raise _principal_type_not_allowed(HUMAN_ONLY, _HUMAN_ONLY_DETAIL, origin)
-        decision = check_human_authority(result, required)
-        if not decision.allowed:
-            raise _insufficient_role(services, result, required, origin)
         return result
 
 

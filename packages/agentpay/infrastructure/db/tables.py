@@ -298,6 +298,15 @@ sa.Index(
     audit_events.c.created_at.desc(),
     audit_events.c.id.desc(),
 )
+# M7 resource timeline read (DATA_MODEL §21.2, ADR-169 (2)).
+sa.Index(
+    "audit_events_tenant_resource_idx",
+    audit_events.c.tenant_id,
+    audit_events.c.resource_type,
+    audit_events.c.resource_id,
+    audit_events.c.created_at.desc(),
+    audit_events.c.id.desc(),
+)
 
 # Closed set (DATA_MODEL §11.2), unlike audit actions.
 SECURITY_EVENT_REASONS = (

@@ -43,6 +43,7 @@ from agentpay.domain.problem_details import PROBLEM_MEDIA_TYPE
 from agentpay.domain.secret import Secret
 from apps.api.errors import ProblemError
 from apps.api.grant_schemas import ExecuteGrantBody, ExecutionResponse, GrantResponse, render_grant
+from apps.api.openapi_docs import idempotency_key_header, json_request_body, openapi_input
 from apps.api.request_input import (
     AdminRequest,
     BodyRule,
@@ -77,6 +78,10 @@ _EXECUTE_ERRORS: dict[int | str, dict[str, Any]] = {
         **_PROBLEM,
     },
 }
+_EXECUTE_DOCS = openapi_input(
+    parameters=[idempotency_key_header()],
+    request_body=json_request_body(ExecuteGrantBody, required=True),
+)
 _REVOKE_ERRORS: dict[int | str, dict[str, Any]] = {
     400: {"description": "Idempotency-Key sent (not accepted here)", **_PROBLEM},
     401: {"description": "Missing or unusable credential", **_PROBLEM},
@@ -140,6 +145,7 @@ def authorizations_router(
             202: {"model": ExecutionResponse, "description": "Claimed; status PENDING"},
             **_EXECUTE_ERRORS,
         },
+        openapi_extra=_EXECUTE_DOCS,
     )
     def execute_grant(
         grant_id: str, given: Annotated[AdminRequest[AgentContext], Depends(execute_input)]

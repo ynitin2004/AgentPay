@@ -9,7 +9,9 @@
 > re-issue and revocation, execute, execution read, execution lifecycle, and the merchant
 > simulator's own API; task M5-01, §17) and **M6** (rate limits, §18; the operator exit from
 > `RECONCILIATION_REQUIRED` as seen through the API, §17.9–§17.10; task M6-01b; M6 adds no
-> route). Endpoints of later milestones are not specified here until their design task (M7-01, ...).
+> route) and **M7** (`GET /v1/audit-events` and `GET /v1/humans/me`, §19; task M7-00; the console that reads them is
+> `docs/CONSOLE.md`, M7-02). Endpoints of later milestones are not specified here until their
+> design task (M8-01, ...).
 
 Sources: plan §7 (API surface), §9 (security), A1–A3, A22; ADR-014, 015, 016, 023, 035, 056,
 057, 058; `docs/PRD.md` §4; `docs/ARCHITECTURE.md` §5 and §11; `docs/SECURITY.md`;
@@ -1220,6 +1222,9 @@ including `platform_admin`) can reach them over HTTP:
   the platform operator (audit actor `operator`, ADR-064). Its result is visible to API callers
   only through `GET /v1/executions/{execution_id}` and the purchase representation (§17.11).
 
+**M7 adds two routes,** `GET /v1/audit-events` (human, `tenant_admin` or `approver`) and
+`GET /v1/humans/me` (human, no role required), §19.6.
+
 FastAPI also serves `/openapi.json`, `/docs`, and `/redoc` by default; see OQ-7.
 
 ---
@@ -2413,9 +2418,9 @@ exposed through the API.
 | `authority_grant` | 60 | **Fail closed**: `503 rate_limit_unavailable` | `POST /v1/tenants`; `POST /v1/agents`; `PATCH /v1/agents/{agent_id}`; `PUT /v1/agents/{agent_id}/policies`; `POST /v1/purchase-requests/{request_id}/approve`; `POST /v1/purchase-requests/{request_id}/authorization`; `POST /v1/authorizations/{grant_id}/execute` |
 | `authority_removal` | 60 | Fail open | `POST /v1/purchase-requests/{request_id}/deny`; `POST /v1/authorizations/{grant_id}/revoke`; `POST /v1/agents/{agent_id}/revoke`; `POST /v1/agents/{agent_id}/credentials/rotate` |
 | `purchase_create` | 60 | Fail open | `POST /v1/purchase-requests` |
-| `read` | 600 | Fail open | `GET /v1/agents`; `GET /v1/agents/me`; `GET /v1/agents/{agent_id}`; `GET /v1/agents/{agent_id}/policies/current`; `GET /v1/agents/{agent_id}/policies/versions`; `GET /v1/purchase-requests`; `GET /v1/purchase-requests/{request_id}`; `GET /v1/approvals`; `GET /v1/executions/{execution_id}` |
+| `read` | 600 | Fail open | `GET /v1/agents`; `GET /v1/agents/me`; `GET /v1/agents/{agent_id}`; `GET /v1/agents/{agent_id}/policies/current`; `GET /v1/agents/{agent_id}/policies/versions`; `GET /v1/purchase-requests`; `GET /v1/purchase-requests/{request_id}`; `GET /v1/approvals`; `GET /v1/executions/{execution_id}`; from M7 `GET /v1/audit-events` and `GET /v1/humans/me` (§19) |
 
-Seven + four + one + nine = the 21 `/v1` routes of §10. Not limited: `GET /healthz`, `GET
+Seven + four + one + nine = the 21 `/v1` routes of §10 (M7 makes it eleven `read` routes, 23 in all, §19.6). Not limited: `GET /healthz`, `GET
 /readyz`, `/metrics` (M6-07), `/openapi.json`, `/docs`, `/redoc` (none authenticates), the merchant
 simulator, the workers and the operator CLIs. The class is a property of the matched route
 (method and path template), never of the body: a `PATCH /v1/agents/{agent_id}` that suspends an
@@ -2534,3 +2539,290 @@ Each is the reading most consistent with the ADR text; none adds a decision.
 | M6-00b / ADR-144: `RECONCILIATION_REQUIRED → SUCCEEDED/FAILED` by operator resolution only, visible through `GET /v1/executions/{id}` | §17.9 "Operator resolution", §17.10 execution and purchase rows, §17.5 `status` note, §17.14 audit row |
 | DLQ replay and `resolve-execution` are operator CLIs, not routes | §10 M6 note |
 | Gate: a recovery drill leaves no unreconciled execution (API view) | §17.9 operator resolution; §17.10 (the only exits) |
+
+---
+
+## 19. Audit history (M7, task M7-00)
+
+Sources: plan §7 ("`GET /v1/audit-events` — filtered tenant-scoped audit history"), §9, §10
+(INV-6, INV-7), A26; ADR-010, ADR-039, ADR-056, ADR-058, ADR-062, ADR-065, ADR-096, ADR-099,
+ADR-145; Q8 (answered by the user 2026-12-24: first M7 task); `docs/DATA_MODEL.md` §3.6 (table),
+§11.1, §16.12, §17.11, §18.11, §19.16, §20.15 (action catalogue and `metadata` keys). M7 adds this
+route and `GET /v1/humans/me` (§19.10), and no request body field. Where this section needed a choice no ADR records, it writes
+the recommendation in; every question was answered on 2026-12-28 (§19.9), so the text below reads
+as decided. M7 also adds `GET /v1/humans/me` (§19.10, OQ-M7-7).
+
+### 19.1 `GET /v1/audit-events` — the tenant's audit history (plan §7)
+
+| Item | Contract |
+| --- | --- |
+| Identity | Human with `tenant_admin` **or** `approver` in its tenant (server-side, ADR-056). Any agent credential, whatever its scopes → `403 principal_type_not_allowed` (R12, recorded `access.denied`). Human with neither role — including a `platform_admin` with no membership and a human with no membership → `403 insufficient_role` with `required_role: approver` (R14; the least role that is enough, as §6.15 already reports). No role claim in the token is read (§3.3). |
+| Tenant | Always the caller's tenant from its membership (§3.1). No header, query parameter, cursor or path value selects a tenant. A row of another tenant is never returned, whatever the filters or cursor. |
+| Which rows | Rows of `audit_events` (DATA_MODEL §3.6) of the caller's tenant. **`security_events` rows are never returned** by this or any route: they have no tenant, or belong to a failure before a tenant was proven (ADR-058). Visibility by role (OQ-M7-1, answered by the user 2026-12-28): a caller holding `tenant_admin` (with or without `approver`) sees every row of its tenant. A caller holding only `approver` sees only rows whose `resource_type` is `purchase_request` or `spending_reservation` (purchase, approval, grant, execution and hold history); rows with any other `resource_type`, or with `resource_type` null (rejection rows such as `access.denied`, `request.rejected`), are never returned to it. So the endpoint never shows an approver what §6.5–§6.13 already refuse it (agent, credential, membership and policy administration). The exact rule is in §19.1a. The role set is read on every request, never from the cursor. |
+| Query | `resource_type`, `resource_id`, `action`, `occurred_from`, `occurred_before`, `limit`, `cursor` (§19.2). All optional. |
+| Ordering | `occurred_at` descending, then `audit_event_id` descending (unique tie-breaker; the `audit_events_tenant_created_idx` order). Newest first. |
+| Response `200` | `{"data": [AuditEvent, ...], "next_cursor": ...}` (§1.5 envelope; representation §19.3). A filter that matches nothing → `200` with `data: []`. |
+| Idempotency | `Idempotency-Key` has no meaning on `GET` and is ignored (§5.1). |
+| State effect | None. No state machine moves. Reading is not itself audited (no read of any other route is); rejections are recorded as §3.5 (R12, R14, R18). |
+| Rate limit | Class `read` (600 per principal per 60 s, fail open; ADR-145, §18.2). |
+| Never settable | Nothing is settable (read-only, no body). `tenant_id`, `agent_id`, `actor_type`, `actor_id`, `id`, `created_at` as query parameters → `422 forbidden_field` (§1.4 server-owned set applies to query strings; R18, recorded `request.rejected`). Any other unknown parameter → `422 validation_error`. There is no actor filter (OQ-M7-2). |
+
+Order of checks (§1.6): route; authentication (`401`, `503 authentication_unavailable`); rate
+limit (step 3a: `429 rate_limited`; the `read` class never returns `503 rate_limit_unavailable`);
+principal type (`403 principal_type_not_allowed`); role (`403 insufficient_role` when the human
+holds neither role); query: `forbidden_field`, then `validation_error`, then `invalid_cursor`;
+then the approver resource-type check of §19.1a (`403 insufficient_role`, `required_role:
+tenant_admin`). That last check needs the validated `resource_type`, so it runs after step 6
+instead of at step 5; it is the only check of this route outside the §1.6 order.
+
+There is no resource lookup and no state precondition: a `resource_id` that names nothing in the
+tenant (or names another tenant's resource) gives an empty page, never `404`, so the filter is not
+an existence oracle (as the `agent_id` filter of §6.15).
+
+Errors: `400 invalid_cursor`, `401` (R1–R11), `403` (R12, R14, and §19.1a), `422`
+(`validation_error`, `forbidden_field`), `429 rate_limited`, `500 internal_error`, `503
+authentication_unavailable`. No new error code.
+
+### 19.1a Approver row restriction (OQ-M7-1, user 2026-12-28)
+
+Let *A* = {`purchase_request`, `spending_reservation`}.
+
+| Caller's roles | `resource_type` sent | Result |
+| --- | --- | --- |
+| `tenant_admin` (with or without `approver`) | any valid value, or none | All matching rows of the tenant |
+| `approver` only | none | Only rows whose `resource_type` is in *A*; rows with another type or a null type are excluded in the query (never by trimming a page after reading it, which would give short pages) |
+| `approver` only | a value in *A* | Matching rows (all of them are in *A*) |
+| `approver` only | a valid value outside *A* (`tenant`, `agent`, `agent_credential`, `tenant_membership`, `policy_version`, `authorization_grant`, `execution_attempt`) | **`403 insufficient_role`** with `required_role: tenant_admin`, recorded as R14 (`access.denied`, `required: tenant_admin`). Not an empty page: the value set is public (§19.2), so the refusal reveals no tenant data, and an explicit refusal tells the client the history exists but is not theirs to read, where an empty page would look like "nothing happened" |
+
+The restriction is applied on every page from the roles read for that request. A cursor issued to a
+tenant admin and presented by an approver-only human pages only within *A* (filters unchanged, so
+the cursor is accepted; the rows are narrowed). Losing `tenant_admin` between pages narrows the
+next page the same way.
+
+### 19.2 Query parameters
+
+| Parameter | Type | Rule |
+| --- | --- | --- |
+| `resource_type` | string | Exactly one of the values `audit_events_resource_type_valid` admits: `tenant`, `agent`, `agent_credential`, `tenant_membership`, `policy_version`, `purchase_request`, `spending_reservation`, `authorization_grant`, `execution_attempt`. Anything else → `422 validation_error`. A later migration that widens the `CHECK` widens this list in the same change |
+| `resource_id` | UUID string | Canonical or any case; compared in lower-case canonical form. Not a UUID → `422 validation_error` (it is a query filter, not a path segment, so §6.7's "non-UUID path → 404" does not apply). **Requires `resource_type`**; `resource_id` alone → `422 validation_error`, because the same UUID can name only one resource but a row's `resource_id` means nothing without its type |
+| `action` | string | One action, exact match. Must match the stored format `^[a-z][a-z_]*(\.[a-z][a-z_]*)+$` and be at most 64 characters, else `422 validation_error`. A well-formed action that is not in the current catalogue is not an error: it matches nothing (`data: []`), so a client written against a later catalogue does not break. Sent more than once → `422 validation_error` |
+| `occurred_from` | timestamp | Inclusive lower bound on `occurred_at` (`>=`). RFC 3339 with an explicit offset (`Z` or `±hh:mm`); a value without an offset, or with more than microsecond precision, → `422 validation_error`. Normalised to UTC |
+| `occurred_before` | timestamp | Exclusive upper bound on `occurred_at` (`<`). Same format rules. With both bounds, `occurred_from` must be earlier than `occurred_before`, else `422 validation_error`. No maximum range |
+| `limit` | integer | §1.5: 1–100, default 50 |
+| `cursor` | string | §1.5 and ADR-065, below |
+
+Every parameter may appear at most once (`422 validation_error` otherwise). Half-open time bounds
+let a client tile a period without gaps or overlaps.
+
+**Cursor (ADR-065).** Opaque, unsigned. It encodes the position of the last row returned
+(`occurred_at` at microsecond precision and `audit_event_id`) and the filters it was issued for
+(`resource_type`, canonical `resource_id`, `action`, and both bounds in UTC microseconds). The next
+page is the rows strictly after that position in the §19.1 order, under the same filters. A cursor
+that is not well formed, or whose recorded filters differ from the request's → `400
+invalid_cursor`. `limit` is not bound and may change between pages (as on the existing lists). The
+cursor carries no tenant and no role: tenant scope and the approver row restriction are re-applied
+from the principal on every page, so a cursor taken from tenant A pages only within B when a tenant-B
+caller presents it, and an edited but well-formed cursor only pages elsewhere within the caller's
+visible rows.
+
+**Consistency.** Each page is one read-only statement. `occurred_at` is set by the writer before
+its transaction commits, so a row can become visible after a newer row was already read (two
+writers committing in the opposite order). The list is history, not a stream: a client that needs
+every row of a period reads it again once the period has passed. Nothing in this route waits for or
+orders concurrent writers.
+
+### 19.3 The AuditEvent representation
+
+| Field | Type | Source column | Notes |
+| --- | --- | --- | --- |
+| `audit_event_id` | UUID | `id` | UUIDv7 (ADR-062) |
+| `occurred_at` | timestamp | `created_at` | When the audited change was recorded; RFC 3339 UTC with microseconds (§1.1). Named `occurred_at` because `created_at` is in the server-owned set (§1.4) and would be refused as a filter name |
+| `actor` | object | `actor_type`, `actor_id` | `{"actor_type": "agent" \| "human" \| "operator" \| "system", "actor_id": UUID or null}`. `actor_id` is the agent's ID or the human principal's ID; `null` exactly for `operator` (CLI, ADR-064) and `system` (janitor, worker; ADR-096). Clients must tolerate actor types added later. No name, issuer or subject: none is stored on the row |
+| `action` | string | `action` | Catalogue: DATA_MODEL §11.1, §16.12, §17.11, §18.11, §19.16, §20.15. Clients must tolerate actions added later |
+| `resource_type` | string or `null` | `resource_type` | §19.2 values; `null` for rows that name no resource (`access.denied`, `request.rejected`) |
+| `resource_id` | UUID or `null` | `resource_id` | `null` when the row names no resource, or when an R17 request named no valid UUID |
+| `correlation_id` | string | `correlation_id` | Joins the row to the request, its response header and its log lines (§1.2) |
+| `metadata` | object | `metadata` | The stored object, filtered by the read rule below. Amounts appear as `amount_minor` JSON integers beside `currency` in the same object (§1.7) |
+
+**Metadata read rule.** The stored keys are already an allow-list per action, written by
+`agentpay.audit`, and never hold a secret, token, credential, grant hash, note, `purpose` or
+`description` (§9, §16.9, §17.14; DATA_MODEL §11.1). The read path applies a second allow-list per
+action, equal to the write allow-list **minus `idempotency_key_sha256`** (OQ-M7-3); any
+stored key not on the read allow-list for its action, or any action the server does not know, is
+dropped from `metadata` and the row is still returned. Defence in depth, not the primary control.
+
+**Never returned** by this route, for any caller:
+
+- `security_events` rows, and any of their columns (`client_address`, `request_path`,
+  `human_issuer`, `human_subject`, presented credential IDs of unknown credentials).
+- `tenant_id` (always the caller's own tenant; returning it adds nothing).
+- `idempotency_key_sha256` from the `*.idempotency_conflict` actions (OQ-M7-3).
+- Anything that is never stored on an audit row and so cannot leak through it: agent credential
+  secrets or hashes, grant tokens or hashes, JWTs, idempotency keys, approval notes, purchase
+  `purpose` and `description`, policy snapshots, request hashes, bucket counters and limits.
+- For an approver-only caller, every row outside the §19.1a set *A*.
+
+Example (approver reading the timeline of the §16.2 request,
+`?resource_type=purchase_request&resource_id=019412a7-3c5e-7b20-9f41-6d8e2a0c4b13`):
+
+```json
+{
+  "data": [
+    {
+      "audit_event_id": "01941302-1a7c-7d10-b3e4-6f2a9c0d8e51",
+      "occurred_at": "2026-12-18T10:20:00.004512Z",
+      "actor": {"actor_type": "human", "actor_id": "3c1e7f20-9d4b-4a6e-8f02-1b5c7d9e2a48"},
+      "action": "approval.approved",
+      "resource_type": "purchase_request",
+      "resource_id": "019412a7-3c5e-7b20-9f41-6d8e2a0c4b13",
+      "correlation_id": "b2f0c1d4-7e3a-4c95-8a61-0d9e2f4b7c38",
+      "metadata": {
+        "approval_id": "01941301-8b2a-7c4e-a1d0-3f6e9b2c5a71",
+        "action": "APPROVE",
+        "outcome": "APPROVED",
+        "reservation_id": "019412a7-3c60-7a11-8e02-5b1d9c3f0a27",
+        "reservation_status": "HELD",
+        "revalidation_decision": "REQUIRE_HUMAN_APPROVAL",
+        "revalidation_reason_codes": ["AMOUNT_ABOVE_APPROVAL_THRESHOLD"],
+        "revalidation_policy_version_id": "5e2b9d14-0c7a-4f38-b6e1-9a3d2c4f8e05"
+      }
+    },
+    {
+      "audit_event_id": "019412a7-3c61-7f02-9d15-2e8b4a6c1f90",
+      "occurred_at": "2026-12-18T10:05:00.002871Z",
+      "actor": {"actor_type": "agent", "actor_id": "8d4e2a10-5c3b-4f9e-a7d2-0b1c6e9f3a24"},
+      "action": "purchase_request.created",
+      "resource_type": "purchase_request",
+      "resource_id": "019412a7-3c5e-7b20-9f41-6d8e2a0c4b13",
+      "correlation_id": "4a7d2e90-1c3b-4f68-9e05-7b2c8d1a6f43",
+      "metadata": {
+        "decision": "REQUIRE_HUMAN_APPROVAL",
+        "reason_codes": ["AMOUNT_ABOVE_APPROVAL_THRESHOLD"],
+        "policy_version_id": "5e2b9d14-0c7a-4f38-b6e1-9a3d2c4f8e05",
+        "merchant_id": "merchant-flipkart-demo",
+        "amount_minor": 6499900,
+        "currency": "INR",
+        "reservation_id": "019412a7-3c60-7a11-8e02-5b1d9c3f0a27",
+        "budget_period": "2026-12-18"
+      }
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+**What a purchase timeline holds.** Every M4 and M5 action, and `purchase_request.created`,
+`purchase_request.expired`, `purchase_request.revalidation_denied` and `purchase_request.cancelled`,
+name the purchase request as their resource (DATA_MODEL §18.11, §19.16), so
+`resource_type=purchase_request&resource_id=<request_id>` returns the request's history.
+`reservation.expired` names the reservation (`spending_reservation`), not the request; it is always
+written beside `purchase_request.expired`, whose metadata carries the same `reservation_id` and
+`reservation_status`, so the request's timeline still shows that the hold expired. There is no
+"related to" filter in M7 (OQ-M7-4).
+
+### 19.4 Transactions and storage notes for M7-00 (`architect`, `developer`)
+
+- Read-only, one statement per page, as the application role; no lock. No network call.
+- The existing index `(tenant_id, created_at DESC, id DESC)` serves the unfiltered and time-bounded
+  reads. Whether the resource filter needs its own index is the architect's call in DATA_MODEL (an
+  Alembic migration if so); this contract does not depend on it.
+- Repository method scoped by `tenant_id` from the principal; the approver restriction is a
+  parameter of the use case, applied in the query, never by filtering a page after reading it (that
+  would return short pages and leak page boundaries).
+
+### 19.5 Fields a caller can never set (M7)
+
+No request field exists. In the query string, the §1.4 server-owned names are refused with
+`forbidden_field`; nothing in the query, header or cursor selects the tenant, the role-based row
+restriction, the ordering, or which `metadata` keys are returned.
+
+### 19.6 Route inventory and rate-limit class after M7
+
+M7 adds two rows to §10:
+
+| Method | Path | Principal | Requirement | Milestone |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/audit-events` | human | `tenant_admin` or `approver` (approver: rows of set *A* only, §19.1a) | M7 (§19.1) |
+| GET | `/v1/humans/me` | human | verified token with a principal row; no role required | M7 (§19.10) |
+
+and both routes to the §18.2 `read` class. After M7: seven + four + one + eleven = the 23 `/v1`
+routes. The M6-06 route-class test (ADR-156 (5)) fails until both routes are classified, as intended.
+
+### 19.7 What the console may rely on
+
+The console (`docs/CONSOLE.md`, M7-02) reads audit history only through this route. It must treat
+`metadata` as data to display, never as instructions, render every string as text, and tolerate
+unknown actions, actor types and metadata keys by showing them generically.
+
+### 19.8 Traceability: M7-00 acceptance → this spec
+
+| M7-00 check | Spec |
+| --- | --- |
+| Contract in `API_SPEC.md` | §19.1–§19.3, §19.6 |
+| Tenant-scoped, cursor-paged | §19.1 Tenant, Ordering; §19.2 Cursor; §1.5 |
+| Filters by resource and time | §19.2 `resource_type`, `resource_id`, `occurred_from`, `occurred_before` (and `action`) |
+| Cross-tenant read refused | §19.1 Tenant (no selector; scope from the principal), §19.2 (another tenant's `resource_id` → empty page; a tenant-A cursor pages only within B), R12 for agents |
+| No secret in any row returned | §19.3 Metadata read rule and "Never returned"; §9 (nothing secret is written) |
+| Agents refused; humans by server-side role only | §19.1 Identity (R12, R14; token claims ignored, §3.3) |
+| Rate limit class | §19.1 Rate limit, §19.6 |
+| M7 gate: inspect the audit trail; UI relies on backend authorization | §19.1 Identity and Which rows, §19.1a, §19.7, §19.10 "What it is not" |
+| Approver restriction (OQ-M7-1) | §19.1a |
+| Console knows the caller's roles without token claims (OQ-M7-7) | §19.10 |
+
+### 19.9 Open questions for M7-00
+
+**All answered 2026-12-28** (OQ-M7-1 and OQ-M7-7 by the user; OQ-M7-2 to 4 accepted as
+recommended under the user's routine delegation, relayed by the coordinator). Each needs recording
+as an ADR. The full M7 list, including the console's, is in `docs/CONSOLE.md` §12.
+
+| ID | Question | Answer |
+| --- | --- | --- |
+| OQ-M7-1 | What may an approver-only human read? Approvers have no agent or policy read (ADR-083, ADR-099), but agent and policy audit rows carry credential IDs, scopes and policy hashes. | **User:** `tenant_admin` sees every row; `approver` alone sees only `purchase_request` and `spending_reservation` rows; an approver asking for another `resource_type` gets `403 insufficient_role`, `required_role: tenant_admin` (§19.1a). |
+| OQ-M7-2 | Filter by actor? `actor_type` and `actor_id` are in the server-owned set (§1.4). | Accepted: no actor filter in M7. |
+| OQ-M7-3 | Return `idempotency_key_sha256` (conflict rows)? | Accepted: withheld from the API (operators only). |
+| OQ-M7-4 | Should a purchase timeline also return `reservation.expired` (resource = reservation)? | Accepted: no new filter; `purchase_request.expired` records the hold's expiry. |
+| OQ-M7-7 | A human "who am I" endpoint for the console? | **User:** yes, `GET /v1/humans/me` (§19.10). |
+
+### 19.10 `GET /v1/humans/me` — the calling human's identity and roles (M7, OQ-M7-7)
+
+Why: the console needs the signed-in person's tenant and server-side roles to choose its screens
+without probing other routes (each refused probe writes an `access.denied` row) and without reading
+token claims (§3.3). §6.10 deferred a human "who am I" to M7.
+
+| Item | Contract |
+| --- | --- |
+| Identity | Human JWT verified as §3.3, whose (`iss`, `sub`) has a `human_principals` row. No role and no membership required. Any agent credential → `403 principal_type_not_allowed` (R12, recorded `access.denied` in the agent's tenant). A verified token with **no principal row** (a person the CLI never seeded) → `403 insufficient_role` with `required_role: approver`, recorded in `security_events` (`insufficient_role`, R14 without a tenant), as ADR-156 (1) already treats such humans on every limited route; nothing about the identity is returned |
+| Request | No body; no query parameter. `tenant_id`, `agent_id`, `role`, `roles`, `platform_admin`, `actor_type`, `actor_id`, `id` as query parameters → `422 forbidden_field` (R18); any other parameter → `422 validation_error`. No header other than `Authorization` changes the answer (§1.4) |
+| Idempotency | `Idempotency-Key` ignored (`GET`, §5.1) |
+| State effect | None. Not audited (reads are not). Does not create a principal row (ADR-061: only the CLI does) |
+| Rate limit | Class `read` (§18.2). The key is the human principal's ID; a token with no principal row is not counted (ADR-156 (1)) |
+| Routing | `/v1/humans/me` is a fixed path; no `/v1/humans/{id}` route exists, and none is added |
+| Response `200` | Below, `Cache-Control: no-store`. Read from PostgreSQL on every call; never from token claims, never cached |
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `human_principal_id` | UUID | The `actor_id` on this person's audit rows and on `approval.approver` / `created_by` |
+| `subject` | string | The verified `sub`, as stored |
+| `tenant_id` | UUID or `null` | The tenant of the person's membership (at most one, ADR-059 (1)); `null` when the person has no membership |
+| `roles` | array of string | Server-side roles in that tenant, in the fixed order `tenant_admin`, `approver`; `[]` when none or no membership. Clients must tolerate roles added later |
+| `platform_admin` | boolean | The server-side flag (ADR-057). Grants no tenant access (§3.1) |
+
+```json
+{
+  "human_principal_id": "3c1e7f20-9d4b-4a6e-8f02-1b5c7d9e2a48",
+  "subject": "approver-a",
+  "tenant_id": "2b0c6f3e-9a41-4d7e-8f15-3c2a1b9d0e77",
+  "roles": ["approver"],
+  "platform_admin": false
+}
+```
+
+Not returned: the issuer, any token claim, membership row IDs, timestamps, other people's data.
+
+Errors: `401` (R1–R11), `403` (R12; no principal row as above), `422` (`validation_error`,
+`forbidden_field`), `429 rate_limited`, `500 internal_error`, `503 authentication_unavailable`.
+
+**What it is not.** The response describes the caller; it authorizes nothing. Every other route
+still checks roles itself on every request (§3.3), so a console that shows a control because
+`roles` contained a role still gets `403` if the role was removed a moment later. Clients use it to
+choose what to show, never to decide what is allowed.

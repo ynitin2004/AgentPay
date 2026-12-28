@@ -30,6 +30,13 @@ from agentpay.identity.agents import AgentStatus, validate_patch
 from agentpay.identity.credentials import validate_lifetime_days
 from agentpay.identity.principals import AgentPrincipal
 from agentpay.identity.scopes import validate_scopes
+from apps.api.openapi_docs import (
+    cursor_parameter,
+    enum_query_parameter,
+    json_request_body,
+    limit_parameter,
+    openapi_input,
+)
 from apps.api.pagination import InvalidCursorError, decode_agent_cursor, encode_agent_cursor
 from apps.api.request_input import (
     AdminRequest,
@@ -78,6 +85,16 @@ _CONFLICT: dict[int | str, dict[str, Any]] = {409: {"description": "Conflict", *
 
 _LIST_QUERY = frozenset({"status", "limit", "cursor"})
 _DEFAULT_LIMIT = 50
+_LIST_DOCS = openapi_input(
+    parameters=[
+        enum_query_parameter("status", AgentStatus, "Only agents in this state."),
+        limit_parameter(minimum=MIN_PAGE_SIZE, maximum=MAX_PAGE_SIZE, default=_DEFAULT_LIMIT),
+        cursor_parameter(),
+    ]
+)
+_REGISTER_DOCS = openapi_input(request_body=json_request_body(RegisterAgentRequest, required=True))
+_UPDATE_DOCS = openapi_input(request_body=json_request_body(UpdateAgentRequest, required=True))
+_ROTATE_DOCS = openapi_input(request_body=json_request_body(RotateCredentialRequest, required=True))
 
 
 class PresentedCredential(BaseModel):
@@ -154,6 +171,7 @@ def agents_router(
         status_code=201,
         summary="Register an agent and issue its first credential (shown once).",
         responses={**_WRITE_ERRORS, **_CONFLICT},
+        openapi_extra=_REGISTER_DOCS,
     )
     def register_agent(
         given: Annotated[AdminRequest[AdminContext], Depends(register_input)], response: Response
@@ -177,6 +195,7 @@ def agents_router(
         "",
         summary="List the tenant's agents, newest first, by keyset cursor.",
         responses={**_AUTH_ERRORS, 400: {"description": "Invalid cursor", **_PROBLEM}},
+        openapi_extra=_LIST_DOCS,
     )
     def list_agents(
         given: Annotated[AdminRequest[AdminContext], Depends(list_input)],
@@ -243,6 +262,7 @@ def agents_router(
         "/{agent_id}",
         summary="Change an agent's name or status (ACTIVE or SUSPENDED).",
         responses={**_WRITE_ERRORS, **_NOT_FOUND, **_CONFLICT},
+        openapi_extra=_UPDATE_DOCS,
     )
     def update_agent(
         agent_id: str, given: Annotated[AdminRequest[AdminContext], Depends(update_input)]
@@ -276,6 +296,7 @@ def agents_router(
         status_code=201,
         summary="Retire the current credential and issue a new one (shown once).",
         responses={**_WRITE_ERRORS, **_NOT_FOUND, **_CONFLICT},
+        openapi_extra=_ROTATE_DOCS,
     )
     def rotate_credential(
         agent_id: str, given: Annotated[AdminRequest[AdminContext], Depends(rotate_input)]

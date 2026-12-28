@@ -14,6 +14,7 @@ from agentpay.infrastructure.db.observed_unit_of_work import (
     business_metric_catalogue,
     observed_unit_of_work_factory,
 )
+from agentpay.infrastructure.db.repositories import SqlAuditEventReader
 from agentpay.infrastructure.grant_keyring import grant_keyring_from_settings
 from agentpay.infrastructure.jwt_verifier import (
     UnconfiguredTokenVerifier,
@@ -25,6 +26,7 @@ from agentpay.observability.metrics import BusinessMetrics, HttpMetrics
 from agentpay.observability.tracing import configure_tracing, shutdown_tracing
 from apps.api.app import (
     agent_auth_services,
+    audit_services,
     authentication_metrics,
     create_app,
     grant_services,
@@ -104,6 +106,12 @@ def build_app(settings: Settings | None = None) -> FastAPI:
         ),
         http_metrics=HttpMetrics(metrics.registry),
         limiter=limiter,
+        audits=audit_services(
+            uow_factory,
+            SqlAuditEventReader(engine),
+            metrics.rejection_record_failures,
+            metrics.security_events,
+        ),
     )
 
 

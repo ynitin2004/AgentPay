@@ -79,7 +79,7 @@ ROUTE_CLASSES: Final[Mapping[tuple[str, str], RateLimitClass]] = {
     ("POST", "/v1/agents/{agent_id}/credentials/rotate"): _REMOVAL,
     # purchase_create (1)
     ("POST", "/v1/purchase-requests"): RateLimitClass.PURCHASE_CREATE,
-    # read (9)
+    # read (11)
     ("GET", "/v1/agents"): _READ,
     ("GET", "/v1/agents/me"): _READ,
     ("GET", "/v1/agents/{agent_id}"): _READ,
@@ -89,8 +89,11 @@ ROUTE_CLASSES: Final[Mapping[tuple[str, str], RateLimitClass]] = {
     ("GET", "/v1/purchase-requests/{request_id}"): _READ,
     ("GET", "/v1/approvals"): _READ,
     ("GET", "/v1/executions/{execution_id}"): _READ,
+    # M7 (API_SPEC §19.6).
+    ("GET", "/v1/audit-events"): _READ,
+    ("GET", "/v1/humans/me"): _READ,
 }
-"""API_SPEC §18.2: seven + four + one + nine = the 21 ``/v1`` routes of §10."""
+"""API_SPEC §18.2 and §19.6: seven + four + one + eleven = the 23 ``/v1`` routes."""
 
 RATE_LIMITED_DETAIL: Final = (
     "Too many requests. Retry after the number of seconds in the Retry-After header."

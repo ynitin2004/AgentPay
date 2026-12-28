@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends
 from agentpay.application.context import PlatformAdminContext
 from agentpay.application.errors import ApplicationError
 from agentpay.domain.problem_details import PROBLEM_MEDIA_TYPE
+from apps.api.openapi_docs import json_request_body, openapi_input
 from apps.api.request_input import AdminRequest, BodyRule, InputRules, admin_input, validate_body
 from apps.api.schemas import CreateTenantRequest, TenantResponse
 from apps.api.services import IdentityAdminServices
@@ -47,6 +48,9 @@ def tenants_router(
             422: {"description": "Server-owned field or invalid input", **_PROBLEM},
             503: {"description": "Authentication cannot complete", **_PROBLEM},
         },
+        openapi_extra=openapi_input(
+            request_body=json_request_body(CreateTenantRequest, required=True)
+        ),
     )
     def create_tenant(
         given: Annotated[AdminRequest[PlatformAdminContext], Depends(create_input)],

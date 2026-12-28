@@ -42,6 +42,7 @@ from agentpay.application.repositories import (
     AgentRow,
     AgentWithCredential,
     ApprovalRow,
+    AuditEventRow,
     BudgetBucketRow,
     CredentialRow,
     DispatchedExecution,
@@ -65,6 +66,7 @@ from agentpay.application.repositories import (
     TenantMembershipRow,
     TenantRow,
 )
+from agentpay.audit.actions import ResourceType
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
 from agentpay.domain.execution import AttemptErrorCode, ExecutionStatus, FailureCode
@@ -2380,6 +2382,94 @@ class SqlAuditEventRepository:
                 metadata=dict(record.metadata),
             )
         )
+
+
+_ae = audit_events.c
+
+
+class SqlAuditEventReader:
+    """Implements ``agentpay.application.repositories.AuditEventReader`` (DATA_MODEL §21.2,
+    ADR-169 (1)). Each page is one SELECT on its own connection, in a transaction that is
+    rolled back when the connection closes: nothing is written and no row is locked. Never
+    reads ``security_events`` and never selects ``tenant_id``."""
+
+    def __init__(self, engine: sa.Engine) -> None:
+        self._engine = engine
+
+    def list_for_tenant(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        visible_resource_types: frozenset[ResourceType] | None,
+        resource_type: ResourceType | None,
+        resource_id: uuid.UUID | None,
+        action: str | None,
+        occurred_from: datetime | None,
+        occurred_before: datetime | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[AuditEventRow]:
+        if resource_id is not None and resource_type is None:
+            raise ValueError("a resource_id filter needs its resource_type")
+        # Only the given filters become predicates (no ":x IS NULL OR" forms, which hide the
+        # index choice from the planner). audit_events_tenant_created_idx serves the order;
+        # the M7 resource index serves the resource filter once it exists.
+        statement = sa.select(
+            _ae.id,
+            _ae.created_at,
+            _ae.actor_type,
+            _ae.actor_id,
+            _ae.action,
+            _ae.resource_type,
+            _ae.resource_id,
+            _ae.correlation_id,
+            _ae.metadata,
+        ).where(_ae.tenant_id == tenant_id)
+        if visible_resource_types is not None:
+            # Null resource types never satisfy IN, so rejection rows are excluded too.
+            statement = statement.where(
+                _ae.resource_type.in_(sorted(kind.value for kind in visible_resource_types))
+            )
+        if resource_type is not None:
+            statement = statement.where(_ae.resource_type == resource_type.value)
+        if resource_id is not None:
+            statement = statement.where(_ae.resource_id == resource_id)
+        if action is not None:
+            statement = statement.where(_ae.action == action)
+        if occurred_from is not None:
+            statement = statement.where(
+                _ae.created_at >= sa.literal(occurred_from, _ae.created_at.type)
+            )
+        if occurred_before is not None:
+            statement = statement.where(
+                _ae.created_at < sa.literal(occurred_before, _ae.created_at.type)
+            )
+        if after is not None:
+            after_created_at, after_id = after
+            statement = statement.where(
+                sa.tuple_(_ae.created_at, _ae.id)
+                < sa.tuple_(
+                    sa.literal(after_created_at, _ae.created_at.type),
+                    sa.literal(after_id, _ae.id.type),
+                )
+            )
+        statement = statement.order_by(_ae.created_at.desc(), _ae.id.desc()).limit(limit)
+        with self._engine.connect() as connection:
+            rows = connection.execute(statement).mappings().all()
+        return [
+            AuditEventRow(
+                id=row["id"],
+                created_at=row["created_at"],
+                actor_type=row["actor_type"],
+                actor_id=row["actor_id"],
+                action=row["action"],
+                resource_type=row["resource_type"],
+                resource_id=row["resource_id"],
+                correlation_id=row["correlation_id"],
+                metadata=row["metadata"],
+            )
+            for row in rows
+        ]
 
 
 class SqlSecurityEventRepository:

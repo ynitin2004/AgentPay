@@ -6,6 +6,8 @@ Anything not listed as in scope is out of scope: do not call it for AgentPay wor
 **Audited:** 2026-12-16, from the Claude Code session on the development machine.
 Re-audit at the start of M7 and M9, and whenever a tool is installed or removed.
 
+**M7 re-audit (2026-12-28, M7-01).** The user chose local dev sign-in for M7 (ADR-164), so Supabase stays out until M9-02: the `supabase` skill and MCP server were not used and remain unauthenticated. The frontend skills listed below were available to the design, developer and qa roles for the console. No new tool was installed in M7; the console's npm dependencies (Next.js, React, Vitest, Playwright, axe-core) are project dependencies pinned in `apps/web/package-lock.json`, not agent tools. The `apify` MCP server failed to list its tools in this session and is out of scope for AgentPay.
+
 ## Principles
 
 1. Least privilege: a role gets the tools its stage needs and no others.
