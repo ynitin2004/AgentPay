@@ -21,7 +21,6 @@ import pytest
 from agentpay.agent_runtime.adapter import TrustedToolAdapter
 from agentpay.agent_runtime.api_client import AgentApiClient
 from agentpay.agent_runtime.tools import ToolFailure
-from agentpay.domain.credential_marker import SECRET_PREFIXES
 from agentpay.domain.secret import Secret
 from tests.integration.conftest import (
     REPO_ROOT,
@@ -303,11 +302,6 @@ def test_secret_prefix_sent_directly_is_refused(world: World, member: str, text:
     assert text not in response.text
 
 
-@pytest.mark.xfail(
-    "whsec_" not in SECRET_PREFIXES,
-    reason="P17: whsec_ joins domain.credential_marker.SECRET_PREFIXES in M8-06a (not merged)",
-    strict=True,
-)
 def test_webhook_secret_prefix_sent_directly_is_refused(world: World) -> None:
     response = world.client.post(
         PURCHASES,

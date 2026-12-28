@@ -30,7 +30,6 @@ from agentpay.agent_runtime import adapter as adapter_module
 from agentpay.agent_runtime.adapter import TrustedToolAdapter
 from agentpay.agent_runtime.api_client import AgentApiClient, AgentApiError
 from agentpay.agent_runtime.tools import TOOL_SCHEMAS, ToolFailure, as_json_schema
-from agentpay.domain.credential_marker import SECRET_PREFIXES
 from agentpay.domain.secret import Secret
 
 BASE_URL = "http://agentpay.test"
@@ -431,11 +430,6 @@ def test_secret_prefix_in_text_makes_no_call(
     assert h.calls() == []
 
 
-@pytest.mark.xfail(
-    "whsec_" not in SECRET_PREFIXES,
-    reason="P17: whsec_ joins domain.credential_marker.SECRET_PREFIXES in M8-06a (not merged)",
-    strict=True,
-)
 @pytest.mark.parametrize("member", ["purpose", "description"])
 @pytest.mark.parametrize("disguise", ["plain", "upper", "soft_hyphen", "fullwidth"])
 def test_webhook_secret_prefix_in_text_makes_no_call(
