@@ -1,0 +1,157 @@
+/*
+ * Styles for the agent, policy and audit views (CONSOLE §6.6–§6.8, §8). Colours come from the
+ * shell's custom properties in app/globals.css, which meet WCAG 2.2 AA contrast.
+ */
+
+.fields {
+  display: grid;
+  grid-template-columns: minmax(8rem, max-content) 1fr;
+  gap: 0.25rem 1rem;
+  margin: 0;
+}
+
+.fields dt {
+  font-weight: 600;
+}
+
+.fields dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.section {
+  margin-top: 2rem;
+}
+
+.filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 1rem;
+  align-items: start;
+  margin-bottom: 1.5rem;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.field label {
+  font-weight: 600;
+}
+
+.field input,
+.field select {
+  min-height: 2.25rem;
+  font: inherit;
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--colour-border);
+  border-radius: 4px;
+  background: var(--colour-background);
+  color: var(--colour-text);
+}
+
+.field input:disabled {
+  background: var(--colour-muted-background);
+}
+
+.hint {
+  font-size: 0.875rem;
+  margin: 0;
+}
+
+.fieldError {
+  margin: 0;
+  font-weight: 600;
+  color: #a4161a;
+}
+
+.formActions {
+  display: flex;
+  gap: 0.75rem;
+  align-items: end;
+}
+
+.listFooter {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  align-items: center;
+  margin-top: 1rem;
+}
+
+.inlineList {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+
+.table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.table caption {
+  text-align: left;
+  font-weight: 700;
+  padding-bottom: 0.5rem;
+}
+
+.table th,
+.table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.5rem;
+  border-bottom: 1px solid var(--colour-border);
+}
+
+.table tbody tr:focus-visible {
+  outline-offset: -3px;
+}
+
+/* At narrow widths a table becomes stacked rows (WCAG 1.4.10; CONSOLE §8 reflow). */
+@media (max-width: 40rem) {
+  .table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+  }
+
+  .table tr,
+  .table th,
+  .table td {
+    display: block;
+  }
+
+  .table td[data-label]::before {
+    content: attr(data-label) ": ";
+    font-weight: 600;
+  }
+}
+
+.versionList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.versionItem {
+  border-bottom: 1px solid var(--colour-border);
+  padding: 0.5rem 0;
+}
+
+.versionToggle {
+  text-align: left;
+}
+
+.versionBody {
+  padding: 0.75rem 0 0.75rem 1rem;
+}
+
+/* dt/dd pairs are wrapped in a div (allowed in a dl); the grid lays out the pairs themselves. */
+.fields > div {
+  display: contents;
+}
