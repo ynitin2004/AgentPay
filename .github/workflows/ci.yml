@@ -166,7 +166,8 @@ jobs:
     # The name predates the concurrency step; kept so any required status check still matches.
     name: Integration tests (Testcontainers)
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # M8's webhook suites took the job from about 19 to about 35 minutes; 50 leaves headroom.
+    timeout-minutes: 50
     # Testcontainers uses the runner's Docker daemon. REQUIRE_DOCKER turns a missing daemon
     # into errors, so this job can never pass with every test skipped. The harness generates
     # its own role passwords and ignores AGENTPAY_* from the environment (tests/integration/conftest.py).
