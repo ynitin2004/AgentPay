@@ -15,7 +15,7 @@ Contents: 1 Principles · 2 Topology · 3 Module map · 4 Layer contracts · 5 T
 6 Request path · 7 Approval path · 8 Grant and execution path · 9 Event path ·
 10 Lock order · 11 Cross-cutting rules · 12 HLD vs plan differences · 13 Plan gaps · 14 Build map ·
 15 Identity (M1) · 16 Events (M6) · 17 Rate limiting (M6) · 18 Recovery and reconciliation (M6) ·
-19 Approval console (M7)
+19 Approval console (M7) · 20 Demo agent and signed webhooks (M8)
 
 ---
 
@@ -108,9 +108,10 @@ flowchart LR
 | Execution worker | `apps/worker`, role `execution-worker` (`python -m apps.worker execution`) | Dispatches claimed executions to the simulator, retries, settles results; from M6 also consumes `execution.requested` as a wake-up (§16.5, ADR-143) | PostgreSQL, simulator; Redpanda from M6 | M5 |
 | Janitor | `apps/worker`, role `janitor` | Idempotency retention (M2), reservation and request expiry (M3, M4), grant expiry and stale-execution sweep (M5, ADR-051) | PostgreSQL | M2 (M2-11): `python -m apps.worker`, Compose service `worker` |
 | Outbox publisher | `apps/worker`, role `publisher` (`python -m apps.worker publisher`, Compose service `outbox-publisher`) | Claims due outbox rows with a lease, publishes them with no transaction open, marks them after broker ack (§16.3, ADR-141) | PostgreSQL, Redpanda | M6 |
-| Webhook sender | `apps/worker`, role `webhook-sender` | Signed customer webhooks | PostgreSQL | M8, only if M8-05 says yes |
+| Webhook sender | `apps/worker`, role `webhooks` (`python -m apps.worker webhooks`, Compose service `webhook-sender`) | Fan-out consumer creates one delivery per subscribed endpoint from committed events; attempt loop claims due deliveries with a lease, signs, sends with no transaction open, records the outcome (§20.3, ADR-182, ADR-186) | PostgreSQL, Redpanda, tenant receivers over HTTPS | M8 (M8-05: yes, ADR-176) |
 | Merchant simulator | `apps/merchant_simulator` (G3) | Simulated purchase; one durable result per `execution_id`; admin-only scenario config | Its own database and role in the same PostgreSQL (ADR-116, ADR-131) | M5 |
-| Agent demo | `apps/agent-demo` | Deterministic scripted agent; optional LLM extraction; trusted tool adapter | API over HTTP only | M8 |
+| Agent demo | `apps/agent_demo` (`python -m apps.agent_demo`; G3) | CLI over `agent_runtime`: deterministic scripted agent; optional LLM extraction; holds only the agent credential (§20.1, ADR-183) | API over HTTP only; LLM provider over HTTPS in LLM mode | M8 |
+| Webhook receiver (demo) | `apps/webhook_receiver`, Compose service in `infra/compose.demo.yaml` only | Reference receiver implementing API_SPEC §21.7 for `make demo` and tests; imports nothing from `agentpay` (ADR-188) | Nothing | M8 |
 | Web console | `apps/web` (Next.js; host-run `npm` in M7, `127.0.0.1:3000`) | Approval queue, purchase detail, approve/deny, policy history, agent status, audit timeline; forwards `/v1/*` unchanged to the API (ADR-165). Decides no authorization (§19) | API over HTTP only; dev token service in the local profile | M7 |
 | Dev token service | `scripts/dev_token_service.py`, Compose service `dev-token-service`, profile `local` only (ADR-164) | Lists seeded people for the local issuer; mints short-lived ES256 tokens with no role or tenant claim. Refuses to start outside `AGENTPAY_ENVIRONMENT=local`; not in the API image | PostgreSQL as `agentpay_token_service`, column SELECT only (ADR-166) | M7 (local only; replaced by Supabase in M9) |
 
@@ -655,7 +656,7 @@ an ADR is proposed.
 | M5 | `authorization`, `execution`, grant issuance, execute claim, execution worker, merchant simulator, stale-execution sweep |
 | M6 | `events`, outbox writes in every state-changing transaction, outbox publisher, consumer base, inbox, DLQ and replay, event-woken execution dispatch, operator resolution of `RECONCILIATION_REQUIRED`, reconciliation command, Redis rate limiting, OpenTelemetry and metrics (§16–§18) |
 | M7 | `GET /v1/audit-events` and `GET /v1/humans/me` (one index, ADR-169, ADR-170); `apps/web` with the same-origin forwarder; local dev token service and its DB role (§19) |
-| M8 | `agent_runtime`, `apps/agent-demo`, trust boundary for the LLM; webhooks only if M8-05 says yes |
+| M8 | `agent_runtime`, `apps/agent_demo`, `GET /v1/agents/me/allowed-merchants`, trust boundary for the LLM; signed webhooks: two tables, six routes, `webhook-sender` worker, `apps/webhook_receiver` (§20) |
 | M9 | Hosted topology (EC2, Compose, Caddy TLS, SSM secrets) |
 
 ---
@@ -1013,3 +1014,176 @@ and call one use case; the approver restriction and metadata filter are in `appl
 The console and the token service hold no business state. Either one down stops only console use;
 the API, workers and every other client are unaffected. A lost approve/deny response is resolved by
 the M4 idempotency record (`Idempotency-Key` reused on the user's confirmed retry).
+
+---
+
+## 20. Demo agent and signed webhooks (M8)
+
+**Built in:** M8. Contracts: `docs/API_SPEC.md` §20 (tools, allowed merchants), §21 (webhooks);
+runtime behaviour: `docs/AGENT_RUNTIME.md`. Decisions: ADR-173 to ADR-189. Storage:
+`docs/DATA_MODEL.md` §22. Failure rows: `docs/FAILURE_MATRIX.md` §10.
+
+### 20.1 The agent runtime is a client, not a layer (ADR-183)
+
+`packages/agentpay/agent_runtime` is shipped in the `agentpay` wheel for convenience, but it sits
+**outside** the core: it reaches AgentPay only through the public HTTP API, exactly as a third-party
+agent host would. It holds the agent credential and, in LLM mode, the provider key; it holds no
+database credential, no human token, no simulator token.
+
+| Module (`agentpay.agent_runtime.*`) | Owns | Task |
+| --- | --- | --- |
+| `tools.py` | The three tool schemas of API_SPEC §20.2–§20.4 as constants; strict argument validation (`domain.money`, `domain.text`, `domain.credential_marker`); `ToolResult` and the §20.5 error categories | M8-02a |
+| `api_client.py` | `AgentApiClient`: one `httpx2.Client` (`trust_env=False`, no redirects, timeouts), bearer credential held as `domain.secret.Secret`, problem-code extraction only; error type carries `code`, status, `Retry-After`, never a body | M8-02a |
+| `adapter.py` | `TrustedToolAdapter`: the AGENT_RUNTIME §2.2 surface only (`create_purchase_request`, `get_purchase_status`, `list_agent_allowed_merchants`, `self_check`, `issue_grant_and_execute`, `wait_for_execution`); session request-ID set (§2.5); idempotency keys and retries (§2.6) | M8-02a |
+| `runner.py` | The deterministic flow (AGENT_RUNTIME §3.1 steps 1–8) shared by both modes; an `ApprovalWaiter` callback the harness supplies (the runner itself only polls) | M8-02b |
+| `messages.py` | Fixed decision templates by reason code and status (§4.6); step lines (§3.3) | M8-02b |
+| `extraction.py` | `PurchaseDraft` (Pydantic, strict, `extra="forbid"`), prompt construction (§4.3), response validation, missing-field computation and the clarifying question (§4.5) | M8-03a |
+| `llm_provider.py` | `ExtractionProvider` protocol and `OpenAICompatibleProvider` (raw `httpx2` POST to `{base_url}/chat/completions`, ADR-184); call-budget counter (§4.8 `AGENTPAY_LLM_MAX_CALLS`) | M8-03a |
+
+`apps/agent_demo` (`__main__.py`, `cli.py`, `settings.py`) is the composition root: it reads
+AGENT_RUNTIME §4.8 settings from the environment, builds the client, adapter, optional provider and
+runner, prompts for confirmation (ADR-175), prints step lines and returns the exit code (§3.4).
+
+**Import-linter contracts** (added by the task that creates each module; `pyproject.toml`):
+
+```toml
+[[tool.importlinter.contracts]]
+# docs/ARCHITECTURE.md §20.1, ADR-183: the agent runtime is an HTTP client of the API.
+name = "Agent runtime is an HTTP client, not part of the core"
+type = "forbidden"
+source_modules = ["agentpay.agent_runtime"]
+forbidden_modules = ["agentpay.application", "agentpay.infrastructure", "agentpay.identity",
+                     "agentpay.policy", "agentpay.spending", "agentpay.approvals",
+                     "agentpay.authorization", "agentpay.execution", "agentpay.audit",
+                     "agentpay.events", "apps", "sqlalchemy", "alembic", "psycopg", "redis",
+                     "confluent_kafka", "fastapi", "starlette", "uvicorn", "jwt",
+                     "pydantic_settings", "openai"]
+
+[[tool.importlinter.contracts]]
+# Nothing in the core or in another app imports the agent runtime.
+name = "Core and servers do not import the agent runtime"
+type = "forbidden"
+source_modules = ["agentpay.domain", "agentpay.identity", "agentpay.policy", "agentpay.spending",
+                  "agentpay.approvals", "agentpay.authorization", "agentpay.execution",
+                  "agentpay.audit", "agentpay.events", "agentpay.application",
+                  "agentpay.infrastructure", "agentpay.observability", "apps.api", "apps.worker"]
+forbidden_modules = ["agentpay.agent_runtime", "apps.agent_demo"]
+
+[[tool.importlinter.contracts]]
+# The CLI composes the runtime; it never reaches the database or another server's code.
+name = "Agent demo is a client composition root"
+type = "forbidden"
+source_modules = ["apps.agent_demo"]
+forbidden_modules = ["agentpay.application", "agentpay.infrastructure", "apps.api", "apps.worker",
+                     "apps.merchant_simulator", "apps.webhook_receiver", "sqlalchemy", "psycopg",
+                     "redis", "confluent_kafka", "openai"]
+
+[[tool.importlinter.contracts]]
+# ADR-188: the reference receiver is what a tenant would write; it shares no code with AgentPay.
+name = "Webhook receiver imports nothing from agentpay"
+type = "forbidden"
+source_modules = ["apps.webhook_receiver"]
+forbidden_modules = ["agentpay", "apps.api", "apps.worker", "apps.merchant_simulator",
+                     "apps.agent_demo"]
+```
+
+`agent_runtime` may import `agentpay.domain` (money, text, credential-marker, `Secret`) and
+`agentpay.observability` (redaction for its log lines), `httpx2` and `pydantic`. `openai` is listed
+so the SDK cannot arrive by accident (ADR-184); import-linter rejects a forbidden `agentpay`/`apps`
+module that does not exist yet, so a name such as `apps.webhook_receiver` joins a list only once its
+module is merged, and the developer drops `openai` if the installed import-linter refuses an absent
+external package (checked against 2.17 in the task). The existing "pure" and "application" contracts
+also gain `agentpay.agent_runtime` in their forbidden lists (same task as the first contract).
+
+**HTTP client.** The runtime dependency is `httpx2` (imported as `httpx2`; `pyproject.toml`), already
+used by `infrastructure/simulator_client.py`. The text in §3–§4 that says "httpx" means this
+package. No new HTTP dependency is added for M8.
+
+### 20.2 `make demo` split (ADR-174, ADR-183)
+
+| Step | Who | Credential |
+| --- | --- | --- |
+| Hosted refusal, argument parsing, key generation | `scripts/demo.py` (harness) | — |
+| Seed tenant, operator, agent (four scopes), policy; reset simulator scenario | harness | platform admin / operator human token; simulator admin token |
+| Register a webhook endpoint at `http://webhook-receiver:8091/webhooks`, hand the `whsec_` secret to the receiver over its loopback admin route (OQ-M8-19) | harness | operator human token; receiver admin token |
+| Steps 1–8 of AGENT_RUNTIME §3.1 | `agent_runtime.runner` via `TrustedToolAdapter` | **agent credential only**, passed in memory |
+| Approval while `PENDING_APPROVAL` | harness `ApprovalWaiter`: approves with the operator token (default), or with `--approval console` prints the request ID and console URL and approves nothing | operator human token (never given to the runtime) |
+| Simulator effect check; receiver check (verified event types printed) | harness | simulator admin token; receiver admin token |
+
+The runtime object is constructed with the agent credential and an `ApprovalWaiter` callable; it
+never receives the human token, so it cannot approve even through a bug. `make demo-llm` runs the
+same harness with `--agent llm` (M8-03b): the runner takes its draft from `extraction` instead of
+the scripted constants, after the user's confirmation or `--yes`.
+
+### 20.3 Webhook pipeline
+
+```mermaid
+sequenceDiagram
+  participant U as Business use case (API / worker)
+  participant P as PostgreSQL
+  participant O as Outbox publisher
+  participant K as Redpanda
+  participant F as webhook-sender: fan-out
+  participant S as webhook-sender: attempts
+  participant R as Tenant receiver
+  U->>P: state change + outbox row (one transaction, M6)
+  O->>P: claim, publish, mark (ADR-141)
+  O->>K: event
+  K->>F: event (group webhook-fanout)
+  F->>P: inbox insert, endpoints FOR SHARE, delivery inserts (one transaction)
+  S->>P: S1 claim due deliveries SKIP LOCKED, lease (commit)
+  S->>S: open secret(s), sign (no transaction open)
+  S->>R: POST, pinned address, 10 s, no redirects
+  R-->>S: status only (body read ≤ 1 KiB, discarded)
+  S->>P: S3 record, fenced on attempt_count (commit)
+```
+
+Rules this pipeline keeps:
+
+1. **No network call in a transaction.** DNS resolution, connect and send happen only in S2, with no
+   transaction open and no pooled connection checked out (AGENTS.md).
+2. **At least once, never exactly once.** The consumer inbox and `UNIQUE (endpoint_id, event_id)`
+   stop duplicate deliveries; a crash between send and record resends the same `event_id`, and the
+   receiver dedupes (API_SPEC §21.7).
+3. **PostgreSQL drives attempts** (ADR-182): the broker only wakes fan-out. A broker outage delays
+   delivery creation; the outbox keeps every event. Once a delivery row exists, the broker is not
+   needed to finish it.
+4. **Tenant isolation:** the endpoint set comes from the envelope's `tenant_id` (written by our own
+   business transaction), never from anything a receiver or caller sends.
+5. **Receivers cannot influence AgentPay:** only the HTTP status is used, to choose success or
+   retry.
+6. **The API never contacts a receiver.** Registration checks the URL without any network call;
+   the send-time check is authoritative (ADR-187).
+
+### 20.4 Secrets held by each process (extends §15.3)
+
+| Process | New secret in M8 | Use |
+| --- | --- | --- |
+| API | `AGENTPAY_WEBHOOK_ENCRYPTION_KEY` (+ ID) | Seal a new signing secret at create and rotate; never opens (ADR-179) |
+| `webhook-sender` | same key | Open the current (and in-overlap previous) secret per attempt, sign, drop |
+| `apps/agent_demo` | `AGENTPAY_AGENT_CREDENTIAL`; `AGENTPAY_LLM_API_KEY` (LLM mode) | Bearer to the API; bearer to the provider. Neither reaches the API process, a worker, a log or the model |
+| `webhook-receiver` (demo) | The endpoint's `whsec_` secret (in memory, set by the harness); its admin token | Verify deliveries; protect its admin routes |
+
+Both processes holding the encryption key refuse to start without it (fail closed).
+
+### 20.5 SSRF placement (ADR-187)
+
+| Check | Where | Network |
+| --- | --- | --- |
+| URL syntax, normalisation, `scheme`, `userinfo`, `fragment`, `host`, IP-literal `address` rules | `events.webhook_targets` (pure), called by the create use case before `BEGIN` | none |
+| Resolve host; every address must pass the same `address` rule; connect to a checked address with `Host` and SNI set to the original name; no redirects; `trust_env=False` | `infrastructure.webhook_client`, S2 | DNS + one TCP/TLS connection |
+| Exemption for `AGENTPAY_WEBHOOK_LOCAL_HOSTS` (exact names; `local`/`test` only; non-empty refused in `hosted` at start) | settings validation + both checks | — |
+
+The `address` rule is one pure function used at both points, so registration and send time cannot
+drift apart.
+
+### 20.6 What each failure costs (rows in FAILURE_MATRIX §10)
+
+| Failure | Cost |
+| --- | --- |
+| Receiver down, slow, `5xx`, timeout | Retries on the API_SPEC §21.8.2 schedule; `DEAD` after 8; other endpoints unaffected (bounded pool, per-row lease) |
+| `webhook-sender` crash mid-send | Resend after the 30 s lease; receiver dedupes |
+| Broker down | Deliveries created late; none lost |
+| Encryption key missing | API and sender refuse to start; nothing is sent unsigned |
+| LLM provider down, malformed output, timeout | LLM mode falls back to deterministic prompts or exits 3; `make demo` never uses the LLM |
+| Prompt injection | Bounded to the five draft fields; the backend judges every request (AGENT_RUNTIME §5) |

@@ -11,7 +11,9 @@
 > `RECONCILIATION_REQUIRED` as seen through the API, §17.9–§17.10; task M6-01b; M6 adds no
 > route) and **M7** (`GET /v1/audit-events` and `GET /v1/humans/me`, §19; task M7-00; the console that reads them is
 > `docs/CONSOLE.md`, M7-02) and **M8** (agent runtime tool schemas and `GET
-> /v1/agents/me/allowed-merchants`, §20; task M8-01; runtime behaviour in `docs/AGENT_RUNTIME.md`).
+> /v1/agents/me/allowed-merchants`, §20; task M8-01; runtime behaviour in `docs/AGENT_RUNTIME.md`;
+> signed webhooks: six tenant-admin routes, payload, signing, delivery and receiver verification,
+> §21; tasks M8-05/M8-06).
 > Endpoints of later milestones are not specified here until their design task.
 
 Sources: plan §7 (API surface), §9 (security), A1–A3, A22; ADR-014, 015, 016, 023, 035, 056,
@@ -534,7 +536,8 @@ are rejected. Scopes are case-sensitive.
   credential (expired, or without `purchase:create`) gains them by rotation.
 - Grant issuance and revocation use `execution:create` (§17.3, §17.6; Q3, pending OQ-M5-1).
   Merchant listing (Q10, M8): `GET /v1/agents/me/allowed-merchants` requires `purchase:create`
-  (§20.4, pending OQ-M8-2); no new scope.
+  (§20.4, OQ-M8-2); no new scope. No agent scope reaches the webhook routes (§21), which are
+  human-only.
 - No agent scope can ever grant approval, policy administration, credential administration,
   tenant administration, or internal endpoints (ADR-035, `STANDARDS.md` API5). Those are
   human-only and checked by principal type before any scope.
@@ -549,6 +552,9 @@ are rejected. Scopes are case-sensitive.
 
 M5: `tenant_admin` and `approver` may read executions (§17.5) and revoke an unused grant
 (§17.6, pending OQ-M5-6).
+
+M8: `tenant_admin` only manages webhook endpoints and reads their deliveries (§21.2); `approver`
+alone gets `403 insufficient_role`, `required_role: tenant_admin`.
 
 In M2 no agent scope reaches a policy endpoint: policies are human-only (ADR-035), checked by
 principal type before anything else. `GET /v1/agents/me` stays the only agent endpoint that
@@ -2837,8 +2843,9 @@ Scope: the three tools of plan §8 as strict schemas for the trusted tool adapte
 and returns, how API errors map to tool results, and the one new route they need. Runtime
 behaviour (adapter boundary, scripted flow, LLM extraction, injection cases, webhook sizing) is in
 `docs/AGENT_RUNTIME.md`. Sources: plan §8, A23, A24; ADR-008, 036, 037, 059 (3), 081, 113, 118;
-Q10. Open questions OQ-M8-n are listed in `docs/AGENT_RUNTIME.md` §8; this section depends on
-OQ-M8-1, 2, 8 and 9.
+Q10. Open questions OQ-M8-1 to OQ-M8-12 are listed with their answers (2026-12-28) in
+`docs/AGENT_RUNTIME.md` §8; this section rests on OQ-M8-1 (user: yes, merchant IDs only), OQ-M8-2,
+8 and 9 (coordinator, delegated: as recommended).
 
 ### 20.1 The boundary in one paragraph
 
@@ -2919,7 +2926,7 @@ shows `execution.status` `FAILED` it also calls `GET /v1/executions/{execution_i
 ```
 
 The adapter refuses, without a call, a `request_id` not created in this runner session
-(`not_found`; pending OQ-M8-8).
+(`not_found`; OQ-M8-8).
 
 Result: `ok`, `request_id`, `status` (§16.8/§17.10 purchase states), `decision`, `reason_codes`,
 `merchant_id`, `amount_minor`, `currency`, `expires_at`, `approval_outcome` (`approval.outcome` or
@@ -2927,7 +2934,7 @@ Result: `ok`, `request_id`, `status` (§16.8/§17.10 purchase states), `decision
 `execution_status` (`execution.status` or `null`), `failure_code` (§17.5, or `null`). Not passed
 on: grant or execution IDs, grant status details, reservation, policy fields, tenant and agent IDs.
 
-### 20.4 `list_agent_allowed_merchants` and the new route (pending OQ-M8-1, OQ-M8-2)
+### 20.4 `list_agent_allowed_merchants` and the new route (OQ-M8-1, OQ-M8-2)
 
 No existing endpoint lets an agent read its allowed merchants: policy reads are human-only (§6.12,
 ADR-035, ADR-083) and the snapshot is withheld from agents (§6.14). Plan §8 requires the tool
@@ -2937,14 +2944,14 @@ ADR-035, ADR-083) and the snapshot is withheld from agents (§6.14). Plan §8 re
 
 | Item | Contract |
 | --- | --- |
-| Identity | Agent credential with scope `purchase:create` (pending OQ-M8-2). Human token → `403 principal_type_not_allowed` (R13). Missing scope → `403 insufficient_scope`, `required_scopes: ["purchase:create"]` (R16). Tenant and agent from the credential only (ADR-014) |
+| Identity | Agent credential with scope `purchase:create` (OQ-M8-2). Human token → `403 principal_type_not_allowed` (R13). Missing scope → `403 insufficient_scope`, `required_scopes: ["purchase:create"]` (R16). Tenant and agent from the credential only (ADR-014) |
 | Request | No body, no query parameter. `tenant_id`, `agent_id` (and any §1.4 server-owned name) as a query parameter → `422 forbidden_field` (R18); any other parameter → `422 validation_error` |
 | Idempotency | `Idempotency-Key` ignored (`GET`, §5.1) |
 | What it reads | The agent's current policy version, read once (same "current" as §13.2) |
 | Response `200` | `{"merchant_ids": [...]}`, `Cache-Control: no-store`. `merchant_ids` is the current version's `allowed_merchants` (already disjoint from `blocked_merchants`, DATA_MODEL `policy_versions_merchant_lists_disjoint`), sorted ascending, 0–100 entries, so no pagination. It is `[]` when the agent has no policy version, when the current version is expired (`now >= valid_until`), or when the agent is `SUSPENDED`: in each case every purchase would be hard-denied (§13.3 checks 1–3), so no merchant is usable |
 | Not returned | Limits, thresholds, daily limit or budget figures, allowed currencies, `blocked_merchants`, `valid_until`, policy or version IDs, version number. The list does not say why it is empty; a purchase attempt's reason codes do |
 | State effect | None. Not audited (reads are not); R13/R16/R18 rejections are recorded as §3.5 says |
-| Rate limit | Class `read` (§18.2). After M8: seven + four + one + twelve = 24 `/v1` routes; the M6-06 route-class test must classify it in the same change |
+| Rate limit | Class `read` (§18.2). With the six webhook routes (§21.11.3), M8 ends at 30 `/v1` routes; the M6-06 route-class test must classify it in the same change |
 | Routing | Fixed path, declared before `/v1/agents/{agent_id}` routes as §6.10 is. No `/v1/agents/{agent_id}/allowed-merchants` route exists; humans read policies through §6.12 |
 | Consistency | A policy change committed after the read is not reflected; the list is a hint and the purchase evaluation (§13.3 checks 6–7) is the check |
 
@@ -3005,5 +3012,518 @@ tools take nothing a caller could use to select identity, tenant or another agen
 | Bounds match the API; integer minor units; INR/USD; merchant format | §20.2 (§1.7, §6.14, ADR-081) |
 | Endpoint per tool; minimal results; no secrets or unneeded IDs | §20.2–§20.4 result tables |
 | Error mapping | §20.5 |
-| Merchant read endpoint (Q10) | §20.4, pending OQ-M8-1/2 |
+| Merchant read endpoint (Q10) | §20.4 (OQ-M8-1 user, OQ-M8-2 coordinator) |
 | LLM cannot reach approval, policy, rotation, grants | §20.1, §20.6; AGENT_RUNTIME §2 |
+
+---
+
+## 21. Signed webhooks (M8, tasks M8-05, M8-06)
+
+Scope: a tenant admin registers HTTPS endpoints; the `webhook-sender` worker (plan §4) delivers
+signed notifications of purchase, grant and execution status changes to them, at least once;
+receivers verify the signature and reject replays. Sources: plan §4, §6 "optional later tables",
+§9 "forged/replayed webhook", §11 M8 gate, R1; user decision 2026-12-28 (M8-05: build in M8);
+ADR-014, 034, 038, 058, 090, 120, 138–142, 145; `docs/ARCHITECTURE.md` §16.1; DATA_MODEL §20.4.
+
+**Depends on the architect** (not decided here; OQ-M8-13, 14, 21): the ADR recording M8-05; tables
+`webhook_endpoints`, `webhook_endpoint_secrets` (or equivalent), `webhook_deliveries`; how the
+signing secret is stored (it cannot be a hash, because the sender must sign with it, so it is an
+exception to "store only hashes"); how the sender learns of committed events; widening
+`audit_events_resource_type_valid` with `webhook_endpoint`; adding `whsec_` to the secret-prefix
+set. This section is the HTTP and wire contract those must satisfy.
+
+Webhooks are notifications only. AgentPay accepts no inbound webhook, and nothing a receiver
+returns (status, headers, body) changes any purchase, grant, execution, reservation or policy.
+The model and the agent runtime have no access to any of it (AGENT_RUNTIME §6, P16–P18).
+
+### 21.1 Resources and state machines
+
+**Webhook endpoint** (`webhook_endpoint`): tenant-owned; `ACTIVE → DISABLED` only, by §21.5.1.
+`DISABLED` is terminal: there is no re-enable and no delete (the application role has no
+`DELETE`); register a new endpoint instead.
+
+**Signing secret**: each endpoint has exactly one *current* secret and at most one *previous*
+secret. The previous secret exists only during the rotation overlap (§21.5.2) and stops signing
+at `previous_secret_expires_at`. A secret is never reused or reactivated.
+
+**Delivery** (`webhook_delivery`): one per `(endpoint, event_id)`, unique.
+
+| From | To | Trigger |
+| --- | --- | --- |
+| — | `PENDING` | A subscribed event committed while the endpoint is `ACTIVE` (§21.8.1) |
+| `PENDING` | `SUCCEEDED` (terminal) | An attempt got a `2xx` |
+| `PENDING` | `PENDING` | An attempt failed and attempts remain; `attempt_count + 1`, `next_attempt_at` set |
+| `PENDING` | `DEAD` (terminal) | The 8th attempt failed (§21.8.2) |
+| `PENDING` | `CANCELLED` (terminal) | The endpoint was disabled (§21.5.1) |
+
+Terminal deliveries are never reopened and there is no redelivery route in M8 (OQ-M8-18).
+
+### 21.2 Rules common to every webhook route
+
+| Item | Contract |
+| --- | --- |
+| Identity | Human with `tenant_admin` in its tenant. Agent credential → `403 principal_type_not_allowed`, `allowed_principal_types: ["human"]` (R12). Human without `tenant_admin` (including `approver` only) → `403 insufficient_role`, `required_role: tenant_admin` (R14). Tenant from the verified token only (ADR-014) |
+| Tenancy | Every lookup and mutation is filtered by the caller's `tenant_id`. Another tenant's endpoint, an unknown ID or a non-UUID path segment → `404 not_found` (R17, §3.6), identical bodies |
+| Idempotency | `Idempotency-Key` on a `POST` → `400 idempotency_not_supported` (§5.1): create and rotate return a secret, which must never be stored for replay (§5.1 precedent). Retry safety per route below. Ignored on `GET` |
+| Order of checks | §1.6 including step 3a. The URL policy (§21.9.3) is step 6, after `validation_error`; conflicts and limits are step 8 |
+| Responses | `Cache-Control: no-store` on every response of these routes |
+| Events | These routes write no outbox event (configuration, like the identity use cases, ARCHITECTURE §16.1) |
+
+**Endpoint representation** (all routes; `secret` only in the two `201` responses):
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `webhook_endpoint_id` | UUID | |
+| `url` | string | Normalised form (§21.9.2) |
+| `event_types` | array of string | Sorted ascending, unique, 1–10 values from §21.6.1 |
+| `status` | `ACTIVE` \| `DISABLED` | §21.1 |
+| `secret_id` | UUID | Identifies the current secret; not secret. Used by rotation (§21.5.2) |
+| `secret_created_at` | timestamp | When the current secret was issued |
+| `previous_secret_expires_at` | timestamp \| null | End of the rotation overlap; `null` when no previous secret is valid |
+| `created_at` | timestamp | Deliveries exist only for events that occurred at or after this |
+| `disabled_at` | timestamp \| null | |
+| `secret` | string | `whsec_...` (§21.9.1). **Only** in the `201` of §21.3 and §21.5.2; never again, anywhere |
+
+Not returned: `tenant_id` (implicit), any hash or ciphertext of a secret, the previous secret's
+ID, the creating human.
+
+### 21.3 `POST /v1/webhook-endpoints` — register an endpoint (addition beyond plan §7)
+
+| Item | Contract |
+| --- | --- |
+| Identity | §21.2 |
+| Request | `application/json`, §1.3 size limit. Members below only; unknown → `422 validation_error`; §1.4 server-owned names and the §21.11.4 additions → `422 forbidden_field` (R18) |
+| Preconditions (step 8, one transaction) | Fewer than 10 `ACTIVE` endpoints in the tenant, else `409 webhook_endpoint_limit_reached`; no `ACTIVE` endpoint of the tenant has the same normalised `url`, else `409 webhook_endpoint_url_conflict`. Both hold under concurrent creates (serialised per tenant; storage: architect) |
+| State effect | Endpoint `— → ACTIVE`; a current secret is generated (§21.9.1) and stored as the architect specifies; audit `webhook_endpoint.created` in the same transaction. No network call: the URL is not resolved or contacted at registration |
+| Retry safety | A retry after a lost response gets `409 webhook_endpoint_url_conflict`. Recovery: `GET` the list, find the endpoint by URL, rotate its secret (§21.5.2) to obtain one, as agent creation recovers a lost credential (§5.1) |
+| Rate limit | `authority_grant` (§21.11.3) |
+
+Request:
+
+| Field | Type | Required | Limits |
+| --- | --- | --- | --- |
+| `url` | string | yes | 1–2,048 characters, ASCII only (an internationalised host in A-label `xn--` form); §21.9.2 rules |
+| `event_types` | array of string | yes | 1–10 values, each from §21.6.1; duplicates → `422 validation_error`; unknown value → `422 validation_error` |
+
+Response `201`, `Location: /v1/webhook-endpoints/{webhook_endpoint_id}`, `Cache-Control:
+no-store`: the endpoint representation **including `secret`**.
+
+```json
+{
+  "webhook_endpoint_id": "0194f2a0-1c2d-7e3f-8a4b-5c6d7e8f9a0b",
+  "url": "https://hooks.example.com/agentpay",
+  "event_types": ["execution.failed", "execution.succeeded", "purchase_request.created"],
+  "status": "ACTIVE",
+  "secret_id": "0194f2a0-1c2d-7e3f-8a4b-5c6d7e8f9a0c",
+  "secret_created_at": "2026-12-28T10:00:00.000000Z",
+  "previous_secret_expires_at": null,
+  "created_at": "2026-12-28T10:00:00.000000Z",
+  "disabled_at": null,
+  "secret": "whsec_<43 base64url characters>"
+}
+```
+
+Errors: `400 idempotency_not_supported`, `401`, `403`, `409 webhook_endpoint_limit_reached`,
+`409 webhook_endpoint_url_conflict`, `413`, `415`, `422` (`validation_error`, `forbidden_field`,
+`webhook_url_not_allowed`), `429 rate_limited`, `500`, `503` (`authentication_unavailable`,
+`rate_limit_unavailable`).
+
+### 21.4 Reads
+
+#### 21.4.1 `GET /v1/webhook-endpoints` — list
+
+Query: `status` (`ACTIVE` \| `DISABLED`, optional), `limit`, `cursor` (§1.5). Any other parameter
+→ `422 validation_error`; `tenant_id`/`agent_id` → `422 forbidden_field`. Order `created_at` desc,
+then `webhook_endpoint_id` desc. Response `200` `{"data": [endpoint, ...], "next_cursor": ...}`
+without `secret`. Errors: `400 invalid_cursor`, `401`, `403`, `422`, `429`, `500`, `503
+authentication_unavailable`. Rate limit `read`.
+
+#### 21.4.2 `GET /v1/webhook-endpoints/{webhook_endpoint_id}` — one endpoint
+
+Response `200`: the representation without `secret`. No query parameters. Errors: `401`, `403`,
+`404`, `422`, `429`, `500`, `503 authentication_unavailable`. Rate limit `read`.
+
+#### 21.4.3 `GET /v1/webhook-endpoints/{webhook_endpoint_id}/deliveries` — delivery attempts
+
+Works for `ACTIVE` and `DISABLED` endpoints. Query: `status` (`PENDING` \| `SUCCEEDED` \| `DEAD` \|
+`CANCELLED`, optional), `event_type` (a §21.6.1 value, optional), `limit`, `cursor` (§1.5).
+Order `created_at` desc, then `delivery_id` desc. Response `200` `{"data": [delivery, ...],
+"next_cursor": ...}`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `delivery_id` | UUID | |
+| `event_id` | UUID | Equals the `AgentPay-Webhook-Id` header the receiver saw |
+| `event_type` | string | §21.6.1 |
+| `status` | `PENDING` \| `SUCCEEDED` \| `DEAD` \| `CANCELLED` | §21.1 |
+| `attempt_count` | integer | 0–8 |
+| `created_at` | timestamp | |
+| `last_attempt_at` | timestamp \| null | |
+| `next_attempt_at` | timestamp \| null | `null` unless `PENDING` |
+| `last_response_status` | integer \| null | HTTP status of the last attempt; `null` if no response was received |
+| `last_failure` | string \| null | `timeout`, `dns_failed`, `address_not_allowed`, `connection_failed`, `tls_failed`, `redirect_not_followed`, `non_2xx_response`; `null` after success or before any attempt. Clients must tolerate values added later |
+| `completed_at` | timestamp \| null | When it became terminal |
+
+Never returned: request or response bodies or headers, signatures, timestamps sent, the secret
+or its ID, resolved IP addresses, receiver error text. Errors: `400 invalid_cursor`, `401`, `403`,
+`404`, `422`, `429`, `500`, `503 authentication_unavailable`. Rate limit `read`.
+
+### 21.5 Changes
+
+#### 21.5.1 `POST /v1/webhook-endpoints/{webhook_endpoint_id}/disable`
+
+| Item | Contract |
+| --- | --- |
+| Request | No body. A non-empty body → `422 validation_error` (as §6.9) |
+| State effect | One transaction under the endpoint-row lock: `ACTIVE → DISABLED`, `disabled_at` set; every `PENDING` delivery of the endpoint `→ CANCELLED`; both secrets stop being used; audit `webhook_endpoint.disabled` with the cancelled delivery count. An attempt already in flight when this commits may still reach the receiver once; its result is recorded on the attempt but does not move the delivery out of `CANCELLED` |
+| Idempotency | Naturally idempotent: disabling a `DISABLED` endpoint returns `200` with the current representation, changes nothing and writes no audit row |
+| Response | `200`, the representation without `secret` |
+| Rate limit | `authority_removal` (removing a data channel stays possible during a limiter outage) |
+
+Errors: `400 idempotency_not_supported`, `401`, `403`, `404`, `413`, `415`, `422`, `429`, `500`,
+`503 authentication_unavailable`.
+
+#### 21.5.2 `POST /v1/webhook-endpoints/{webhook_endpoint_id}/rotate-secret`
+
+| Item | Contract |
+| --- | --- |
+| Request | `{"current_secret_id": "<uuid>"}`, required, the `secret_id` the caller believes is current. Unknown members → `422 validation_error`; server-owned → `422 forbidden_field` |
+| Preconditions | Endpoint in the caller's tenant (else `404`); `ACTIVE` (else `409 webhook_endpoint_disabled`); `current_secret_id` equals the current `secret_id` (else `409 webhook_secret_rotation_conflict`) |
+| State effect | One transaction under the endpoint-row lock: a new current secret is generated; the secret that was current becomes the previous secret with `previous_secret_expires_at = now + 3,600 s`; a secret that was previous before this call is discarded at once (so at most two are ever valid). Audit `webhook_endpoint.secret_rotated` (new and previous `secret_id`, `previous_secret_expires_at`) |
+| Overlap | For one hour every attempt is signed with both secrets (§21.6.3), so the receiver can switch to the new secret without rejecting deliveries. 3,600 s is a code constant, not a setting (OQ-M8-15). No route ends the overlap early; a leaked secret is handled by rotating and then, if needed, disabling the endpoint and registering a new one |
+| Retry safety | A retry after a lost response gets `409 webhook_secret_rotation_conflict` (the secret it named is no longer current). Recovery: read the endpoint and rotate again naming the new `secret_id`; see the note below for which secrets stay valid |
+| Response | `201`, `Cache-Control: no-store`: the representation **including the new `secret`** |
+| Rate limit | `authority_removal` (as credential rotation, §18.2) |
+
+Errors: `400 idempotency_not_supported`, `401`, `403`, `404`, `409 webhook_endpoint_disabled`,
+`409 webhook_secret_rotation_conflict`, `413`, `415`, `422`, `429`, `500`, `503
+authentication_unavailable`.
+
+Lost-response sequence, stated so the M8-06 test asserts exactly this: rotate 1 (A current →
+B current, A previous) commits but its response is lost; rotate 2 names B, so C becomes current,
+B previous, and A is discarded at once. A receiver still holding A rejects deliveries until it
+installs C. So a client that lost a rotate response should install the secret from the
+successful retry without delay; the hour-long overlap protects B, not A.
+
+### 21.6 What is sent
+
+#### 21.6.1 Event types (closed set)
+
+The purchase-request, grant and execution events of the M6 catalogue (ARCHITECTURE §16.1), and
+nothing else:
+
+`purchase_request.created`, `purchase_request.approved`, `purchase_request.denied`,
+`purchase_request.cancelled`, `purchase_request.expired`, `grant.issued`, `execution.requested`,
+`execution.succeeded`, `execution.failed`, `execution.reconciliation_required`.
+
+There is no `grant.revoked` event: a revocation is `purchase_request.cancelled` with `source:
+"grant_revoke"` (DATA_MODEL §20.4). `policy.version_created` is not offered in M8 (OQ-M8-20). A
+type added to the catalogue later is not deliverable until this list names it.
+
+#### 21.6.2 Body
+
+UTF-8 JSON object, compact, one per delivery, identical bytes on every attempt of that delivery.
+Integers are JSON integers (`amount_minor` ≤ 2^53 − 1, ADR-081); there are no JSON fractions.
+
+```json
+{
+  "webhook_schema_version": 1,
+  "event_id": "01941a2b-7c3d-7e4f-8a5b-6c7d8e9f0a1b",
+  "event_type": "purchase_request.approved",
+  "occurred_at": "2026-12-28T10:21:03.123456Z",
+  "data": {
+    "purchase_request_id": "0194...",
+    "agent_id": "0194...",
+    "from_status": "PENDING_APPROVAL",
+    "status": "APPROVED"
+  }
+}
+```
+
+`event_id` and `occurred_at` are the source event's (ARCHITECTURE §16.1 envelope). `data` is a
+**whitelist projection** of the source event; every `data` has `purchase_request_id` (the
+aggregate ID), `agent_id` and `status` (the purchase request's status after the event):
+
+| Event type | `data` members besides the three common ones |
+| --- | --- |
+| `purchase_request.created` | `merchant_id`, `amount_minor`, `currency`, `decision`, `reason_codes`, `expires_at` (null for `DENY`) |
+| `purchase_request.approved` | `from_status` |
+| `purchase_request.denied` | `from_status`, `source`, `reason_codes`, `grant_id` (or null) |
+| `purchase_request.cancelled` | `from_status`, `source`, `grant_id` (or null) |
+| `purchase_request.expired` | `from_status`, `source`, `grant_id` (or null) |
+| `grant.issued` | `from_status`, `grant_id`, `grant_expires_at`, `merchant_id`, `amount_minor`, `currency` |
+| `execution.requested` | `execution_id`, `execution_status` (`PENDING`), `grant_id`, `merchant_id`, `amount_minor`, `currency`; `status` is `EXECUTING` |
+| `execution.succeeded` | `execution_id`, `execution_status` (`SUCCEEDED`), `attempt_count`, `settled_by`; `status` is `SUCCEEDED` |
+| `execution.failed` | `execution_id`, `execution_status` (`FAILED`), `attempt_count`, `failure_code`, `settled_by`; `status` is `FAILED` |
+| `execution.reconciliation_required` | `execution_id`, `execution_status` (`RECONCILIATION_REQUIRED`), `attempt_count`; `status` is `EXECUTING` |
+
+Never in a webhook body or header: `tenant_id`, `purpose`, `description`, approval notes,
+approver or any human identity, `approval_id`, revalidation fields, policy IDs or versions,
+reservation IDs, status or `budget_period`, limits, thresholds or budget figures,
+`simulator_reference`, `last_error_code`, `correlation_id`, trace context, idempotency keys, grant
+tokens, credentials, any hash, any secret. Money appears only as `amount_minor` with `currency`.
+A body over 8 KiB is a bug (`500`-class worker error, not sent). Receivers must tolerate `data`
+members added under a new `webhook_schema_version` only; version 1 never gains members.
+
+#### 21.6.3 Headers and signature
+
+| Header | Value |
+| --- | --- |
+| `Content-Type` | `application/json` |
+| `User-Agent` | `AgentPay-Webhooks/1` |
+| `AgentPay-Webhook-Id` | The `event_id`. The same on every attempt of the delivery; the receiver's dedupe key |
+| `AgentPay-Webhook-Timestamp` | Unix time in whole seconds (ASCII digits) when **this attempt** was signed; a retry carries a new value |
+| `AgentPay-Signature` | `v1=<sig>` for the current secret, followed during an overlap by `, v1=<sig>` for the previous secret. Comma-separated; optional spaces after commas |
+
+`<sig>` = lower-case hex of `HMAC-SHA256(key, message)`, 64 characters, where `key` is the UTF-8
+bytes of the **entire** secret string including `whsec_`, and `message` is the ASCII timestamp
+exactly as sent in `AgentPay-Webhook-Timestamp`, a single `.` (0x2E), then the raw body bytes.
+The timestamp is signed, so changing it invalidates the signature. Unknown schemes (anything but
+`v1=`) are reserved; receivers ignore them.
+
+### 21.7 Receiver verification (reference algorithm; replay protection)
+
+Receivers must do all of this before acting on a delivery; the M8-06 reference receiver
+(test helper) implements exactly this function, and the signature and replay tests run against it.
+
+```python
+import hashlib
+import hmac
+import time
+
+TOLERANCE_SECONDS = 300
+
+
+def verify_delivery(secrets: list[str], headers: dict[str, str], raw_body: bytes,
+                    seen_ids: "DedupeStore", now: int | None = None) -> str:
+    """Return "accept", "duplicate" or "reject". `secrets` holds the receiver's current
+    whsec_ secret(s); during a rotation it may hold both."""
+    webhook_id = headers.get("AgentPay-Webhook-Id", "")
+    timestamp = headers.get("AgentPay-Webhook-Timestamp", "")
+    signature_header = headers.get("AgentPay-Signature", "")
+    if not webhook_id or not (timestamp.isascii() and timestamp.isdigit()) or len(timestamp) > 12:
+        return "reject"
+    now = int(time.time()) if now is None else now
+    if abs(now - int(timestamp)) > TOLERANCE_SECONDS:
+        return "reject"                      # stale or future-dated: a replay outside the window
+    message = timestamp.encode("ascii") + b"." + raw_body
+    presented = [part.strip()[3:] for part in signature_header.split(",")
+                 if part.strip().startswith("v1=")]
+    valid = any(
+        hmac.compare_digest(
+            hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest(), candidate)
+        for secret in secrets for candidate in presented)
+    if not valid:
+        return "reject"
+    if not seen_ids.add_if_absent(webhook_id, ttl_seconds=86_400):
+        return "duplicate"                   # a replay inside the window, or an at-least-once resend
+    return "accept"
+```
+
+- Verify over the **raw** bytes before parsing; never re-serialise the JSON first.
+- Check the signature before recording the ID, so forged requests cannot fill or poison the
+  dedupe store.
+- Respond `2xx` to `accept` and to `duplicate` (a duplicate is a resend; a non-`2xx` makes the
+  sender retry); respond `4xx` to `reject`. AgentPay ignores the response body.
+- Keep IDs at least 24 h: longer than the whole retry schedule (about 10 h 42 min, §21.8.2) plus
+  the tolerance, so a resend is always recognised; the 300 s tolerance bounds how long a
+  captured request can be replayed at all.
+- Receivers must not assume ordering (§21.8.3) and must treat a delivery as a notification: read
+  current state with a human token (§6.16) before acting on anything that matters.
+
+### 21.8 Delivery (the `webhook-sender` worker)
+
+#### 21.8.1 Creating deliveries
+
+- Source: the committed events of the M6 outbox (ADR-038, ADR-138). Mechanism (broker consumer
+  with an inbox, or outbox table read) is the architect's (OQ-M8-21). Requirements: a delivery is
+  created only from a committed event; an event is never lost by a broker or sender outage
+  (delivery is delayed); processing an event twice creates no second delivery (unique
+  `(endpoint, event_id)`).
+- An event gets one delivery per endpoint of **the event's own tenant** that is `ACTIVE` when the
+  delivery is created, subscribes to the event type, and has `created_at <= occurred_at`. No
+  backfill of earlier events; an endpoint never receives another tenant's events.
+- Never on the API request path. The API never calls a receiver.
+
+#### 21.8.2 Attempts
+
+- Each attempt: claim the due delivery in a short transaction (lease), commit; resolve, check and
+  send with **no database transaction open**; record the outcome in a second transaction. The same
+  claim/send/record shape as the outbox publisher (ADR-141). A crash after sending and before
+  recording resends later: at least once, never exactly once.
+- `POST` to the stored URL with the §21.6 body and headers, a fresh timestamp and signatures with
+  the secrets valid at signing time. Total timeout 10 s per attempt. TLS certificate and hostname
+  verification always on for `https`. No redirects followed. No proxy taken from the environment.
+  The response body is read up to 1 KiB and discarded; it is never stored or logged.
+- Success: any `2xx`. Anything else is a failed attempt, including `3xx`
+  (`redirect_not_followed`), `4xx`, `5xx`, timeouts and refused addresses (§21.9.4).
+- Schedule after failed attempt *n* (n = 1…7): wait 30 s, 2 min, 10 min, 30 min, 1 h, 3 h, 6 h,
+  each ±10 % jitter. The 8th failure makes the delivery `DEAD`. No automatic endpoint disable in
+  M8 (OQ-M8-16).
+- One endpoint's failures never delay another endpoint's deliveries.
+
+#### 21.8.3 Ordering and duplicates
+
+No ordering guarantee, within or across purchase requests (ADR-139 spirit). A receiver can see
+`execution.succeeded` before `execution.requested`, and can see the same `AgentPay-Webhook-Id`
+more than once. Statuses in `data` only ever move forward along §17.10.
+
+### 21.9 Secrets and URLs
+
+#### 21.9.1 Signing secret
+
+- Format: `whsec_` followed by 43 base64url characters (32 bytes from a CSPRNG, unpadded);
+  49 characters in all.
+- Shown once, in the `201` of create or rotate. Never in any other response, an idempotency
+  record (none is kept, §21.2), an audit row, an event, a delivery row, a log record, a span, a
+  metric label or a problem body. The worker holds the plaintext in memory only while signing.
+- Stored so that the sender can sign (not as a hash): the storage method, its key, and the ADR
+  that records this exception to "store only hashes" are the architect's (OQ-M8-13). The API
+  contract only requires that nothing returns it after the `201`.
+- Secret-prefix set (OQ-M8-14): `whsec_` joins `agp_` and `grt_` everywhere the set is applied
+  today, with ADR-090 folding: refused with `422 validation_error` in tenant and agent names,
+  `purpose`, `description`, approval `note`, `Idempotency-Key` values (`400
+  invalid_idempotency_key`), webhook `url`; refused by event builders; replaced by `[REDACTED]` in
+  stored request paths and in the log redaction filter. This tightens validation on existing
+  endpoints (a value containing `whsec_` that was accepted before M8 is now refused).
+
+#### 21.9.2 URL syntax and normalisation (step 6, `422 validation_error`)
+
+- Absolute URL, 1–2,048 characters, ASCII only, parseable by a strict RFC 3986 parser.
+- Normalised before storage, uniqueness and return: scheme and host lower-cased, default port
+  removed (`:443` for `https`, `:80` for `http`), empty path becomes `/`. Percent-encoding is kept
+  as sent. A query string is allowed; a fragment is not (§21.9.3).
+- Must not contain `agp_`, `grt_` or `whsec_` under ADR-090 folding.
+
+#### 21.9.3 URL policy at registration (step 6, `422 webhook_url_not_allowed`)
+
+Checked without any network call. The problem carries `url_rule`, one of the values below; the
+URL is never echoed.
+
+| `url_rule` | Refused |
+| --- | --- |
+| `scheme` | Any scheme but `https`; `http` only for a host listed in `AGENTPAY_WEBHOOK_LOCAL_HOSTS` |
+| `userinfo` | Any `user[:password]@` part (no credentials in URLs) |
+| `fragment` | Any `#...` |
+| `host` | A host that is `localhost` or ends in `.localhost`, `.local`, `.internal`, `.home.arpa`; a single-label host; a host made only of digits, dots or hex that is not a canonical IPv4 dotted quad or a bracketed IPv6 literal (blocks `2130706433`, `0x7f.1`, `127.1`, octal forms); unless listed in `AGENTPAY_WEBHOOK_LOCAL_HOSTS` |
+| `address` | An IP-literal host whose address is not globally routable: Python `ipaddress.ip_address(host).is_global` is false (loopback, RFC 1918, CGNAT 100.64/10, link-local incl. 169.254.169.254, unique-local, multicast, unspecified, reserved, documentation), and IPv4-mapped or -compatible IPv6 forms of those; unless listed in `AGENTPAY_WEBHOOK_LOCAL_HOSTS` |
+
+`AGENTPAY_WEBHOOK_LOCAL_HOSTS`: comma-separated exact host names (for example
+`webhook-receiver,localhost` for the demo and test receiver). Default empty. Accepted only when
+`AGENTPAY_ENVIRONMENT` is `local` or `test`; non-empty with `hosted` → the API and the worker
+refuse to start. A listed host may use `http` and may resolve to private or loopback addresses;
+nothing else is relaxed.
+
+#### 21.9.4 URL policy at send time (authoritative)
+
+Before each attempt the worker resolves the host itself, refuses the attempt
+(`last_failure: address_not_allowed`, no connection made) if **any** resolved address fails the
+`address` rule, and otherwise connects to one of the checked addresses (pinned, with `Host` and
+TLS SNI set to the original host name), so a DNS answer that changes between check and connect
+(rebinding) cannot reach an internal address. Resolution failure is `dns_failed`. Both are failed
+attempts and retried on the schedule (DNS can change), never a reason to skip the check. Listed
+local hosts are exempt only as §21.9.3 says.
+
+### 21.10 Threats and the tests that cover them (M8-06)
+
+| # | Threat | Control | Test asserts |
+| --- | --- | --- | --- |
+| W1 | Forged delivery | HMAC-SHA256 with a per-endpoint secret (§21.6.3) | Reference receiver rejects: wrong secret, one changed body byte, missing or malformed signature header, `v0=`/unknown scheme only |
+| W2 | Replay of a captured delivery | Signed timestamp, 300 s tolerance; dedupe by `AgentPay-Webhook-Id` (§21.7) | A valid delivery replayed after 301 s → `reject`; replayed within 300 s → `duplicate`, processed once |
+| W3 | Timestamp tampering | The timestamp is part of the signed message | Fresh timestamp with the old signature → `reject` |
+| W4 | SSRF through registration | §21.9.3 | `422 webhook_url_not_allowed` for `http://` (unlisted), `https://127.0.0.1/`, `https://[::1]/`, `https://[::ffff:127.0.0.1]/`, `https://169.254.169.254/`, `https://10.0.0.1/`, `https://2130706433/`, `https://0x7f.1/`, `https://localhost/`, `https://a.internal/`, `https://user:pw@example.com/`, a fragment; `422 validation_error` for over-long and non-ASCII URLs |
+| W5 | SSRF through DNS (private answer, rebinding) | §21.9.4 | A resolver stub returning `127.0.0.1` or `10.0.0.5` for a public-looking name → `address_not_allowed`, no connection attempted |
+| W6 | Redirect to an internal target | No redirects (§21.8.2) | A `302` to `http://127.0.0.1/` → `redirect_not_followed`, no second request |
+| W7 | Secret leakage | §21.9.1 | After create, rotate, deliveries and failures: the secret appears in no other response, audit row, event, delivery row, captured log or span; `whsec_` in a name, `purpose`, `note`, idempotency key or URL is refused |
+| W8 | Cross-tenant delivery or management | Tenant from the token; deliveries per event tenant (§21.8.1) | Tenant B's events never reach tenant A's endpoint; B reading, disabling, rotating or listing deliveries of A's endpoint → `404`, nothing changes |
+| W9 | Agent or LLM configures a webhook | Human-only routes (§21.2); no tool (AGENT_RUNTIME P16) | Agent credential on each of the six routes → `403 principal_type_not_allowed`; `approver` only → `403 insufficient_role` |
+| W10 | Data exposure in payloads | Whitelist projection (§21.6.2) | For every event type the body has exactly the listed members; no `purpose`, `description`, note, policy, reservation, tenant ID, token or hash |
+| W11 | Fan-out and resource exhaustion | 10 active endpoints per tenant, 10 s timeout, 8 attempts, 1 KiB response read | 11th create → `409 webhook_endpoint_limit_reached`; a hanging receiver costs one 10 s attempt; an oversized response is cut at 1 KiB |
+| W12 | Receiver response used to influence AgentPay | Notifications only (§21 preamble) | A receiver answering `200` with a body like `{"approve": true}` changes no purchase, grant or policy row |
+| W13 | Rotation gap or stale secret | Overlap with dual signatures (§21.5.2) | During the hour both secrets verify; after `previous_secret_expires_at` only the new one; the lost-response retry sequence of §21.5.2 behaves as written |
+| W14 | Disabled endpoint keeps receiving | §21.5.1 | After disable no new delivery is created and `PENDING` ones are `CANCELLED`; at most one in-flight attempt completes |
+
+### 21.11 Errors, audit, route inventory, fields never settable
+
+#### 21.11.1 Error codes added in M8
+
+| Code | Status | When | Extensions |
+| --- | --- | --- | --- |
+| `webhook_url_not_allowed` | 422 | The `url` is well-formed but refused by the registration policy (§21.9.3). The URL is not echoed | `url_rule`: `scheme` \| `userinfo` \| `fragment` \| `host` \| `address` |
+| `webhook_endpoint_url_conflict` | 409 | An `ACTIVE` endpoint of the caller's tenant already has this normalised URL | — |
+| `webhook_endpoint_limit_reached` | 409 | The tenant already has 10 `ACTIVE` endpoints | `max_active_endpoints`: 10 |
+| `webhook_endpoint_disabled` | 409 | Rotate on a `DISABLED` endpoint | — |
+| `webhook_secret_rotation_conflict` | 409 | `current_secret_id` is not the endpoint's current secret (stale or raced) | — |
+
+M8 also adds no code for `GET /v1/agents/me/allowed-merchants` (§20.4 reuses existing codes).
+
+#### 21.11.2 Audit (resource type `webhook_endpoint`; actor the human; same transaction as the change)
+
+| Action | Metadata (never the secret, never the full URL) |
+| --- | --- |
+| `webhook_endpoint.created` | `url_host`, `event_types`, `secret_id` |
+| `webhook_endpoint.secret_rotated` | `secret_id`, `previous_secret_id`, `previous_secret_expires_at` |
+| `webhook_endpoint.disabled` | `cancelled_delivery_count` |
+
+The full URL is left out because its query string may carry receiver-side tokens. Rejections
+follow §3.5 (R12, R14, R17, R18). Delivery attempts and outcomes are not audited (operational
+data in the deliveries table, plus metrics for attempts, outcomes and `DEAD` deliveries). Under
+§19.1a an `approver` cannot read `webhook_endpoint` rows.
+
+#### 21.11.3 Route inventory and rate-limit classes after M8
+
+M8 adds seven rows to §10: §20.4 and the six below.
+
+| Method | Path | Principal | Requirement | §18.2 class |
+| --- | --- | --- | --- | --- |
+| GET | `/v1/agents/me/allowed-merchants` | agent | `purchase:create` | `read` |
+| POST | `/v1/webhook-endpoints` | human | `tenant_admin` | `authority_grant` (fail closed: it opens a channel that carries tenant data out) |
+| GET | `/v1/webhook-endpoints` | human | `tenant_admin` | `read` |
+| GET | `/v1/webhook-endpoints/{webhook_endpoint_id}` | human | `tenant_admin` | `read` |
+| POST | `/v1/webhook-endpoints/{webhook_endpoint_id}/disable` | human | `tenant_admin` | `authority_removal` |
+| POST | `/v1/webhook-endpoints/{webhook_endpoint_id}/rotate-secret` | human | `tenant_admin` | `authority_removal` |
+| GET | `/v1/webhook-endpoints/{webhook_endpoint_id}/deliveries` | human | `tenant_admin` | `read` |
+
+After M8: eight + six + one + fifteen = 30 `/v1` routes. The M6-06 route-class test must classify
+all seven in the same change. Class assignments are this spec's reading of ADR-145 (OQ-M8-17).
+
+#### 21.11.4 Fields a caller can never set
+
+Additions to the §1.4 server-owned set (`422 forbidden_field` on every endpoint):
+`webhook_endpoint_id`, `secret_id`, `secret_created_at`, `previous_secret_id`,
+`previous_secret_expires_at`, `disabled_at`, `delivery_id`, `last_attempt_at`, `next_attempt_at`,
+`last_response_status`, `last_failure`, `signature`. Already server-owned and refused here too:
+`tenant_id`, `status` (an endpoint leaves `ACTIVE` only through §21.5.1; a delivery's status only
+through the worker), `secret`, `created_at`, `attempt_count`, `completed_at`. A caller cannot
+choose the secret, the signing timestamp, the event ID, the payload, the retry schedule or
+another tenant's events. `current_secret_id` is accepted only in the rotate body.
+
+### 21.12 Traceability: M8 webhook acceptance → this section
+
+| Check | Where |
+| --- | --- |
+| M8-05 decision recorded as an ADR | User 2026-12-28; ADR by the architect (§21 preamble) |
+| M8-06 `webhook_endpoints`, `webhook_deliveries` | §21.1–§21.5, §21.8 (storage: architect) |
+| M8-06 signing | §21.6.3, §21.9.1; tests W1, W3, W13 |
+| M8-06 replay protection | §21.7; test W2 |
+| Gate: "if webhooks included, signatures and replay checks pass" | §21.10 W1–W3 against the §21.7 reference receiver |
+| Plan §9 "forged/replayed webhook" | §21.10 W1–W3 |
+| SSRF, secret handling, tenancy, at-least-once, no network in a transaction | §21.8, §21.9, §21.10 W4–W8, W14 |
+| LLM cannot configure webhooks | §21.2; W9; AGENT_RUNTIME P16–P18 |
+
+### 21.13 Open questions raised by M8-01 and this section (OQ-M8-13 onward)
+
+The text above already follows each recommendation; nothing is built on an unanswered one
+without the coordinator's or user's answer.
+
+| ID | Kind | Question | Recommendation |
+| --- | --- | --- | --- |
+| OQ-M8-13 | Routine (architect, needs ADR) | How is the signing secret stored, given it cannot be a hash? | Encrypted at rest (AEAD, e.g. AES-256-GCM) with a key from the environment / secret manager, decrypted only in the worker while signing; the API process needs only to encrypt. An ADR records the exception to "store only hashes". Key rotation of that encryption key deferred to M9 |
+| OQ-M8-14 | Routine (needs ADR amending ADR-090/ADR-120) | Add `whsec_` to the secret-prefix refusal and redaction set (tightens existing endpoints)? | **Yes**, as §21.9.1. Database `CHECK`s follow whatever they do for `agp_`/`grt_` today |
+| OQ-M8-15 | Routine | Rotation overlap length. | **1 hour**, constant, dual signatures; long enough to redeploy a receiver, short enough that a rotated-out secret dies the same day. Alternatives: none (simplest, causes rejected deliveries) or 24 h |
+| OQ-M8-16 | Routine | Delivery numbers: 8 attempts (30 s … 6 h, about 10 h 42 min), 10 s timeout, 1 KiB read, 10 active endpoints per tenant, no auto-disable after repeated `DEAD`. | Accept as written |
+| OQ-M8-17 | Routine | Rate-limit classes: create `authority_grant` (fail closed), disable and rotate `authority_removal`, reads `read`. | Accept; consistent with credential rotation and agent revocation in ADR-145 |
+| OQ-M8-18 | Product-visible | Delivery management beyond read: a "redeliver" route for `DEAD` deliveries, and a console page for webhooks? | **Not in M8.** Deliveries are readable (§21.4.3), which is enough to diagnose; redelivery adds a route and a state that reopens terminal deliveries (or a second delivery per event). No console page (`docs/CONSOLE.md` unchanged). Revisit after M8 |
+| OQ-M8-19 | Product-visible | Should `make demo` exercise webhooks: register an endpoint at a local reference receiver (demo compose, `AGENTPAY_WEBHOOK_LOCAL_HOSTS=webhook-receiver`) and check that the purchase's events arrive with valid signatures? | **Yes**, as a final demo step that prints the verified event types received; it is the only visible proof the feature works end to end. Adds one small receiver service to the demo profile (the §21.7 function) |
+| OQ-M8-20 | Routine | Offer `policy.version_created` as a webhook type? | **No** in M8; purchase, grant and execution status changes are what the plan calls for. Adding it later is one list entry plus a projection |
+| OQ-M8-21 | Routine (architect) | Where does the sender get events: a broker consumer (own consumer group, `consumer_inbox` dedupe, ADR-142) or a read of `outbox_events`? | Broker consumer with inbox, creating `webhook_deliveries` rows; attempts are then driven from PostgreSQL rows (as ADR-051 does for executions), so a broker outage delays creation but never loses an event (the outbox keeps it) |
