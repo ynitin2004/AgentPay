@@ -174,7 +174,10 @@ text that is shown to the user as a status or an explanation (§4.6).
 
 - User free text: 1–2,000 code points after NFC normalisation; longer input is refused, not
   truncated (truncation can change meaning). Control characters other than newline and tab are
-  refused.
+  refused, as are invisible format characters (`Cf`, including the U+202E bidi override, P14)
+  other than U+200C/U+200D, which Indic scripts need. Text holding a secret prefix (`agp_`,
+  `grt_`, `whsec_`, judged as `domain.credential_marker` folds it) is refused before any provider
+  call, so a pasted credential or token never reaches the provider (P4, P17).
 - Clarification answers: same rules, each appended as a further user message.
 
 ### 4.3 The request to the provider
@@ -255,7 +258,7 @@ keeps `agent_runtime` out of core modules (ARCHITECTURE §4 rule 5).
 | `AGENTPAY_AGENT_CREDENTIAL` | Agent CLI | The agent's `agp_` credential. Secret |
 | `AGENTPAY_API_BASE_URL` | Agent CLI | AgentPay API, e.g. the local stack |
 | `AGENTPAY_LLM_API_KEY` | Provider adapter | Secret. Absent → LLM mode skipped |
-| `AGENTPAY_LLM_BASE_URL` | Provider adapter | OpenAI-compatible base URL, e.g. `https://api.openai.com/v1`; no default in code |
+| `AGENTPAY_LLM_BASE_URL` | Provider adapter | OpenAI-compatible base URL, e.g. `https://api.openai.com/v1`; no default in code. Must be `https` (plain `http` only for a loopback host, i.e. a local fake server); no user info, query or fragment |
 | `AGENTPAY_LLM_MODEL` | Provider adapter | Model name; no default in code. `.env.example` suggests, in a comment, a small low-cost model with structured-output support |
 | `AGENTPAY_LLM_TIMEOUT_SECONDS` | Provider adapter | Default 20, range 1–120 |
 | `AGENTPAY_LLM_MAX_OUTPUT_TOKENS` | Provider adapter | Default 300, range 64–1,000; always sent |
