@@ -289,7 +289,7 @@ M7-04, M7-05), M7-07 (after M7-04, M7-05), M7-08. Per ADR-171 (5), screens that 
 | [x] M7-06 | QA | Tampered role claim in the client is rejected by the backend; cross-tenant via UI. **Files:** new `tests/security/test_m7_console_qa.py` and/or `apps/web/tests/qa/**` | Rejected: a token signed with the dev key for an unroled person, carrying added `role`/`tenant_id` claims, still gets `403`; tenant-B person cannot read or decide a tenant-A purchase through the console; hidden controls reached by URL get the API's `403` |
 | [x] M7-07 | QA | Accessibility: axe clean, full keyboard pass (`STANDARDS.md` §3). **Files:** `apps/web/e2e/a11y-qa.spec.ts` (Playwright `testDir` is `e2e`) | Passes: axe clean on 39 states and scripted keyboard pass (28 tests); D1–D6 fixed. The manual keyboard and screen-reader pass by a person is owed (M7-09). |
 | [ ] M7-09 | USER | Manual keyboard and screen-reader (NVDA) pass of the console, as `STANDARDS.md` §3 asks once per milestone | Done by a person; findings filed as tasks |
-| [ ] M7-08 | CO | Milestone report | Gate G3 |
+| [x] M7-08 | CO | Milestone report | Gate G3 — `docs/reports/M7.md` |
 
 ## M8 — Demo agent (week 11)
 
@@ -298,6 +298,7 @@ M7-04, M7-05), M7-07 (after M7-04, M7-05), M7-08. Per ADR-171 (5), screens that 
 
 | ID | Role | Task | Check |
 | --- | --- | --- | --- |
+| [ ] M8-00 | QA + DEV | Harden `tests/failure/test_m6_failure_qa.py::test_purchases_continue_while_the_broker_is_paused_and_the_backlog_drains`: it failed once under machine load in M6 and once in M7 (M7 report §4), passing on re-run | Passes 20 consecutive runs under parallel load; no assertion weakened |
 | [ ] M8-01 | DES | Tool schemas: `create_purchase_request`, `get_purchase_status`, `list_agent_allowed_merchants` | Strict schemas documented |
 | [ ] M8-02 | DEV | Trusted tool adapter holding the credential; deterministic scripted agent running the full flow | `make demo` with no LLM key |
 | [ ] M8-03 | DEV | LLM provider adapter (AgentRouter), extraction into the strict schema, clarifying question on missing fields | Works with a key; skipped cleanly without one |
