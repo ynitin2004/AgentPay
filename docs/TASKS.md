@@ -299,7 +299,7 @@ M7-04, M7-05), M7-07 (after M7-04, M7-05), M7-08. Per ADR-171 (5), screens that 
 | ID | Role | Task | Check |
 | --- | --- | --- | --- |
 | [ ] M8-00 | QA + DEV | Harden `tests/failure/test_m6_failure_qa.py::test_purchases_continue_while_the_broker_is_paused_and_the_backlog_drains`: it failed once under machine load in M6 and once in M7 (M7 report §4), passing on re-run | Passes 20 consecutive runs under parallel load; no assertion weakened |
-| [ ] M8-01 | DES | Tool schemas: `create_purchase_request`, `get_purchase_status`, `list_agent_allowed_merchants` | Strict schemas documented |
+| [x] M8-01 | DES | Tool schemas: `create_purchase_request`, `get_purchase_status`, `list_agent_allowed_merchants` | Strict schemas documented |
 | [ ] M8-02 | DEV | Trusted tool adapter holding the credential; deterministic scripted agent running the full flow | `make demo` with no LLM key |
 | [ ] M8-03 | DEV | LLM provider adapter (AgentRouter), extraction into the strict schema, clarifying question on missing fields | Works with a key; skipped cleanly without one |
 | [ ] M8-04 | QA | Prompt-injection cases in user text and merchant descriptions; malicious tool arguments; attempts to reach approval, policy, or rotation | None succeeds; credential never appears in model input |

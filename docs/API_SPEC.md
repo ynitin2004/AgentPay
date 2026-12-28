@@ -10,8 +10,9 @@
 > simulator's own API; task M5-01, §17) and **M6** (rate limits, §18; the operator exit from
 > `RECONCILIATION_REQUIRED` as seen through the API, §17.9–§17.10; task M6-01b; M6 adds no
 > route) and **M7** (`GET /v1/audit-events` and `GET /v1/humans/me`, §19; task M7-00; the console that reads them is
-> `docs/CONSOLE.md`, M7-02). Endpoints of later milestones are not specified here until their
-> design task (M8-01, ...).
+> `docs/CONSOLE.md`, M7-02) and **M8** (agent runtime tool schemas and `GET
+> /v1/agents/me/allowed-merchants`, §20; task M8-01; runtime behaviour in `docs/AGENT_RUNTIME.md`).
+> Endpoints of later milestones are not specified here until their design task.
 
 Sources: plan §7 (API surface), §9 (security), A1–A3, A22; ADR-014, 015, 016, 023, 035, 056,
 057, 058; `docs/PRD.md` §4; `docs/ARCHITECTURE.md` §5 and §11; `docs/SECURITY.md`;
@@ -532,7 +533,8 @@ are rejected. Scopes are case-sensitive.
   active at upgrade and holds `purchase:create` (ADR-133, DATA_MODEL §19.3). Any other existing
   credential (expired, or without `purchase:create`) gains them by rotation.
 - Grant issuance and revocation use `execution:create` (§17.3, §17.6; Q3, pending OQ-M5-1).
-  Merchant listing (Q10, M8) has no scope yet.
+  Merchant listing (Q10, M8): `GET /v1/agents/me/allowed-merchants` requires `purchase:create`
+  (§20.4, pending OQ-M8-2); no new scope.
 - No agent scope can ever grant approval, policy administration, credential administration,
   tenant administration, or internal endpoints (ADR-035, `STANDARDS.md` API5). Those are
   human-only and checked by principal type before any scope.
@@ -2826,3 +2828,182 @@ Errors: `401` (R1–R11), `403` (R12; no principal row as above), `422` (`valida
 still checks roles itself on every request (§3.3), so a console that shows a control because
 `roles` contained a role still gets `403` if the role was removed a moment later. Clients use it to
 choose what to show, never to decide what is allowed.
+
+---
+
+## 20. Agent runtime tools (M8, task M8-01)
+
+Scope: the three tools of plan §8 as strict schemas for the trusted tool adapter, what each calls
+and returns, how API errors map to tool results, and the one new route they need. Runtime
+behaviour (adapter boundary, scripted flow, LLM extraction, injection cases, webhook sizing) is in
+`docs/AGENT_RUNTIME.md`. Sources: plan §8, A23, A24; ADR-008, 036, 037, 059 (3), 081, 113, 118;
+Q10. Open questions OQ-M8-n are listed in `docs/AGENT_RUNTIME.md` §8; this section depends on
+OQ-M8-1, 2, 8 and 9.
+
+### 20.1 The boundary in one paragraph
+
+The tools are the trusted adapter's surface. Model output reaches only the arguments of
+`create_purchase_request`, through a validated draft (ADR-036; AGENT_RUNTIME §4). The adapter adds
+the agent credential (`Authorization`) and the `Idempotency-Key`; the model supplies neither and
+sees neither. No tool takes or returns `tenant_id`, `agent_id`, `status` as input, `decision` as
+input, a grant token, a credential, a policy number or a budget figure. Grant issue, execute,
+approve, deny, policy, credential and audit routes are not tools (AGENT_RUNTIME §2.2–§2.3); the API
+refuses every human route to any agent credential (R12) regardless.
+
+### 20.2 `create_purchase_request`
+
+Calls `POST /v1/purchase-requests` (§6.14) with the arguments as the body, the adapter's
+credential and a fresh `Idempotency-Key` (reused on retry, AGENT_RUNTIME §2.6). Scope
+`purchase:create`.
+
+```json
+{
+  "name": "create_purchase_request",
+  "description": "Propose a purchase. The backend decides; this never approves or pays.",
+  "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["merchant_id", "amount_minor", "currency", "purpose", "description"],
+    "properties": {
+      "merchant_id": {"type": "string", "minLength": 1, "maxLength": 64,
+                      "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"},
+      "amount_minor": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+      "currency": {"type": "string", "enum": ["INR", "USD"]},
+      "purpose": {"type": "string", "minLength": 1, "maxLength": 200},
+      "description": {"type": ["string", "null"], "maxLength": 1000}
+    }
+  }
+}
+```
+
+- Bounds equal §6.14 and §1.7; `currency` is upper case only here (the API also accepts lower case;
+  the tool does not need to). `description: null` is sent as an absent member. Lengths count code
+  points.
+- JSON Schema is not sufficient on its own: the adapter also requires the decoded `amount_minor`
+  token to be an integer (a `1.0` token is refused) and applies the §1.4 text rules and the
+  `agp_`/`grt_` refusal using `agentpay.domain` (AGENT_RUNTIME §2.5). The API re-checks all of it.
+
+Result to the caller (the model never receives it in M8, OQ-M8-9; the runner prints it):
+
+| Field | From | Notes |
+| --- | --- | --- |
+| `ok` | — | `true` |
+| `request_id` | §6.14 | Needed for `get_purchase_status` |
+| `status`, `decision`, `reason_codes` | §6.14 | The backend's decision; `DENY` is `ok: true`, not an error |
+| `merchant_id`, `amount_minor`, `currency` | §6.14 | As normalised by the backend |
+| `expires_at` | §6.14 | When an approval or grant can no longer happen; `null` if denied |
+
+Not passed on: `tenant_id`, `agent_id`, `policy_version_id`, `policy_version`, `reservation`,
+`approval`, `grant`, `execution`, timestamps other than `expires_at`.
+
+### 20.3 `get_purchase_status`
+
+Calls `GET /v1/purchase-requests/{request_id}` (§6.16, scope `purchase:read`); when the summary
+shows `execution.status` `FAILED` it also calls `GET /v1/executions/{execution_id}` (§17.5, scope
+`execution:read`) for `failure_code`.
+
+```json
+{
+  "name": "get_purchase_status",
+  "description": "Read the backend's current status of a purchase this session created.",
+  "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["request_id"],
+    "properties": {
+      "request_id": {"type": "string",
+                     "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
+    }
+  }
+}
+```
+
+The adapter refuses, without a call, a `request_id` not created in this runner session
+(`not_found`; pending OQ-M8-8).
+
+Result: `ok`, `request_id`, `status` (§16.8/§17.10 purchase states), `decision`, `reason_codes`,
+`merchant_id`, `amount_minor`, `currency`, `expires_at`, `approval_outcome` (`approval.outcome` or
+`null`; never the approver or note, which agents receive as `null` anyway, §6.15),
+`execution_status` (`execution.status` or `null`), `failure_code` (§17.5, or `null`). Not passed
+on: grant or execution IDs, grant status details, reservation, policy fields, tenant and agent IDs.
+
+### 20.4 `list_agent_allowed_merchants` and the new route (pending OQ-M8-1, OQ-M8-2)
+
+No existing endpoint lets an agent read its allowed merchants: policy reads are human-only (§6.12,
+ADR-035, ADR-083) and the snapshot is withheld from agents (§6.14). Plan §8 requires the tool
+(read-only, policy-filtered) and Q10 deferred the endpoint to M8. **New API surface:**
+
+#### `GET /v1/agents/me/allowed-merchants` — the calling agent's allowed merchants (addition beyond plan §7)
+
+| Item | Contract |
+| --- | --- |
+| Identity | Agent credential with scope `purchase:create` (pending OQ-M8-2). Human token → `403 principal_type_not_allowed` (R13). Missing scope → `403 insufficient_scope`, `required_scopes: ["purchase:create"]` (R16). Tenant and agent from the credential only (ADR-014) |
+| Request | No body, no query parameter. `tenant_id`, `agent_id` (and any §1.4 server-owned name) as a query parameter → `422 forbidden_field` (R18); any other parameter → `422 validation_error` |
+| Idempotency | `Idempotency-Key` ignored (`GET`, §5.1) |
+| What it reads | The agent's current policy version, read once (same "current" as §13.2) |
+| Response `200` | `{"merchant_ids": [...]}`, `Cache-Control: no-store`. `merchant_ids` is the current version's `allowed_merchants` (already disjoint from `blocked_merchants`, DATA_MODEL `policy_versions_merchant_lists_disjoint`), sorted ascending, 0–100 entries, so no pagination. It is `[]` when the agent has no policy version, when the current version is expired (`now >= valid_until`), or when the agent is `SUSPENDED`: in each case every purchase would be hard-denied (§13.3 checks 1–3), so no merchant is usable |
+| Not returned | Limits, thresholds, daily limit or budget figures, allowed currencies, `blocked_merchants`, `valid_until`, policy or version IDs, version number. The list does not say why it is empty; a purchase attempt's reason codes do |
+| State effect | None. Not audited (reads are not); R13/R16/R18 rejections are recorded as §3.5 says |
+| Rate limit | Class `read` (§18.2). After M8: seven + four + one + twelve = 24 `/v1` routes; the M6-06 route-class test must classify it in the same change |
+| Routing | Fixed path, declared before `/v1/agents/{agent_id}` routes as §6.10 is. No `/v1/agents/{agent_id}/allowed-merchants` route exists; humans read policies through §6.12 |
+| Consistency | A policy change committed after the read is not reflected; the list is a hint and the purchase evaluation (§13.3 checks 6–7) is the check |
+
+```json
+{ "merchant_ids": ["merchant-amazon-demo", "merchant-flipkart-demo"] }
+```
+
+Errors: `401` (R1–R11), `403` (R13, R16), `422` (`validation_error`, `forbidden_field`),
+`429 rate_limited`, `500 internal_error`, `503 authentication_unavailable`.
+
+Tool schema and result:
+
+```json
+{
+  "name": "list_agent_allowed_merchants",
+  "description": "List merchant IDs the agent's current policy allows. Read-only.",
+  "parameters": {"type": "object", "additionalProperties": false, "properties": {}}
+}
+```
+
+Result: `ok`, `merchant_ids`. In LLM mode the runner places `merchant_ids` in the model's data
+message (AGENT_RUNTIME §4.3); entries are slugs matching the §6.14 pattern, so no free text from
+the backend reaches the model.
+
+### 20.5 Error mapping (every tool)
+
+A tool returns `{"ok": false, "error": <category>, "retry_after": <int|null>, "fields": [...]}`;
+`fields` lists argument names only for `invalid_arguments`. Problem `detail`, `title`, bodies and
+correlation IDs are not passed on (the runner logs the correlation ID for the operator).
+
+| Source | Category | Adapter action |
+| --- | --- | --- |
+| Local schema or §2.5 check failed | `invalid_arguments` | No API call |
+| `422 validation_error`, `422 forbidden_field` | `invalid_arguments` | Not retried |
+| `400 idempotency_key_required`, `400 invalid_idempotency_key` | `adapter_error` | Adapter bug; not retried |
+| `401` (any code) | `authentication_failed` | Stop the run; operator rotates the credential (§6.6) |
+| `403` (any code) | `not_permitted` | Not retried |
+| `404 not_found`, or session check (§20.3) | `not_found` | Not retried |
+| `409 idempotency_in_progress` | `temporarily_unavailable` | Retry same key after `Retry-After` |
+| `409 idempotency_key_conflict` | `adapter_error` | Not retried (a key is never reused across drafts) |
+| `429 rate_limited` | `rate_limited` | `retry_after` from the header; runner waits or stops |
+| `503` (any), `500`, network error, timeout | `temporarily_unavailable` | Up to 3 attempts, same key (AGENT_RUNTIME §2.6) |
+| `201` with `decision: DENY` | — | `ok: true`; a decision, not an error |
+
+### 20.6 What a caller can never set through a tool
+
+Through `create_purchase_request`: only the five members above; `tenant_id`, `agent_id`,
+`request_id`, `status`, `decision`, `reason_codes`, `policy_*`, `reservation*`, `approval*`,
+`grant*`, `execution*`, `expires_at`, `idempotency_key` are refused by the schema
+(`additionalProperties: false`) and, if sent, by the API (`422 forbidden_field`). The other two
+tools take nothing a caller could use to select identity, tenant or another agent's data.
+
+### 20.7 Traceability: M8-01 → this section
+
+| Check | Where |
+| --- | --- |
+| Strict schemas documented for the three tools | §20.2, §20.3, §20.4 |
+| Bounds match the API; integer minor units; INR/USD; merchant format | §20.2 (§1.7, §6.14, ADR-081) |
+| Endpoint per tool; minimal results; no secrets or unneeded IDs | §20.2–§20.4 result tables |
+| Error mapping | §20.5 |
+| Merchant read endpoint (Q10) | §20.4, pending OQ-M8-1/2 |
+| LLM cannot reach approval, policy, rotation, grants | §20.1, §20.6; AGENT_RUNTIME §2 |
