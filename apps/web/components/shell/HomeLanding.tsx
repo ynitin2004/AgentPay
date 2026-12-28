@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect } from "react";
+import { useLayoutEffect, useRef } from "react";
 
 import { landingRouteFor } from "@/lib/navigation";
 
@@ -17,9 +17,15 @@ export function HomeLanding({ signInAvailable }: { readonly signInAvailable: boo
   const { session, me, signOut, refreshMe } = useSession();
   const router = useRouter();
   const landing = me.status === "ready" ? landingRouteFor(me.me.roles) : null;
+  const redirected = useRef(false);
 
-  useEffect(() => {
-    if (landing !== null) {
+  // The router keeps the last navigation asked for. The navigation links appear in the same
+  // commit as `landing`, so the redirect is asked for inside that commit (a layout effect): a
+  // passive effect can run after a person's first click and override it. Once per mount, so a
+  // later humans/me re-read cannot override a navigation still in flight either.
+  useLayoutEffect(() => {
+    if (landing !== null && !redirected.current) {
+      redirected.current = true;
       router.replace(landing);
     }
   }, [landing, router]);
