@@ -1046,6 +1046,13 @@ def test_the_route_inventory_matches_api_spec_section_10() -> None:
         ("GET", "/v1/humans/me"),
         # M8-02c (API_SPEC §20.4).
         ("GET", "/v1/agents/me/allowed-merchants"),
+        # M8-06b (API_SPEC §21.11.3).
+        ("POST", "/v1/webhook-endpoints"),
+        ("GET", "/v1/webhook-endpoints"),
+        ("GET", "/v1/webhook-endpoints/{webhook_endpoint_id}"),
+        ("POST", "/v1/webhook-endpoints/{webhook_endpoint_id}/disable"),
+        ("POST", "/v1/webhook-endpoints/{webhook_endpoint_id}/rotate-secret"),
+        ("GET", "/v1/webhook-endpoints/{webhook_endpoint_id}/deliveries"),
     }
 
 

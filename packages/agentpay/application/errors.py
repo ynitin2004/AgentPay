@@ -319,3 +319,41 @@ class MembershipInOtherTenantError(AdminCommandRefusedError):
 class RevokedRowUpdateError(AgentRevokedError):
     """The terminal-state trigger refused an update. Unreachable behind the agent-row lock, so
     the repository logs it at ERROR; mapped to ``409 agent_revoked`` (DATA_MODEL §12)."""
+
+
+# ---- M8 webhook endpoints (API_SPEC §21.3-§21.5, §21.11.1; DATA_MODEL §22.6) ----
+
+
+class WebhookEndpointNotFoundError(ApplicationError):
+    """No such endpoint in the caller's tenant: another tenant's endpoint is indistinguishable."""
+
+    code = "not_found"
+
+
+class WebhookEndpointUrlConflictError(ApplicationError):
+    """An ``ACTIVE`` endpoint of the tenant already has this normalised URL (WH-2)."""
+
+    code = "webhook_endpoint_url_conflict"
+
+
+class WebhookEndpointLimitReachedError(ApplicationError):
+    """The tenant already has ``MAX_ACTIVE_ENDPOINTS`` ``ACTIVE`` endpoints (WH-1)."""
+
+    code = "webhook_endpoint_limit_reached"
+
+
+class WebhookEndpointDisabledError(ApplicationError):
+    """Rotate on a ``DISABLED`` endpoint (terminal, §21.1)."""
+
+    code = "webhook_endpoint_disabled"
+
+
+class WebhookSecretRotationConflictError(ApplicationError):
+    """``current_secret_id`` is not the endpoint's current secret (stale or raced)."""
+
+    code = "webhook_secret_rotation_conflict"
+
+
+class InvalidWebhookEventTypesError(ValueError):
+    """``event_types`` is not 1 to 10 unique values from API_SPEC §21.6.1 (``422
+    validation_error``). The message never echoes a value."""

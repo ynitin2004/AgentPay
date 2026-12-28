@@ -57,8 +57,11 @@ Date every environment fact. Delete entries that stop being true; do not append 
   there: run `uv run pytest tests/integration tests/security` once (under the Docker lock) before
   pushing. CI failures are readable without sign-in as public annotations (ADR-078). The API process
   needs `AGENTPAY_CREDENTIAL_PEPPER`, `AGENTPAY_CREDENTIAL_PEPPER_ID`, the app-role
-  password and, from M5, `AGENTPAY_GRANT_HASH_KEY` / `AGENTPAY_GRANT_HASH_KEY_ID` to start
-  (local literals in `compose.yaml`, `Makefile`, `.env.example`, CI env). The execution worker
+  password, from M5 `AGENTPAY_GRANT_HASH_KEY` / `AGENTPAY_GRANT_HASH_KEY_ID`, and from M8-06b
+  `AGENTPAY_WEBHOOK_ENCRYPTION_KEY` (unpadded base64url of 32 bytes) /
+  `AGENTPAY_WEBHOOK_ENCRYPTION_KEY_ID` to start (local literals in `compose.yaml`, `Makefile`,
+  `.env.example`, CI env; the integration harness's `PostgresInstance.settings()` adds the
+  webhook literal). The execution worker
   needs the same grant-hash settings as the API.
 - The repository on GitHub is public: never commit local paths, account details, or secrets.
 

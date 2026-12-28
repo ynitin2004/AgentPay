@@ -64,6 +64,12 @@ class ProblemCode(StrEnum):
     # M6 rate limits (API_SPEC §2.2 "Added in M6", §18).
     RATE_LIMITED = "rate_limited"
     RATE_LIMIT_UNAVAILABLE = "rate_limit_unavailable"
+    # M8 webhook endpoints (API_SPEC §21.11.1).
+    WEBHOOK_URL_NOT_ALLOWED = "webhook_url_not_allowed"
+    WEBHOOK_ENDPOINT_URL_CONFLICT = "webhook_endpoint_url_conflict"
+    WEBHOOK_ENDPOINT_LIMIT_REACHED = "webhook_endpoint_limit_reached"
+    WEBHOOK_ENDPOINT_DISABLED = "webhook_endpoint_disabled"
+    WEBHOOK_SECRET_ROTATION_CONFLICT = "webhook_secret_rotation_conflict"  # noqa: S105 - a code
 
 
 _TITLES: dict[ProblemCode, str] = {
@@ -108,6 +114,11 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.INVALID_GRANT: "Invalid grant",
     ProblemCode.RATE_LIMITED: "Rate limited",
     ProblemCode.RATE_LIMIT_UNAVAILABLE: "Rate limiting unavailable",
+    ProblemCode.WEBHOOK_URL_NOT_ALLOWED: "Webhook URL not allowed",
+    ProblemCode.WEBHOOK_ENDPOINT_URL_CONFLICT: "Webhook endpoint URL already in use",
+    ProblemCode.WEBHOOK_ENDPOINT_LIMIT_REACHED: "Webhook endpoint limit reached",
+    ProblemCode.WEBHOOK_ENDPOINT_DISABLED: "Webhook endpoint disabled",
+    ProblemCode.WEBHOOK_SECRET_ROTATION_CONFLICT: "Webhook secret rotation conflict",
 }
 
 

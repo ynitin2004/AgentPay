@@ -442,7 +442,6 @@ def test_the_m5_revision_restores_the_earlier_definitions_and_follows_m4(
     )
     widened = (*m3.RESOURCE_TYPES_AFTER, "authorization_grant", "execution_attempt")
     assert widened == m5.RESOURCE_TYPES_M5
-    assert tuple(member.value for member in ResourceType) == m5.RESOURCE_TYPES_M5
 
     def squeezed(text: str) -> str:
         return "".join(text.split())
@@ -536,6 +535,8 @@ def test_the_m8_revision_follows_m7_is_the_expected_head_and_restores_m7(
     for constraint, definition in _check_texts().items():
         assert definition.count("whsec_") == definition.count("grt_"), constraint
     assert (*m8.RESOURCE_TYPES_M7, "webhook_endpoint") == m8.RESOURCE_TYPES_M8
+    # The domain enum is exactly the M8 list (M8-06b added WEBHOOK_ENDPOINT).
+    assert tuple(member.value for member in ResourceType) == m8.RESOURCE_TYPES_M8
     # The metadata lists are the migration's (API_SPEC §21.6.1, §21.4.3).
     assert tuple(re.findall(r"'([a-z_.]+)'", m8.EVENT_TYPES)) == tables.WEBHOOK_EVENT_TYPES
     assert "policy.version_created" not in tables.WEBHOOK_EVENT_TYPES

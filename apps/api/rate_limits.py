@@ -64,7 +64,7 @@ _REMOVAL = RateLimitClass.AUTHORITY_REMOVAL
 _READ = RateLimitClass.READ
 
 ROUTE_CLASSES: Final[Mapping[tuple[str, str], RateLimitClass]] = {
-    # authority_grant (7)
+    # authority_grant (7 before M8; 8 with the webhook create below)
     ("POST", "/v1/tenants"): _GRANT,
     ("POST", "/v1/agents"): _GRANT,
     ("PATCH", "/v1/agents/{agent_id}"): _GRANT,
@@ -72,14 +72,14 @@ ROUTE_CLASSES: Final[Mapping[tuple[str, str], RateLimitClass]] = {
     ("POST", "/v1/purchase-requests/{request_id}/approve"): _GRANT,
     ("POST", "/v1/purchase-requests/{request_id}/authorization"): _GRANT,
     ("POST", "/v1/authorizations/{grant_id}/execute"): _GRANT,
-    # authority_removal (4)
+    # authority_removal (4 before M8; 6 with the webhook disable and rotate below)
     ("POST", "/v1/purchase-requests/{request_id}/deny"): _REMOVAL,
     ("POST", "/v1/authorizations/{grant_id}/revoke"): _REMOVAL,
     ("POST", "/v1/agents/{agent_id}/revoke"): _REMOVAL,
     ("POST", "/v1/agents/{agent_id}/credentials/rotate"): _REMOVAL,
     # purchase_create (1)
     ("POST", "/v1/purchase-requests"): RateLimitClass.PURCHASE_CREATE,
-    # read (12)
+    # read (12 before M8; 15 with the webhook reads below)
     ("GET", "/v1/agents"): _READ,
     ("GET", "/v1/agents/me"): _READ,
     ("GET", "/v1/agents/{agent_id}"): _READ,
@@ -94,9 +94,17 @@ ROUTE_CLASSES: Final[Mapping[tuple[str, str], RateLimitClass]] = {
     ("GET", "/v1/humans/me"): _READ,
     # M8 (API_SPEC §20.4).
     ("GET", "/v1/agents/me/allowed-merchants"): _READ,
+    # M8 webhook endpoints (API_SPEC §21.11.3, ADR-181 (3)). Create fails closed: it opens a
+    # channel that carries tenant data out; disable and rotate stay possible during an outage.
+    ("POST", "/v1/webhook-endpoints"): _GRANT,
+    ("POST", "/v1/webhook-endpoints/{webhook_endpoint_id}/disable"): _REMOVAL,
+    ("POST", "/v1/webhook-endpoints/{webhook_endpoint_id}/rotate-secret"): _REMOVAL,
+    ("GET", "/v1/webhook-endpoints"): _READ,
+    ("GET", "/v1/webhook-endpoints/{webhook_endpoint_id}"): _READ,
+    ("GET", "/v1/webhook-endpoints/{webhook_endpoint_id}/deliveries"): _READ,
 }
-"""API_SPEC §18.2, §19.6 and §20.4: seven + four + one + twelve = the 24 ``/v1`` routes (M8-06b
-adds the six webhook routes, §21.11.3)."""
+"""API_SPEC §18.2, §19.6, §20.4 and §21.11.3: eight + six + one + fifteen = the 30 ``/v1``
+routes."""
 
 RATE_LIMITED_DETAIL: Final = (
     "Too many requests. Retry after the number of seconds in the Retry-After header."

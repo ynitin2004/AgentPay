@@ -151,17 +151,24 @@ class ScriptedCounter:
 def test_every_route_of_the_inventory_has_exactly_one_class() -> None:
     by_class = {c: [k for k, v in ROUTE_CLASSES.items() if v is c] for c in RateLimitClass}
     assert {c: len(routes) for c, routes in by_class.items()} == {
-        RateLimitClass.AUTHORITY_GRANT: 7,
-        RateLimitClass.AUTHORITY_REMOVAL: 4,
+        RateLimitClass.AUTHORITY_GRANT: 8,
+        RateLimitClass.AUTHORITY_REMOVAL: 6,
         RateLimitClass.PURCHASE_CREATE: 1,
-        RateLimitClass.READ: 12,
+        RateLimitClass.READ: 15,
     }
-    assert len(ROUTE_CLASSES) == 24
+    assert len(ROUTE_CLASSES) == 30
     # M7 (API_SPEC §19.6): both new routes are reads.
     assert route_class("GET", "/v1/audit-events") is RateLimitClass.READ
     assert route_class("GET", "/v1/humans/me") is RateLimitClass.READ
     # M8 (API_SPEC §20.4): the agent's own allow-list is a read.
     assert route_class("GET", "/v1/agents/me/allowed-merchants") is RateLimitClass.READ
+    # M8 (API_SPEC §21.11.3): the three webhook reads are reads.
+    for path in (
+        "/v1/webhook-endpoints",
+        "/v1/webhook-endpoints/{webhook_endpoint_id}",
+        "/v1/webhook-endpoints/{webhook_endpoint_id}/deliveries",
+    ):
+        assert route_class("GET", path) is RateLimitClass.READ
     assert {method for (method, _), c in ROUTE_CLASSES.items() if c is RateLimitClass.READ} == {
         "GET"
     }
@@ -179,12 +186,17 @@ def test_the_classes_are_the_adr_145_table() -> None:
         ("POST", "/v1/purchase-requests/{request_id}/approve"),
         ("POST", "/v1/purchase-requests/{request_id}/authorization"),
         ("POST", "/v1/authorizations/{grant_id}/execute"),
+        # M8 (API_SPEC §21.11.3, ADR-181 (3)): fails closed, it opens a data channel.
+        ("POST", "/v1/webhook-endpoints"),
     }
     removal = {
         ("POST", "/v1/purchase-requests/{request_id}/deny"),
         ("POST", "/v1/authorizations/{grant_id}/revoke"),
         ("POST", "/v1/agents/{agent_id}/revoke"),
         ("POST", "/v1/agents/{agent_id}/credentials/rotate"),
+        # M8: removing a data channel stays possible during a limiter outage.
+        ("POST", "/v1/webhook-endpoints/{webhook_endpoint_id}/disable"),
+        ("POST", "/v1/webhook-endpoints/{webhook_endpoint_id}/rotate-secret"),
     }
     assert {k for k, v in ROUTE_CLASSES.items() if v is RateLimitClass.AUTHORITY_GRANT} == grant
     assert {k for k, v in ROUTE_CLASSES.items() if v is RateLimitClass.AUTHORITY_REMOVAL} == removal
@@ -209,7 +221,7 @@ def _app() -> FastAPI:
 
 def test_the_app_serves_exactly_the_classified_v1_routes() -> None:
     served = route_methods(_app().routes)
-    assert len(served) == len(set(served)) == 24
+    assert len(served) == len(set(served)) == 30
     assert set(served) == set(ROUTE_CLASSES)
 
 
@@ -759,11 +771,11 @@ def test_unavailable_fails_closed_for_authority_grant_only() -> None:
             assert headers == {"Retry-After": "1"}
         else:
             limiter.check(method, path, human(), ORIGIN)
-    assert unavailable(registry, "authority_grant", "refused") == 7.0
+    assert unavailable(registry, "authority_grant", "refused") == 8.0
     assert unavailable(registry, "authority_grant", "allowed") == 0.0
-    assert unavailable(registry, "authority_removal", "allowed") == 4.0
+    assert unavailable(registry, "authority_removal", "allowed") == 6.0
     assert unavailable(registry, "purchase_create", "allowed") == 1.0
-    assert unavailable(registry, "read", "allowed") == 12.0
+    assert unavailable(registry, "read", "allowed") == 15.0
     for limit_class in ("authority_removal", "purchase_create", "read"):
         assert unavailable(registry, limit_class, "refused") == 0.0
     assert sum(limited(registry, c.value, p) for c in RateLimitClass for p in PRINCIPAL_TYPES) == 0
