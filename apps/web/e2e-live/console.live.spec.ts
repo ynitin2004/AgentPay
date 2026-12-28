@@ -66,7 +66,18 @@ function recordNetwork(page: Page): Seen[] {
   return seen;
 }
 
-async function signIn(page: Page, subject: string, token?: string): Promise<void> {
+/**
+ * Signs in and returns only once the console has settled on `landing`: the header shows "Signed
+ * in as" (humans/me is read) and the post-sign-in redirect has reached its route. A navigation
+ * made before then can still be raced by that redirect. `landing` is "/" for a person with no
+ * known role, who stays on the home page.
+ */
+async function signIn(
+  page: Page,
+  subject: string,
+  landing: "/" | "/queue" | "/purchases",
+  token?: string,
+): Promise<void> {
   if (token !== undefined) {
     // Stands in for the token service's answer with a hand-made token (CONSOLE §4.5 (e)).
     await page.route("**/dev-auth/tokens", (route) =>
@@ -85,6 +96,8 @@ async function signIn(page: Page, subject: string, token?: string): Promise<void
   await page.getByLabel(new RegExp(`^${subject}:`)).check();
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page).not.toHaveURL(/\/sign-in/);
+  await expect(page.getByText("Signed in as")).toBeVisible();
+  await expect(page).toHaveURL((url) => url.pathname === landing);
 }
 
 async function open(page: Page, route: string): Promise<void> {
@@ -129,7 +142,7 @@ test("real dev sign-in works and keeps the token out of storage, cookies and the
   context,
 }) => {
   const seen = recordNetwork(page);
-  await signIn(page, state.a.approver);
+  await signIn(page, state.a.approver, "/queue");
   await expect(page).toHaveURL(/\/queue$/);
   await expect(page.getByText(state.a.purposeMarker).first()).toBeVisible();
   const issued = await responseFor(seen, "POST", "/dev-auth/tokens");
@@ -195,7 +208,7 @@ test("(i) the console signed in with that forged token shows refusal states, nev
   page,
 }) => {
   const seen = recordNetwork(page);
-  await signIn(page, state.nobody, forge(state.nobody, FORGED_CLAIMS()));
+  await signIn(page, state.nobody, "/", forge(state.nobody, FORGED_CLAIMS()));
   await expect(page.getByRole("heading", { name: "No access yet" })).toBeVisible();
   const target = state.a.pending[0]!;
   const screens: [string, string][] = [
@@ -243,7 +256,8 @@ test("(i) a tenant admin whose humans/me is tampered to add approver sees Approv
   await tamperMe(page, (me) => {
     me["roles"] = ["tenant_admin", "approver"];
   });
-  await signIn(page, state.a.admin);
+  // humans/me now claims approver too, so the console lands on the queue.
+  await signIn(page, state.a.admin, "/queue");
   await open(page, `/purchases/${target}`);
   await page.getByRole("button", { name: "Approve …" }).click();
   await page.getByRole("button", { name: /^Approve ₹/ }).click();
@@ -261,7 +275,7 @@ test("(i) an approver whose humans/me is tampered to add tenant_admin is refused
   await tamperMe(page, (me) => {
     me["roles"] = ["approver", "tenant_admin"];
   });
-  await signIn(page, state.a.approver);
+  await signIn(page, state.a.approver, "/queue");
   await expect(page.getByRole("link", { name: "Agents" })).toBeVisible(); // cosmetic only
   for (const [screen, call] of [
     ["/agents", "/v1/agents"],
@@ -287,7 +301,7 @@ test("(ii) a tenant-B approver reaching tenant-A purchase and audit URLs gets 40
   await tamperMe(page, (me) => {
     me["tenant_id"] = state.a.tenantId;
   });
-  await signIn(page, state.b.approver);
+  await signIn(page, state.b.approver, "/queue");
   await expect(page.getByText(state.b.purposeMarker).first()).toBeVisible();
   expectNoTenantA(await page.locator("body").innerText(), "B queue");
 
@@ -329,7 +343,7 @@ test("(ii) a tenant-B admin reaching tenant-A agent and policy URLs gets 404 wit
   page,
 }) => {
   const seen = recordNetwork(page);
-  await signIn(page, state.b.admin);
+  await signIn(page, state.b.admin, "/purchases");
   for (const [screen, call] of [
     [`/agents/${state.a.agentId}`, `/v1/agents/${state.a.agentId}`],
     [`/agents/${state.a.agentId}/policies`, `/v1/agents/${state.a.agentId}/policies/current`],
@@ -372,7 +386,7 @@ test("(iii) approve through the console, then a replayed Idempotency-Key is repl
   page,
 }) => {
   const target = state.a.pending[3]!;
-  await signIn(page, state.a.approver);
+  await signIn(page, state.a.approver, "/queue");
   await open(page, `/purchases/${target}`);
   await page.getByRole("button", { name: "Approve …" }).click();
   const sent = page.waitForRequest((request) =>
@@ -444,7 +458,7 @@ test("(iii) approve through the console, then a replayed Idempotency-Key is repl
 
 test("(iii) deny through the console with a note", async ({ page }) => {
   const target = state.a.pending[4]!;
-  await signIn(page, state.a.approver);
+  await signIn(page, state.a.approver, "/queue");
   await open(page, `/purchases/${target}`);
   await page.getByRole("button", { name: "Deny …" }).click();
   await page.getByLabel("Note for the record (optional)").fill("QA live: not needed this week");
@@ -466,7 +480,7 @@ test("(iii) a purchase decided elsewhere while open answers 409 and the console 
   page,
 }) => {
   const target = state.a.pending[5]!;
-  await signIn(page, state.a.approver);
+  await signIn(page, state.a.approver, "/queue");
   await open(page, `/purchases/${target}`);
   await expect(page.getByRole("button", { name: "Approve …" })).toBeVisible();
   // Another approver session denies it first.

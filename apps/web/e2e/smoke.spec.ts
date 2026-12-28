@@ -3,10 +3,13 @@ import { expect, test, type Page } from "@playwright/test";
 
 import { HOSTED_PORT } from "../playwright.config";
 
+import { expectRouteTitle } from "./page-title";
+
 const WCAG_TAGS = ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"];
 const HOSTED = `http://127.0.0.1:${HOSTED_PORT}`;
 
 async function expectNoAxeViolations(page: Page) {
+  await expectRouteTitle(page);
   const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze();
   expect(results.violations).toEqual([]);
 }
