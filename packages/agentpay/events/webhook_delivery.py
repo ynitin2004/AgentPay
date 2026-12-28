@@ -73,7 +73,7 @@ class DeliveryFailure(StrEnum):
     REDIRECT_NOT_FOLLOWED = "redirect_not_followed"
     NON_2XX_RESPONSE = "non_2xx_response"
     # Worker-side: the row's encryption key ID is not loaded (DATA_MODEL §22.3).
-    SECRET_UNAVAILABLE = "secret_unavailable"  # noqa: S105 - a failure code, not a secret
+    SECRET_UNAVAILABLE = "secret_unavailable"  # noqa: S105  # nosec B105 - a failure code, not a secret
 
 
 MAX_ATTEMPTS: Final = 8
