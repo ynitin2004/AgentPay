@@ -104,6 +104,8 @@ Treat as a release blocker. Find the query that lacks tenant scope; add the nega
 | `make seed` | `scripts/seed_demo.py` — synthetic tenant, agent, policy, credential |
 | `make logs` | Follow structured logs |
 | `make demo` | One synthetic purchase end to end against the running stack (`make up` first): create, approve, issue a grant, execute, poll until `SUCCEEDED`, then check the simulator recorded exactly one effect. Recreates the API with local human tokens (`infra/compose.demo.yaml`), migrates, and creates a new synthetic tenant and operator each run (re-runnable on one database); prints no secrets. The M8 LLM agent demo is separate |
+| `make dev-auth-up` | The stack plus the **dev token service** (Compose profile `local`, ADR-164) at `http://127.0.0.1:8095`, and the API recreated with human tokens verified against `.local/dev-jwt/public.pem` (`infra/compose.dev-auth.yaml`). Generates the key pair on first use. Local only: never started by `make up`, CI or any hosted path. See "Sign in to the console locally" below |
+| `make bootstrap-roles` | For a Postgres volume bootstrapped before M7: re-runs `infra/postgres/bootstrap-roles.sh` in the postgres container so the `agentpay_token_service` role exists (LOGIN, local password). The M7 migration `7d3e5a91c2b4` stops with "role agentpay_token_service does not exist" until it does (ADR-170). Idempotent |
 | `make bootstrap-simulator` | For a Postgres volume created before M5: runs the simulator's database bootstrap (`infra/postgres/bootstrap-simulator.sh`) inside the postgres container, then restarts `merchant-simulator`. Idempotent |
 | `uv run python scripts/dev_jwt.py generate-keys` | Local P-256 keypair under `.local/dev-jwt/` (git-ignored); prints the `AGENTPAY_HUMAN_JWT_*` lines for `.env`. Refuses when hosted |
 | `uv run python scripts/dev_jwt.py mint --subject <sub> [--ttl 900]` | Prints a local human JWT. It carries no roles; roles come from the admin CLI (M1-17) |
@@ -113,6 +115,29 @@ Treat as a release blocker. Find the query that lacks tenant scope; add the nega
 
 PowerShell 5.1 has no `&&`; chain with `;` or use Git Bash. Plain `python` is 3.14 on this
 machine — always go through `uv run`.
+
+### Sign in to the console locally (M7, docs/CONSOLE.md §4)
+
+1. `make dev-auth-up`. On a volume bootstrapped before M7, `migrate` fails on the missing
+   `agentpay_token_service` role: run `make bootstrap-roles` once, then `make dev-auth-up` again.
+2. Seed people with the admin CLI, using the issuer the token service signs with
+   (`agentpay-local-dev` unless `AGENTPAY_HUMAN_JWT_ISSUER` says otherwise): `set-platform-admin`,
+   create a tenant with `POST /v1/tenants` as that platform admin, then `grant-role`.
+3. `GET http://127.0.0.1:8095/people` lists the seeded people for that issuer (subject, tenant
+   name, role labels). `POST http://127.0.0.1:8095/tokens` with `Content-Type: application/json`
+   and `{"subject": "<subject>"}` returns `{"access_token", "token_type": "Bearer", "expires_at"}` (900 s by default;
+   `DEV_TOKEN_TTL_SECONDS`, 60–3600). Unknown subject → `404 unknown_subject`. The console's
+   sign-in page makes these calls through its `/dev-auth` forwarder (ADR-165); send the token as
+   `Authorization: Bearer <token>` to the API.
+
+The token carries only `iss`, `aud`, `sub`, `iat`, `nbf`, `exp`, `jti`; the API decides roles from
+its own tables. The service (`scripts/dev_token_service.py`, ADR-164) refuses to start unless
+`AGENTPAY_ENVIRONMENT=local`, the private key is a readable P-256 key, the lifetime is in range
+and its role can connect; answers `403` to any `Host` outside `DEV_TOKEN_SERVICE_ALLOWED_HOSTS`;
+sends no CORS headers. It reads people as `agentpay_token_service` (column SELECT on
+`human_principals`, `tenant_memberships`, `tenants`; nothing else, ADR-166). To run it from the host
+instead: set the token-service lines and `AGENTPAY_HUMAN_JWT_ISSUER`/`_AUDIENCE` from
+`.env.example`, then `uv run python scripts/dev_token_service.py`.
 
 ## 6. Deployment pipeline
 

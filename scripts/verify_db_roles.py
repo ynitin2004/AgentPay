@@ -3,7 +3,10 @@
 Run after ``alembic upgrade head`` (``make verify-db-roles``). Connects with the same
 ``AGENTPAY_POSTGRES_*`` settings as the API and Alembic, and checks that:
 
-- neither role is a superuser or can create roles or databases;
+- no AgentPay role (migration, application, token service) is a superuser or can create roles
+  or databases;
+- the token-service role (ADR-166) has SELECT on exactly its identity columns, no table privilege,
+  no write, and the same TEMPORARY and CONNECT limits as the application role;
 - the application role cannot create anything (table, temporary table, schema) and can read
   but not change Alembic's version table (ADR-071);
 - the application role has TEMPORARY on no database in the cluster and CONNECT on none but
@@ -28,6 +31,21 @@ from sqlalchemy import URL
 from agentpay.infrastructure.settings import APP_ROLE, MIGRATION_ROLE, Settings
 
 SCHEMA = "agentpay"
+# The dev token service's role (ADR-166). Not in Settings: no AgentPay process connects as it;
+# scripts/dev_token_service.py imports nothing from agentpay and names it itself.
+TOKEN_SERVICE_ROLE = "agentpay_token_service"  # noqa: S105 -- a role name, not a password
+# Migration 7d3e5a91c2b4 (ADR-166, DATA_MODEL §21.4).
+TOKEN_SERVICE_COLUMNS = {
+    ("human_principals", "id"),
+    ("human_principals", "issuer"),
+    ("human_principals", "subject"),
+    ("tenant_memberships", "human_principal_id"),
+    ("tenant_memberships", "tenant_id"),
+    ("tenant_memberships", "tenant_admin"),
+    ("tenant_memberships", "approver"),
+    ("tenants", "id"),
+    ("tenants", "name"),
+}
 
 
 def connect(url: URL) -> psycopg.Connection:
@@ -89,7 +107,7 @@ def main() -> int:
     scratch = f"role_probe_denied_{uuid.uuid4().hex[:12]}"
 
     with connect(settings.migration_database_url()) as migrator:
-        for role in (MIGRATION_ROLE, APP_ROLE):
+        for role in (MIGRATION_ROLE, APP_ROLE, TOKEN_SERVICE_ROLE):
             attributes = role_attributes(migrator, role)
             checks.record(
                 attributes == (False, False, False),
@@ -97,17 +115,42 @@ def main() -> int:
             )
 
         # Database ACLs are in the shared catalog, so one connection sees every database.
-        databases = migrator.execute(
-            "SELECT datname, has_database_privilege(%(role)s, oid, 'TEMPORARY'),"
-            " has_database_privilege(%(role)s, oid, 'CONNECT')"
-            " FROM pg_catalog.pg_database WHERE datallowconn ORDER BY datname",
-            {"role": APP_ROLE},
-        ).fetchall()
         target = settings.postgres_db
-        for name, temporary, can_connect in databases:
-            checks.record(not temporary, f"{APP_ROLE} has no TEMPORARY on database {name}")
-            if name != target:
-                checks.record(not can_connect, f"{APP_ROLE} has no CONNECT on database {name}")
+        for role in (APP_ROLE, TOKEN_SERVICE_ROLE):
+            databases = migrator.execute(
+                "SELECT datname, has_database_privilege(%(role)s, oid, 'TEMPORARY'),"
+                " has_database_privilege(%(role)s, oid, 'CONNECT')"
+                " FROM pg_catalog.pg_database WHERE datallowconn ORDER BY datname",
+                {"role": role},
+            ).fetchall()
+            for name, temporary, can_connect in databases:
+                checks.record(not temporary, f"{role} has no TEMPORARY on database {name}")
+                if name != target:
+                    checks.record(not can_connect, f"{role} has no CONNECT on database {name}")
+
+        # ADR-166: the token-service role reads exactly these columns and holds nothing else.
+        token_columns = {
+            (str(table), str(column))
+            for table, column in migrator.execute(
+                "SELECT table_name, column_name FROM information_schema.column_privileges"
+                " WHERE grantee = %s AND privilege_type = 'SELECT'",
+                (TOKEN_SERVICE_ROLE,),
+            )
+        }
+        checks.record(
+            token_columns == TOKEN_SERVICE_COLUMNS,
+            f"{TOKEN_SERVICE_ROLE} has SELECT on exactly its identity columns",
+        )
+        token_other = migrator.execute(
+            "SELECT 1 FROM information_schema.column_privileges"
+            " WHERE grantee = %(role)s AND privilege_type <> 'SELECT'"
+            " UNION ALL SELECT 1 FROM information_schema.role_table_grants"
+            " WHERE grantee = %(role)s",
+            {"role": TOKEN_SERVICE_ROLE},
+        ).fetchall()
+        checks.record(
+            not token_other, f"{TOKEN_SERVICE_ROLE} holds no table privilege and no write"
+        )
 
         migrator.execute(
             sql.SQL("CREATE TABLE {} (id uuid PRIMARY KEY, note text NOT NULL)").format(probe)

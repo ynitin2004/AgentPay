@@ -62,6 +62,7 @@ M5_TABLE_DDL = ("AUTHORIZATION_GRANTS", "EXECUTION_ATTEMPTS")
 M5_ALTERATIONS = ("REQUEST_CHANGES",)
 M6 = MIGRATION.with_name("20261224_083e20abea67_m6_outbox_inbox.py")
 M6_TABLE_DDL = ("OUTBOX_EVENTS", "CONSUMER_INBOX")
+M7 = MIGRATION.with_name("20261228_7d3e5a91c2b4_m7_audit_index_token_role.py")
 
 _CREATE_TABLE = re.compile(r"CREATE TABLE agentpay\.(\w+) \(")
 _COLUMN = re.compile(
@@ -124,6 +125,11 @@ def m5() -> ModuleType:
 @pytest.fixture(scope="module")
 def m6() -> ModuleType:
     return _load("m6_outbox_inbox_migration", M6)
+
+
+@pytest.fixture(scope="module")
+def m7() -> ModuleType:
+    return _load("m7_audit_index_token_role_migration", M7)
 
 
 def _m4_alterations(
@@ -251,6 +257,7 @@ def test_index_names_match(
     m4: ModuleType,
     m5: ModuleType,
     m6: ModuleType,
+    m7: ModuleType,
 ) -> None:
     statements = "\n".join(
         (
@@ -262,6 +269,7 @@ def test_index_names_match(
             m5.EXECUTION_DISPATCH_INDEX,
             m6.OUTBOX_UNPUBLISHED_INDEX,
             m6.EXECUTION_RECONCILIATION_INDEX,
+            m7.RESOURCE_INDEX,
         )
     )
     expected = {(index, table) for index, table in _INDEX.findall(statements)}
@@ -453,11 +461,28 @@ def test_the_m5_revision_restores_the_earlier_definitions_and_follows_m4(
     assert f"operation IN ({operations})" == m5.OPERATION_M5
 
 
+def test_the_m7_revision_follows_m6_and_is_the_expected_head(
+    m6: ModuleType, m7: ModuleType
+) -> None:
+    assert m7.down_revision == m6.revision
+    assert m7.revision == EXPECTED_SCHEMA_REVISION
+    # The metadata index is the migration's (DATA_MODEL §21.2).
+    index = next(i for i in tables.audit_events.indexes if i.name == m7.INDEX_NAME)
+    assert [str(e).rsplit(".", 1)[-1] for e in index.expressions] == [
+        "tenant_id",
+        "resource_type",
+        "resource_id",
+        "created_at DESC",
+        "id DESC",
+    ]
+    assert "(tenant_id, resource_type, resource_id, created_at DESC, id DESC)" in m7.RESOURCE_INDEX
+
+
 def test_the_m6_revision_restores_the_m5_execution_trigger_and_follows_m5(
-    m5: ModuleType, m6: ModuleType
+    m5: ModuleType, m6: ModuleType, m7: ModuleType
 ) -> None:
     assert m6.down_revision == m5.revision
-    assert m6.revision == EXPECTED_SCHEMA_REVISION
+    assert m7.down_revision == m6.revision
     # The downgrade restores 3ce4f2d51d45's body byte for byte (CREATE OR REPLACE keeps the
     # function's owner, ACL and trigger).
     restored = m5.EXECUTION_REOPEN_FUNCTION.replace(

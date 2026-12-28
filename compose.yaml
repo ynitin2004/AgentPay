@@ -17,6 +17,8 @@
 #   (128 MiB) services exit before the API and workers start.
 #   Profile `observability` (M6-07, not started by `make up`): prometheus, jaeger and grafana
 #   at 256 MiB each, so 5 GiB with it.
+#   Profile `local` (M7, not started by `make up`; `make dev-auth-up`): dev-token-service
+#   128 MiB.
 #
 # Start-up order (ADR-148): postgres healthy -> migrate (alembic upgrade head) exits 0 ->
 # api, worker, execution-worker, outbox-publisher. A failed migration leaves them not started.
@@ -45,6 +47,9 @@ services:
       # Read by 20-bootstrap-simulator.sh: the merchant_simulator role's password (DATA_MODEL
       # §19.14). The simulator connects to its own database with it.
       SIMULATOR_POSTGRES_PASSWORD: ${SIMULATOR_POSTGRES_PASSWORD:-agentpay-local-only}
+      # Read by 10-bootstrap-roles.sh: makes agentpay_token_service (the dev token service,
+      # profile `local`, ADR-166) a LOGIN role. Without it the role exists but cannot log in.
+      AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD: ${AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD:-agentpay-local-only}
     ports:
       - "127.0.0.1:${POSTGRES_PUBLISHED_PORT:-5432}:5432"
     volumes:
@@ -390,6 +395,70 @@ services:
       redpanda-config:
         condition: service_completed_successfully
     mem_limit: 256m
+    restart: unless-stopped
+
+  # ---- Dev token service (M7, ADR-164, CONSOLE §4.3-§4.5), profile `local`: `make dev-auth-up`.
+  # Not started by `make up`, `make obs-up`, CI or any hosted path; never in the API image (this
+  # service mounts scripts/dev_token_service.py read-only). LOCAL DEVELOPMENT ONLY: it mints a
+  # human token for any seeded person, administrators included, so it must be unreachable outside
+  # this machine. Refuses to start unless AGENTPAY_ENVIRONMENT=local; binds 0.0.0.0 only inside
+  # its container, the host port is published on 127.0.0.1 only, and a request whose Host is not
+  # in DEV_TOKEN_SERVICE_ALLOWED_HOSTS gets 403. Holds the private key from .local/dev-jwt/
+  # (git-ignored; `make dev-auth-up` generates it); the API gets only the public key
+  # (infra/compose.dev-auth.yaml). Reads people as agentpay_token_service (ADR-166).
+  dev-token-service:
+    profiles: ["local"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agentpay-api:local
+    command: ["python", "/opt/dev-token-service/dev_token_service.py"]
+    environment:
+      AGENTPAY_ENVIRONMENT: local
+      AGENTPAY_HUMAN_JWT_ISSUER: ${AGENTPAY_HUMAN_JWT_ISSUER:-agentpay-local-dev}
+      AGENTPAY_HUMAN_JWT_AUDIENCE: ${AGENTPAY_HUMAN_JWT_AUDIENCE:-agentpay-api}
+      AGENTPAY_POSTGRES_HOST: postgres
+      AGENTPAY_POSTGRES_PORT: "5432"
+      AGENTPAY_POSTGRES_DB: ${POSTGRES_DB:-agentpay}
+      # LOCAL DEVELOPMENT ONLY — NOT A SECRET. Same literal the postgres bootstrap receives.
+      AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD: ${AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD:-agentpay-local-only}
+      DEV_TOKEN_PRIVATE_KEY_FILE: /run/secrets/dev-jwt-private.pem
+      DEV_TOKEN_TTL_SECONDS: ${DEV_TOKEN_TTL_SECONDS:-900}
+      DEV_TOKEN_SERVICE_ALLOWED_HOSTS: ${DEV_TOKEN_SERVICE_ALLOWED_HOSTS:-127.0.0.1:8095,localhost:8095,dev-token-service:8095}
+      DEV_TOKEN_SERVICE_BIND: 0.0.0.0
+      DEV_TOKEN_SERVICE_IN_CONTAINER: "true"
+      DEV_TOKEN_SERVICE_PORT: "8095"
+    volumes:
+      - type: bind
+        source: ./scripts/dev_token_service.py
+        target: /opt/dev-token-service/dev_token_service.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./.local/dev-jwt/private.pem
+        target: /run/secrets/dev-jwt-private.pem
+        read_only: true
+        # Fail instead of creating an empty directory when the key has not been generated.
+        bind:
+          create_host_path: false
+    ports:
+      # Same number on both sides: the default Host allow-list names port 8095.
+      - "127.0.0.1:${DEV_TOKEN_SERVICE_PUBLISHED_PORT:-8095}:8095"
+    # The image's HEALTHCHECK probes the API's /healthz; this service has no health route and
+    # refuses foreign Host headers, so check that it accepts connections.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8095), 2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    mem_limit: 128m
     restart: unless-stopped
 
   # ---- Observability (M6-07), profile `observability`: `make obs-up`. Not started by `make up`.
