@@ -129,8 +129,13 @@ bench-m6:
 # simulator's record shows exactly one effect; every agent step (create, wait, grant, execute,
 # poll) runs in agentpay.agent_runtime with the agent credential only (ADR-174, ADR-183).
 # Recreates the API with human tokens switched on (infra/compose.demo.yaml), migrates, and
-# creates a new synthetic tenant on every run. Secrets are never printed. Exit 0 / 1 step failed /
-# 2 configuration. To approve by hand in the console instead:
+# creates a new synthetic tenant on every run. Ends with signed webhooks (M8-06f): the overlay adds
+# the reference receiver and lists it in AGENTPAY_WEBHOOK_LOCAL_HOSTS for the API and the
+# webhook-sender; the harness registers an endpoint, installs the whsec_ secret in the receiver
+# through `docker compose exec` (its admin routes are loopback-only, ADR-188), and prints the
+# event types the receiver verified (exit 1 if they do not arrive within --webhook-timeout,
+# default 90 s). --build because the receiver runs from the API image. Secrets are never printed.
+# Exit 0 / 1 step failed / 2 configuration. To approve by hand in the console instead:
 #   make demo DEMO_ARGS="--approval console --approval-timeout 600"
 DEMO_COMPOSE = docker compose -f compose.yaml -f infra/compose.demo.yaml
 DEMO_ARGS ?=
@@ -139,7 +144,7 @@ demo: export AGENTPAY_HUMAN_JWT_AUDIENCE = agentpay-api
 
 demo:
 	uv run python -c "import pathlib; pathlib.Path('.local/demo-jwt/private.pem').exists() or exit(1)" || uv run python scripts/dev_jwt.py generate-keys --dir .local/demo-jwt
-	$(DEMO_COMPOSE) up -d --wait api
+	$(DEMO_COMPOSE) up -d --build --wait api webhook-sender webhook-receiver
 	uv run alembic upgrade head
 	uv run python scripts/demo.py --api http://127.0.0.1:8080 --simulator http://127.0.0.1:8090 --private-key .local/demo-jwt/private.pem $(DEMO_ARGS)
 
@@ -156,7 +161,7 @@ demo-llm: export AGENTPAY_HUMAN_JWT_AUDIENCE = agentpay-api
 
 demo-llm:
 	uv run python -c "import pathlib; pathlib.Path('.local/demo-jwt/private.pem').exists() or exit(1)" || uv run python scripts/dev_jwt.py generate-keys --dir .local/demo-jwt
-	$(DEMO_COMPOSE) up -d --wait api
+	$(DEMO_COMPOSE) up -d --build --wait api webhook-sender webhook-receiver
 	uv run alembic upgrade head
 	uv run python scripts/demo.py --api http://127.0.0.1:8080 --simulator http://127.0.0.1:8090 --private-key .local/demo-jwt/private.pem --agent llm --yes --llm-text "$(DEMO_LLM_TEXT)" $(DEMO_ARGS)
 

@@ -23,7 +23,19 @@ Every agent step (self-check, allowed merchants, create, wait, grant, execute, p
 only. The human token stays in this process's ``_OperatorApproval`` and is never handed to the
 runtime.
 
-Approval (``--approval``): ``auto`` (default) approves as the seeded operator; ``console``
+Webhooks (M8-06f, OQ-M8-19, ADR-188): before the purchase the harness, as the seeded tenant
+admin, registers an endpoint at ``http://webhook-receiver:8091/webhooks`` for every §21.6.1 event
+type and installs the ``whsec_`` secret from the ``201`` in the reference receiver; after the
+simulator check it polls the receiver until deliveries it verified after the install include
+``purchase_request.created``, ``grant.issued`` and ``execution.succeeded``, prints each verified
+type, and fails (exit 1) after ``--webhook-timeout`` (default 90 s). The receiver's admin routes
+answer loopback peers only, so the harness reaches them through ``docker compose exec -T
+webhook-receiver python -I -c <stdlib client>`` (``ComposeExecReceiverAdmin``): the secret goes on
+stdin and the admin token stays in the container. ``COMPOSE_PROJECT_NAME`` selects the project.
+
+Approval (``--approval``): ``auto`` (default) approves as the seeded operator; in LLM mode it
+first reads the request and approves only if ``merchant_id``, ``amount_minor`` and ``currency``
+equal the draft the person confirmed, otherwise it denies it and the run exits 1; ``console``
 approves nothing, prints the request ID, the console URL and the operator subject, and the
 runner waits up to ``--approval-timeout`` for a person to approve in the console (exit 1 if no
 one does).
@@ -54,17 +66,18 @@ import io
 import json
 import os
 import secrets
+import subprocess  # nosec B404
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Protocol
 
 from agentpay.agent_runtime.api_client import AgentApiClient
 from agentpay.agent_runtime.llm_mode import Conversation, ProviderFactory, run_llm_agent
@@ -104,6 +117,73 @@ DAILY_LIMIT_MINOR = 1_000_000_000
 AGENT_SCOPES = ["purchase:create", "purchase:read", "execution:create", "execution:read"]
 TIMEOUT_SECONDS = 10
 DEFAULT_CONSOLE_URL = "http://127.0.0.1:3000"
+# Webhooks (M8-06f, OQ-M8-19). The URL is the receiver's address on the Compose network, where the
+# sender runs; the demo overlay lists `webhook-receiver` in AGENTPAY_WEBHOOK_LOCAL_HOSTS.
+RECEIVER_URL = "http://webhook-receiver:8091/webhooks"
+# The whole closed set of API_SPEC §21.6.1: purchase-request, grant and execution events.
+WEBHOOK_EVENT_TYPES = [
+    "execution.failed",
+    "execution.reconciliation_required",
+    "execution.requested",
+    "execution.succeeded",
+    "grant.issued",
+    "purchase_request.approved",
+    "purchase_request.cancelled",
+    "purchase_request.created",
+    "purchase_request.denied",
+    "purchase_request.expired",
+]
+# What one approved, executed purchase must produce (M8-06f acceptance).
+REQUIRED_WEBHOOK_TYPES = frozenset(
+    {"purchase_request.created", "grant.issued", "execution.succeeded"}
+)
+DEFAULT_WEBHOOK_TIMEOUT_SECONDS = 90.0
+WEBHOOK_POLL_SECONDS = 1.0
+REPO_ROOT = SCRIPTS.parent
+# The receiver's admin routes answer loopback peers only (ADR-188), so the harness does not call
+# them over the network: it runs this client inside the receiver container with `docker compose
+# exec`. The request (and the whsec_ secret it may carry) arrives on stdin and the admin token is
+# read from the container's environment, so neither is ever in an argument list. It prints one
+# JSON line: {"status": <int>, "body": <document or null>} or {"error": <exception class>}.
+RECEIVER_ADMIN_CLIENT = """\
+import json, os, sys, urllib.error, urllib.request
+request = json.load(sys.stdin)
+port = os.environ.get("WEBHOOK_RECEIVER_PORT", "8097")
+headers = {"Authorization": "Bearer " + os.environ.get("WEBHOOK_RECEIVER_ADMIN_TOKEN", "")}
+data = None
+if request.get("body") is not None:
+    data = json.dumps(request["body"]).encode("utf-8")
+    headers["Content-Type"] = "application/json"
+call = urllib.request.Request(
+    "http://127.0.0.1:" + port + request["path"],
+    data=data, method=request["method"], headers=headers,
+)
+try:
+    with urllib.request.urlopen(call, timeout=10) as response:
+        status, raw = response.status, response.read()
+except urllib.error.HTTPError as error:
+    status, raw = error.code, b""
+except Exception as error:
+    print(json.dumps({"error": type(error).__name__}))
+    sys.exit(1)
+print(json.dumps({"status": status, "body": json.loads(raw) if raw else None}))
+"""
+RECEIVER_EXEC_COMMAND = (
+    "docker",
+    "compose",
+    "-f",
+    "compose.yaml",
+    "-f",
+    "infra/compose.demo.yaml",
+    "exec",
+    "-T",
+    "webhook-receiver",
+    "python",
+    "-I",
+    "-c",
+    RECEIVER_ADMIN_CLIENT,
+)
+RECEIVER_EXEC_TIMEOUT_SECONDS = 30
 
 
 class DemoError(Exception):
@@ -144,6 +224,32 @@ def _terminal_ask(prompt: str) -> str | None:
         return None
 
 
+@dataclass(frozen=True)
+class ConfirmedPurchase:
+    """The draft the person confirmed in LLM mode: the only purchase the harness may approve."""
+
+    merchant_id: str
+    amount_minor: int
+    currency: str
+
+
+def confirmed_purchase(draft: Mapping[str, object]) -> ConfirmedPurchase | None:
+    """``None`` when a field is missing or mistyped; the approver then approves nothing."""
+    merchant_id, amount, currency = (
+        draft.get("merchant_id"),
+        draft.get("amount_minor"),
+        draft.get("currency"),
+    )
+    if (
+        not isinstance(merchant_id, str)
+        or not isinstance(currency, str)
+        or not isinstance(amount, int)
+        or isinstance(amount, bool)
+    ):
+        return None
+    return ConfirmedPurchase(merchant_id, amount, currency.upper())
+
+
 class _LlmAgent:
     """The agent step in LLM mode, with the scripted runner's call shape so ``run`` drives
     either. The scripted draft it is handed is ignored: the purchase comes from the text."""
@@ -163,9 +269,13 @@ class _LlmAgent:
         self._client_factory = client_factory
         self._provider_factory = provider_factory
         self.calls_made = 0
+        self.confirmed: ConfirmedPurchase | None = None
 
     def __repr__(self) -> str:
         return "_LlmAgent(...)"
+
+    def _record_confirmed(self, draft: Mapping[str, object]) -> None:
+        self.confirmed = confirmed_purchase(draft)
 
     def __call__(
         self,
@@ -188,6 +298,7 @@ class _LlmAgent:
             timings=timings,
             client_factory=self._client_factory,
             provider_factory=self._provider_factory,
+            on_confirmed=self._record_confirmed,
         )
         self.calls_made = result.calls_made
         return result.run
@@ -324,16 +435,61 @@ def _seed(
 
 class _OperatorApproval:
     """The human side of step 5 (ADR-174). Holds the operator's token; the runtime receives
-    only ``wait`` as an opaque callable and never this object's state."""
+    only ``wait`` as an opaque callable and never this object's state.
 
-    def __init__(self, api: str, human: str) -> None:
+    With ``expected`` (LLM mode, security review L4) it never approves blindly: it reads the
+    request first and approves only when ``merchant_id``, ``amount_minor`` and ``currency`` equal
+    the draft the person confirmed. Otherwise it denies the request (which only removes
+    authority), approves nothing, and records ``mismatch`` so the run exits 1."""
+
+    def __init__(
+        self,
+        api: str,
+        human: str,
+        expected: Callable[[], ConfirmedPurchase | None] | None = None,
+    ) -> None:
         self._api = api
         self._human = human
+        self._expected = expected
+        self.mismatch: str | None = None
 
     def __repr__(self) -> str:
         return "_OperatorApproval(...)"
 
+    def _mismatched_fields(self, request_id: str, expected: ConfirmedPurchase | None) -> list[str]:
+        if expected is None:
+            return ["no confirmed draft"]
+        current = _call(self._api, "GET", f"/v1/purchase-requests/{request_id}", self._human)
+        return [
+            name
+            for name, want in (
+                ("merchant_id", expected.merchant_id),
+                ("amount_minor", expected.amount_minor),
+                ("currency", expected.currency),
+            )
+            # bool is an int subclass; a JSON true is never an amount.
+            if type(current.get(name)) is not type(want) or current.get(name) != want
+        ]
+
     def wait(self, request_id: str) -> None:
+        if self._expected is not None:
+            fields = self._mismatched_fields(request_id, self._expected())
+            if fields:
+                self.mismatch = ", ".join(fields)
+                _call(
+                    self._api,
+                    "POST",
+                    f"/v1/purchase-requests/{request_id}/deny",
+                    self._human,
+                    body={"note": "Does not match the draft confirmed in the demo harness"},
+                    idempotency_key=str(uuid.uuid4()),
+                )
+                _step(
+                    f"purchase {request_id} denied by the harness: it differs from the "
+                    f"confirmed draft in {self.mismatch}"
+                )
+                return
+            _step(f"purchase {request_id} matches the confirmed draft")
         purchase = _call(
             self._api,
             "POST",
@@ -354,11 +510,165 @@ def _console_approval(console_url: str, subject: str, timeout: float) -> Approva
     return wait
 
 
+@dataclass(frozen=True)
+class VerifiedDelivery:
+    """One delivery the receiver accepted: its signature verified and its ID not seen before."""
+
+    event_id: str
+    event_type: str
+
+
+@dataclass(frozen=True)
+class ReceiverSnapshot:
+    accepted: tuple[VerifiedDelivery, ...]
+    rejected_count: int
+
+
+class ReceiverAdmin(Protocol):
+    """The receiver's admin routes (API_SPEC §21.7 reference receiver, ADR-188)."""
+
+    def install_secret(self, secret: Secret) -> None: ...
+
+    def snapshot(self) -> ReceiverSnapshot: ...
+
+
+class ComposeExecReceiverAdmin:
+    """Reaches the receiver's loopback-only admin routes through ``docker compose exec``.
+
+    ``command`` is the argument list ending in the client program; tests run the same client
+    with the local interpreter against an in-thread receiver, passing ``environ``.
+    """
+
+    def __init__(
+        self,
+        command: tuple[str, ...] = RECEIVER_EXEC_COMMAND,
+        *,
+        cwd: Path = REPO_ROOT,
+        environ: dict[str, str] | None = None,
+    ) -> None:
+        self._command = list(command)
+        self._cwd = cwd
+        self._environ = environ
+
+    def __repr__(self) -> str:
+        return "ComposeExecReceiverAdmin(...)"
+
+    def _request(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
+        payload = json.dumps({"method": method, "path": path, "body": body})
+        try:
+            # A fixed argument list (no shell); the secret travels on stdin, never in argv.
+            completed = subprocess.run(  # noqa: S603  # nosec B603
+                self._command,
+                input=payload,
+                capture_output=True,
+                text=True,
+                cwd=self._cwd,
+                env=self._environ,
+                timeout=RECEIVER_EXEC_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except FileNotFoundError:
+            raise DemoError(f"receiver {method} {path} -> docker not found") from None
+        except subprocess.TimeoutExpired:
+            raise DemoError(f"receiver {method} {path} -> no answer in time") from None
+        del payload
+        try:
+            answer = json.loads(completed.stdout.strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            # stderr is Compose's own message (for example the service is not running); the
+            # client prints nothing but its JSON line, so it holds no secret.
+            reason = (completed.stderr.strip().splitlines() or ["no output"])[-1][:200]
+            raise DemoError(
+                f"receiver {method} {path} -> exec exit {completed.returncode}: {reason}"
+            ) from None
+        if not isinstance(answer, dict) or "status" not in answer:
+            error = answer.get("error") if isinstance(answer, dict) else None
+            raise DemoError(f"receiver {method} {path} -> unreachable ({error or 'no status'})")
+        return answer
+
+    def install_secret(self, secret: Secret) -> None:
+        answer = self._request("PUT", "/secrets", {"secrets": [secret.reveal()]})
+        if answer["status"] != 204:
+            raise DemoError(f"receiver PUT /secrets -> {answer['status']}, expected 204")
+
+    def snapshot(self) -> ReceiverSnapshot:
+        answer = self._request("GET", "/deliveries", None)
+        if answer["status"] != 200 or not isinstance(answer.get("body"), dict):
+            raise DemoError(f"receiver GET /deliveries -> {answer['status']}, expected 200")
+        return parse_snapshot(answer["body"])
+
+
+def parse_snapshot(document: dict[str, Any]) -> ReceiverSnapshot:
+    accepted = document.get("accepted")
+    rejected = document.get("rejected_count")
+    if not isinstance(accepted, list) or not isinstance(rejected, int):
+        raise DemoError("receiver GET /deliveries -> unexpected document")
+    deliveries: list[VerifiedDelivery] = []
+    for item in accepted:
+        if not isinstance(item, dict):
+            raise DemoError("receiver GET /deliveries -> unexpected document")
+        deliveries.append(VerifiedDelivery(str(item.get("event_id")), str(item.get("event_type"))))
+    return ReceiverSnapshot(tuple(deliveries), rejected)
+
+
+def register_webhook_endpoint(api: str, human: str) -> tuple[str, Secret]:
+    """``POST /v1/webhook-endpoints`` (API_SPEC §21.3) as the seeded tenant admin. Returns the
+    endpoint ID and the secret, which the ``201`` shows once and which is never printed."""
+    endpoint = _call(
+        api,
+        "POST",
+        "/v1/webhook-endpoints",
+        human,
+        body={"url": RECEIVER_URL, "event_types": WEBHOOK_EVENT_TYPES},
+        expect=(201,),
+    )
+    raw_secret = endpoint.pop("secret", None)
+    if not isinstance(raw_secret, str) or not raw_secret.startswith("whsec_"):
+        raise DemoError("POST /v1/webhook-endpoints -> 201 without a whsec_ secret")
+    endpoint_id = str(endpoint["webhook_endpoint_id"])
+    _step(
+        f"webhook endpoint {endpoint_id} registered at {endpoint['url']} for "
+        f"{len(endpoint['event_types'])} event types"
+    )
+    return endpoint_id, Secret(raw_secret)
+
+
+def await_verified_webhooks(
+    receiver: ReceiverAdmin,
+    baseline: ReceiverSnapshot,
+    timeout: float,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[VerifiedDelivery]:
+    """Poll the receiver until deliveries verified after ``baseline`` cover
+    ``REQUIRED_WEBHOOK_TYPES``. Only deliveries signed with this run's secret verify, because the
+    receiver holds that secret alone from the install onwards."""
+    seen = {delivery.event_id for delivery in baseline.accepted}
+    deadline = clock() + timeout
+    while True:
+        current = receiver.snapshot()
+        fresh = [d for d in current.accepted if d.event_id not in seen]
+        types = {delivery.event_type for delivery in fresh}
+        if types.issuperset(REQUIRED_WEBHOOK_TYPES):
+            return fresh
+        if clock() >= deadline:
+            missing = ", ".join(sorted(REQUIRED_WEBHOOK_TYPES - types))
+            got = ", ".join(sorted(types)) or "none"
+            rejected = current.rejected_count - baseline.rejected_count
+            raise DemoError(
+                f"webhooks -> after {timeout:.0f} s the receiver verified: {got}; missing: "
+                f"{missing}; rejected deliveries: {rejected}"
+            )
+        sleep(WEBHOOK_POLL_SECONDS)
+
+
 def run(
     arguments: argparse.Namespace,
     settings: Settings,
     simulator_admin: str,
     *,
+    receiver: ReceiverAdmin,
     agent_runner: Callable[..., Any] = run_agent,
 ) -> int:
     issuer = settings.human_jwt_issuer
@@ -375,6 +685,14 @@ def run(
     human = _human_token(settings, arguments.private_key, dev_jwt, subject)
     _, agent_credential = _seed(api, human, admin, issuer, demo_run)
 
+    # Before the purchase: deliveries exist only for events after the endpoint's created_at, and a
+    # receiver without the secret would reject the first attempts.
+    _, webhook_secret = register_webhook_endpoint(api, human)
+    receiver.install_secret(webhook_secret)
+    del webhook_secret
+    baseline = receiver.snapshot()
+    _step("webhook signing secret installed in the receiver over its loopback admin route")
+
     _call(
         simulator,
         "DELETE",
@@ -385,10 +703,17 @@ def run(
     _step(f"simulator scenario for {MERCHANT_ID} reset to SUCCESS")
 
     waiter: ApprovalWaiter
+    approval: _OperatorApproval | None = None
     if arguments.approval == "console":
         waiter = _console_approval(arguments.console_url, subject, arguments.approval_timeout)
     else:
-        waiter = _OperatorApproval(api, human).wait
+        # LLM mode: approve only what the person confirmed (L4). The callable reads the draft
+        # the agent wrapper recorded; nothing flows from here into the runtime.
+        llm_agent = agent_runner if isinstance(agent_runner, _LlmAgent) else None
+        approval = _OperatorApproval(
+            api, human, None if llm_agent is None else (lambda: llm_agent.confirmed)
+        )
+        waiter = approval.wait
     # The runtime gets the agent credential and the waiter; the human token stays here.
     outcome = agent_runner(
         api,
@@ -402,6 +727,11 @@ def run(
         ),
     )
     del agent_credential
+    if approval is not None and approval.mismatch is not None:
+        raise DemoError(
+            f"approval -> the purchase request differs from the confirmed draft in "
+            f"{approval.mismatch}; the harness denied it and approved nothing"
+        )
     if outcome.exit_code != EXIT_OK:
         print(f"demo: {outcome.failure}", file=sys.stderr)
         return int(outcome.exit_code)
@@ -413,6 +743,10 @@ def run(
     )
     if record["outcome"] != "SUCCEEDED" or record["effect_count"] != 1:
         raise DemoError("simulator check -> the record does not show exactly one effect")
+
+    _step(f"waiting up to {arguments.webhook_timeout:.0f} s for signed webhooks")
+    for delivery in await_verified_webhooks(receiver, baseline, arguments.webhook_timeout):
+        _step(f"webhook verified: {delivery.event_type} {delivery.event_id}")
     return EXIT_OK
 
 
@@ -448,6 +782,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--console-url", default=DEFAULT_CONSOLE_URL, help="approval console base URL"
+    )
+    parser.add_argument(
+        "--webhook-timeout",
+        type=_seconds,
+        default=DEFAULT_WEBHOOK_TIMEOUT_SECONDS,
+        help="seconds to wait for the signed webhooks after the purchase (default 90)",
     )
     parser.add_argument(
         "--agent",
@@ -497,10 +837,13 @@ def main(argv: list[str] | None = None) -> int:
         print("demo: set SIMULATOR_ADMIN_TOKEN (make demo sets the local value)", file=sys.stderr)
         return EXIT_CONFIGURATION
     try:
+        receiver = ComposeExecReceiverAdmin()
         if llm_agent is None:
-            status = run(arguments, settings, simulator_admin)
+            status = run(arguments, settings, simulator_admin, receiver=receiver)
         else:
-            status = run(arguments, settings, simulator_admin, agent_runner=llm_agent)
+            status = run(
+                arguments, settings, simulator_admin, receiver=receiver, agent_runner=llm_agent
+            )
     except DemoConfigurationError as error:
         print(f"demo: {error}", file=sys.stderr)
         status = EXIT_CONFIGURATION
@@ -508,7 +851,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"demo: FAILED: {error}", file=sys.stderr)
         status = EXIT_STEP_FAILED
     if status == EXIT_OK:
-        print("demo: OK - purchase SUCCEEDED with exactly one simulator effect")
+        print(
+            "demo: OK - purchase SUCCEEDED with exactly one simulator effect; "
+            "signed webhooks verified by the receiver"
+        )
     if llm_agent is not None:
         print(f"demo: LLM calls made: {llm_agent.calls_made}")
     return status

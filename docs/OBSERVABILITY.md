@@ -112,7 +112,7 @@ Defined in DATA_MODEL §20.14. Prometheus scrapes the outbox publisher as job
 
 Defined in DATA_MODEL §22.13 (M8-06c). Served by the `webhook-sender` process on
 `webhook-sender:9100` (Compose network only). No tenant, endpoint, URL or host label. Prometheus
-does not scrape it yet: `infra/observability/prometheus.yml` has no `webhook-sender` job.
+scrapes it as job `agentpay-webhook-sender` (M8-06f).
 
 | Metric | Process | Alert (§6) |
 | --- | --- | --- |
