@@ -66,6 +66,8 @@ class PostgresInstance:
     """An empty directory with no ``.env``; child processes run here."""
     simulator_password: str
     """Password of the ``merchant_simulator`` role (bootstrap-simulator.sh, ADR-131)."""
+    token_service_password: str
+    """Password of the ``agentpay_token_service`` role (bootstrap-roles.sh, ADR-166)."""
 
     def settings(self, overrides: Mapping[str, object] | None = None) -> Settings:
         """Settings pointing at this instance, built the way the API and Alembic build them.
@@ -105,19 +107,28 @@ class PostgresInstance:
     def connect_app(self, database: str = DATABASE) -> psycopg.Connection:
         return self.connect(APP_ROLE, self.app_password, database)
 
-    def run_bootstrap(self, database: str = DATABASE) -> tuple[int, str]:
-        """Run infra/postgres/bootstrap-roles.sh inside the container against ``database``."""
+    def run_bootstrap(
+        self, database: str = DATABASE, *, token_service_login: bool = True
+    ) -> tuple[int, str]:
+        """Run infra/postgres/bootstrap-roles.sh inside the container against ``database``.
+
+        By default the token-service password is passed, as local Compose does, so the token
+        service tests can log in (ADR-166); ``token_service_login=False`` runs it as CI does.
+        """
         from testcontainers.core.container import ExecConfig
 
+        environment = {
+            "PGUSER": SUPERUSER,
+            "PGDATABASE": database,
+            "AGENTPAY_POSTGRES_MIGRATION_PASSWORD": self.migration_password,
+            "AGENTPAY_POSTGRES_APP_PASSWORD": self.app_password,
+        }
+        if token_service_login:
+            environment["AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD"] = self.token_service_password
         result = self.container.exec(  # type: ignore[attr-defined]
             ExecConfig(
                 command=["sh", "/tmp/bootstrap-roles.sh"],  # noqa: S108 -- path inside the container
-                environment={
-                    "PGUSER": SUPERUSER,
-                    "PGDATABASE": database,
-                    "AGENTPAY_POSTGRES_MIGRATION_PASSWORD": self.migration_password,
-                    "AGENTPAY_POSTGRES_APP_PASSWORD": self.app_password,
-                },
+                environment=environment,
             )
         )
         return int(result.exit_code or 0), result.output.decode("utf-8", "replace")
@@ -244,6 +255,7 @@ def postgres(tmp_path_factory: pytest.TempPathFactory) -> Iterator[PostgresInsta
             app_password=_role_password(),
             workdir=tmp_path_factory.mktemp("alembic-cwd"),
             simulator_password=_role_password(),
+            token_service_password=_role_password(),
         )
         exit_code, output = instance.run_bootstrap()
         assert exit_code == 0, f"bootstrap-roles.sh exited {exit_code}:\n{output}"
