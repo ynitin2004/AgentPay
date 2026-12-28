@@ -120,3 +120,34 @@ export async function listAuditEvents(
   }
   return page;
 }
+
+/** §19.2: the values `audit_events_resource_type_valid` admits, in the generated union's order. */
+export const AUDIT_RESOURCE_TYPES: readonly AuditResourceType[] = [
+  "tenant",
+  "agent",
+  "agent_credential",
+  "tenant_membership",
+  "policy_version",
+  "purchase_request",
+  "spending_reservation",
+  "authorization_grant",
+  "execution_attempt",
+];
+
+/**
+ * §19.1a set *A*: what an approver-only caller can read. The console uses it only to choose which
+ * filter values to offer (ADR-171 (3)); the API applies the restriction itself on every page.
+ */
+export const APPROVER_AUDIT_RESOURCE_TYPES: readonly AuditResourceType[] = [
+  "purchase_request",
+  "spending_reservation",
+];
+
+export function isAuditResourceType(value: string): value is AuditResourceType {
+  return (AUDIT_RESOURCE_TYPES as readonly string[]).includes(value);
+}
+
+/** The resource types worth offering in the audit filter for these roles (cosmetic). */
+export function auditResourceTypesFor(roles: readonly string[]): readonly AuditResourceType[] {
+  return roles.includes("tenant_admin") ? AUDIT_RESOURCE_TYPES : APPROVER_AUDIT_RESOURCE_TYPES;
+}
