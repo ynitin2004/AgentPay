@@ -96,3 +96,7 @@
     grid-template-columns: 1fr;
   }
 }
+
+.dialog :global(.notice:not(:empty)) {
+  margin: 0 0 1rem;
+}

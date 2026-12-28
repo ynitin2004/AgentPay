@@ -4,6 +4,8 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { Money, moneyText, ShortId, UtcTime } from "@/components/purchase/display";
+import { ExpiryNotice } from "@/components/shell/ExpiryNotice";
+import { useModalPresence } from "@/components/shell/modal-presence";
 import { ProblemNotice } from "@/components/shell/ProblemNotice";
 import { useSession } from "@/components/shell/SessionProvider";
 import { rememberDraft, takeDraft } from "@/lib/auth/session";
@@ -70,7 +72,8 @@ export function DecisionDialog({
   readonly onCancel: () => void;
   readonly onOutcome: (outcome: DecisionOutcome) => void;
 }) {
-  const { api } = useSession();
+  const { api, expiringSoon } = useSession();
+  useModalPresence();
   const requestId = purchase.request_id;
   const draftKey = noteDraftKey(requestId);
   const [initialNote] = useState(() => takeDraft(draftKey));
@@ -252,6 +255,8 @@ export function DecisionDialog({
         className={styles.dialog}
       >
         <h2 id={titleId}>{verb} this purchase?</h2>
+        {/* The header's warning is inert behind the modal; this copy is announced and reachable. */}
+        <ExpiryNotice active={expiringSoon} />
         <dl className={styles.fields}>
           <dt>Merchant</dt>
           <dd>{purchase.merchant_id}</dd>

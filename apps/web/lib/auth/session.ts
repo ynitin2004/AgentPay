@@ -72,6 +72,19 @@ export function clearSession(reason: SignOutReason, route: string | null = null)
   notify();
 }
 
+/** The route to come back to after re-sign-in; read when the session ends, in the browser. */
+export function currentRoute(): string {
+  return `${window.location.pathname}${window.location.search}`;
+}
+
+/**
+ * Ends the session on purpose to sign in again before it runs out (CONSOLE §4.4, WCAG 2.2.1
+ * "extend"): like an expiry, it keeps the route and any unsent drafts for after sign-in.
+ */
+export function endSessionToRenew(): void {
+  clearSession("expired", currentRoute());
+}
+
 export function lastSignOutReason(): SignOutReason | null {
   return lastReason;
 }
