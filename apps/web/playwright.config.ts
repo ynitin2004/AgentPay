@@ -13,7 +13,9 @@ export default defineConfig({
   testDir: "./e2e",
   forbidOnly: !!process.env.CI,
   retries: 0,
-  reporter: "list",
+  // On CI the `github` reporter turns each failure into an annotation readable through the public
+  // API, since job logs need a login (ADR-078).
+  reporter: process.env.CI ? [["list"], ["github"]] : "list",
   use: {
     baseURL: `http://127.0.0.1:${LOCAL_PORT}`,
     trace: "retain-on-failure",
