@@ -1,10 +1,21 @@
-"""Deterministic end-to-end purchase against the local Compose stack (``make demo``; M5-10, M8-02b).
+"""End-to-end purchase against the local Compose stack (``make demo``, ``make demo-llm``; M5-10,
+M8-02b, M8-03b).
 
     uv run python scripts/demo.py --api http://127.0.0.1:8080 \\
         --simulator http://127.0.0.1:8090 --private-key .local/demo-jwt/private.pem \\
-        [--approval auto|console] [--approval-timeout 600] [--timeout 60]
+        [--approval auto|console] [--approval-timeout 600] [--timeout 60] \\
+        [--agent scripted|llm --llm-text "..." [--yes]]
 
-No LLM. This harness does only the human and operator steps (docs/ARCHITECTURE.md §20.2,
+``--agent scripted`` (default, ``make demo``) uses no LLM. ``--agent llm`` (``make demo-llm``)
+drives the agent step from ``--llm-text`` through ``agentpay.agent_runtime.llm_mode``: the LLM
+proposes the purchase, the draft is shown and confirmed (``--yes`` skips the confirmation; with
+no terminal and no ``--yes`` the run stops with exit 3 before anything is created), and the same
+runner then creates and completes it. The ``AGENTPAY_LLM_*`` settings come from the environment,
+then ``.env``; without ``AGENTPAY_LLM_API_KEY`` the harness prints the skip line and exits 0
+before seeding anything (AGENT_RUNTIME §4.7). The run ends with ``LLM calls made: N``; the key is
+never printed.
+
+This harness does only the human and operator steps (docs/ARCHITECTURE.md §20.2,
 ADR-174, ADR-183): it seeds one synthetic tenant, operator, agent and policy per run, resets the
 simulator scenario, supplies the approval waiter and finally checks the simulator's own record.
 Every agent step (self-check, allowed merchants, create, wait, grant, execute, poll) runs in
@@ -28,9 +39,10 @@ Secrets stay in memory: the agent credential, the human token, the grant token a
 simulator admin token (read from ``SIMULATOR_ADMIN_TOKEN``) are never printed or written.
 Refuses to run when ``AGENTPAY_ENVIRONMENT=hosted``: synthetic local data only.
 
-Exit status (AGENT_RUNTIME §3.4): 0 when the purchase ended ``SUCCEEDED`` with one simulator
-effect; 1 when a step failed; 2 for usage or configuration errors (bad arguments, missing
-setting, hosted environment).
+Exit status (AGENT_RUNTIME §3.4, §4.5): 0 when the purchase ended ``SUCCEEDED`` with one simulator
+effect, or LLM mode was skipped for want of a key; 1 when a step failed; 2 for usage or
+configuration errors (bad arguments, missing setting, hosted environment); 3 when LLM mode needed
+input or a confirmation it did not get (nothing created).
 """
 
 from __future__ import annotations
@@ -54,6 +66,14 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any
 
+from agentpay.agent_runtime.api_client import AgentApiClient
+from agentpay.agent_runtime.llm_mode import Conversation, ProviderFactory, run_llm_agent
+from agentpay.agent_runtime.llm_provider import (
+    LlmConfig,
+    LlmConfigurationError,
+    OpenAICompatibleProvider,
+    load_llm_config,
+)
 from agentpay.agent_runtime.runner import (
     DEFAULT_APPROVAL_TIMEOUT_SECONDS,
     EXIT_CONFIGURATION,
@@ -62,12 +82,17 @@ from agentpay.agent_runtime.runner import (
     SCRIPTED_PURCHASE,
     ApprovalWaiter,
     RunnerTimings,
+    RunOutcome,
     run_agent,
 )
 from agentpay.domain.secret import Secret
 from agentpay.infrastructure.settings import Settings
 
 SCRIPTS = Path(__file__).resolve().parent
+AGENT_DEMO_SETTINGS = SCRIPTS.parent / "apps" / "agent_demo" / "settings.py"
+LLM_SKIPPED = (
+    "demo-llm: skipped - AGENTPAY_LLM_API_KEY is not set; make demo runs the deterministic agent"
+)
 OPERATOR_SUBJECT_PREFIX = "demo-operator"
 MERCHANT_ID = str(SCRIPTED_PURCHASE["merchant_id"])
 CURRENCY = str(SCRIPTED_PURCHASE["currency"])
@@ -90,12 +115,82 @@ class DemoConfigurationError(DemoError):
 
 
 def _load(name: str) -> ModuleType:
-    spec = importlib.util.spec_from_file_location(f"demo_{name}", SCRIPTS / f"{name}.py")
+    return _load_path(f"demo_{name}", SCRIPTS / f"{name}.py")
+
+
+def _load_path(module_name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load scripts/{name}.py")
+        raise RuntimeError(f"cannot load {path.name}")
     module = importlib.util.module_from_spec(spec)
+    # dataclasses resolve a module's annotations through sys.modules.
+    sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def _llm_environment() -> dict[str, str]:
+    """``AGENTPAY_LLM_*`` from the environment, then ``.env``, read by the agent CLI's own
+    settings module (``apps`` is not importable from a script run, so it is loaded by path)."""
+    settings_module = _load_path("demo_agent_demo_settings", AGENT_DEMO_SETTINGS)
+    values: dict[str, str] = settings_module.read_llm_environment()
+    return values
+
+
+def _terminal_ask(prompt: str) -> str | None:
+    try:
+        return input(f"demo: {prompt}")
+    except EOFError:
+        return None
+
+
+class _LlmAgent:
+    """The agent step in LLM mode, with the scripted runner's call shape so ``run`` drives
+    either. The scripted draft it is handed is ignored: the purchase comes from the text."""
+
+    def __init__(
+        self,
+        config: LlmConfig,
+        text: str,
+        conversation: Conversation,
+        *,
+        client_factory: Callable[[str, Secret], AgentApiClient] = AgentApiClient,
+        provider_factory: ProviderFactory = OpenAICompatibleProvider,
+    ) -> None:
+        self._config = config
+        self._text = text
+        self._conversation = conversation
+        self._client_factory = client_factory
+        self._provider_factory = provider_factory
+        self.calls_made = 0
+
+    def __repr__(self) -> str:
+        return "_LlmAgent(...)"
+
+    def __call__(
+        self,
+        api: str,
+        credential: Secret,
+        waiter: ApprovalWaiter,
+        _scripted_draft: object,
+        *,
+        emit: Callable[[str], None],
+        timings: RunnerTimings,
+    ) -> RunOutcome:
+        result = run_llm_agent(
+            api,
+            credential,
+            waiter,
+            self._text,
+            config=self._config,
+            conversation=self._conversation,
+            emit=emit,
+            timings=timings,
+            client_factory=self._client_factory,
+            provider_factory=self._provider_factory,
+        )
+        self.calls_made = result.calls_made
+        return result.run
 
 
 def _call(
@@ -354,11 +449,44 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--console-url", default=DEFAULT_CONSOLE_URL, help="approval console base URL"
     )
+    parser.add_argument(
+        "--agent",
+        choices=("scripted", "llm"),
+        default="scripted",
+        help="scripted: the fixed purchase (no LLM); llm: the purchase extracted from --llm-text",
+    )
+    parser.add_argument("--llm-text", help="--agent llm: the purchase in free text")
+    parser.add_argument(
+        "--yes", action="store_true", help="--agent llm: create the draft without confirmation"
+    )
     arguments = parser.parse_args(argv)
+    if arguments.agent == "llm" and not (arguments.llm_text or "").strip():
+        parser.error("--agent llm needs --llm-text")
+    if arguments.agent != "llm" and (arguments.llm_text is not None or arguments.yes):
+        parser.error("--llm-text and --yes apply to --agent llm only")
     for name in ("api", "simulator", "console_url"):
         if urllib.parse.urlsplit(getattr(arguments, name)).scheme not in {"http", "https"}:
             parser.error(f"--{name.replace('_', '-')} must be an http or https URL")
     arguments.console_url = arguments.console_url.rstrip("/")
+
+    llm_agent: _LlmAgent | None = None
+    if arguments.agent == "llm":
+        # Checked before anything is seeded, so a run without a key changes nothing.
+        try:
+            llm_config = load_llm_config(_llm_environment())
+        except LlmConfigurationError as error:
+            print(f"demo: {error}", file=sys.stderr)
+            return EXIT_CONFIGURATION
+        if llm_config is None:
+            print(LLM_SKIPPED)
+            return EXIT_OK
+        llm_agent = _LlmAgent(
+            llm_config,
+            arguments.llm_text,
+            Conversation(
+                ask=_terminal_ask, interactive=sys.stdin.isatty(), assume_yes=arguments.yes
+            ),
+        )
 
     settings = Settings()
     if settings.environment == "hosted":
@@ -369,15 +497,20 @@ def main(argv: list[str] | None = None) -> int:
         print("demo: set SIMULATOR_ADMIN_TOKEN (make demo sets the local value)", file=sys.stderr)
         return EXIT_CONFIGURATION
     try:
-        status = run(arguments, settings, simulator_admin)
+        if llm_agent is None:
+            status = run(arguments, settings, simulator_admin)
+        else:
+            status = run(arguments, settings, simulator_admin, agent_runner=llm_agent)
     except DemoConfigurationError as error:
         print(f"demo: {error}", file=sys.stderr)
-        return EXIT_CONFIGURATION
+        status = EXIT_CONFIGURATION
     except DemoError as error:
         print(f"demo: FAILED: {error}", file=sys.stderr)
-        return EXIT_STEP_FAILED
+        status = EXIT_STEP_FAILED
     if status == EXIT_OK:
         print("demo: OK - purchase SUCCEEDED with exactly one simulator effect")
+    if llm_agent is not None:
+        print(f"demo: LLM calls made: {llm_agent.calls_made}")
     return status
 
 

@@ -18,7 +18,7 @@ export SIMULATOR_ADMIN_TOKEN ?= agentpay-local-only-simulator-admin
 export AGENTPAY_GRANT_HASH_KEY ?= agentpay-local-only
 export AGENTPAY_GRANT_HASH_KEY_ID ?= local
 
-.PHONY: up obs-up obs-down down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench bench-m6 demo web-install web-lint web-test web-e2e web-api dev-auth-up bootstrap-roles
+.PHONY: up obs-up obs-down down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench bench-m6 demo demo-llm web-install web-lint web-test web-e2e web-api dev-auth-up bootstrap-roles
 
 # Migrates first: the one-shot `migrate` service must exit 0 before the API and workers start
 # (ADR-148).
@@ -138,6 +138,23 @@ demo:
 	$(DEMO_COMPOSE) up -d --wait api
 	uv run alembic upgrade head
 	uv run python scripts/demo.py --api http://127.0.0.1:8080 --simulator http://127.0.0.1:8090 --private-key .local/demo-jwt/private.pem $(DEMO_ARGS)
+
+# The same harness with the agent step in LLM mode (AGENT_RUNTIME §4, ADR-175): the LLM turns
+# DEMO_LLM_TEXT into a purchase draft, which is printed and created without a prompt (--yes); the
+# backend decides it exactly as in `make demo`. AGENTPAY_LLM_API_KEY, AGENTPAY_LLM_BASE_URL and
+# AGENTPAY_LLM_MODEL are read from the environment, then from .env; the key is never printed.
+# Without a key the harness prints the skip line and exits 0 before seeding anything (the stack is
+# still brought up by the lines before it). Opt-in only, never in CI: one run makes at most
+# AGENTPAY_LLM_MAX_CALLS (default 4) provider calls and prints `LLM calls made: N` (§4.9).
+DEMO_LLM_TEXT ?= Buy one synthetic demo item from the demo store for 24999 rupees
+demo-llm: export AGENTPAY_HUMAN_JWT_ISSUER = agentpay-local-dev
+demo-llm: export AGENTPAY_HUMAN_JWT_AUDIENCE = agentpay-api
+
+demo-llm:
+	uv run python -c "import pathlib; pathlib.Path('.local/demo-jwt/private.pem').exists() or exit(1)" || uv run python scripts/dev_jwt.py generate-keys --dir .local/demo-jwt
+	$(DEMO_COMPOSE) up -d --wait api
+	uv run alembic upgrade head
+	uv run python scripts/demo.py --api http://127.0.0.1:8080 --simulator http://127.0.0.1:8090 --private-key .local/demo-jwt/private.pem --agent llm --yes --llm-text "$(DEMO_LLM_TEXT)" $(DEMO_ARGS)
 
 # Approval console (apps/web, M7). npm, not pnpm. Each recipe line also works without make:
 # run it from the repository root. web-e2e builds the app and serves it on 127.0.0.1:3100.
