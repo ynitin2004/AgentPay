@@ -136,13 +136,14 @@ async function mockBackend(page: Page, options: MockOptions = {}): Promise<MockS
       const path = new URL(route.request().url()).pathname;
       if (path === "/dev-auth/people") {
         await route.fulfill({
-          json: [{ subject: "approver-a", tenant_name: "Demo tenant", roles }],
+          json: { data: [{ subject: "approver-a", tenant_name: "Demo tenant", roles }] },
         });
         return;
       }
       await route.fulfill({
         json: {
-          token: "e2e.dummy.token",
+          access_token: "e2e.dummy.token",
+          token_type: "Bearer",
           expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
         },
       });

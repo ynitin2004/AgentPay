@@ -113,10 +113,13 @@ async function mockBackend(page: Page, roles: string[]): Promise<Mocks> {
     (route) => {
       const path = new URL(route.request().url()).pathname;
       if (path === "/dev-auth/people") {
-        return fulfilJson(route, [{ subject: "person-a", tenant_name: "Demo Tenant A", roles }]);
+        return fulfilJson(route, {
+          data: [{ subject: "person-a", tenant_name: "Demo Tenant A", roles }],
+        });
       }
       return fulfilJson(route, {
-        token: "e2e-token-not-a-jwt",
+        access_token: "e2e-token-not-a-jwt",
+        token_type: "Bearer",
         expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
       });
     },

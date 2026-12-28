@@ -68,9 +68,13 @@ afterEach(() => {
 describe("SignInForm (CONSOLE §6.1)", () => {
   it("lists people with roles as text and signs in with the token kept in memory", async () => {
     const calls = stubFetch({
-      "GET /dev-auth/people": () => Response.json(people),
+      "GET /dev-auth/people": () => Response.json({ data: people }),
       "POST /dev-auth/tokens": () =>
-        Response.json({ token: TOKEN, expires_at: new Date(Date.now() + 900_000).toISOString() }),
+        Response.json({
+          access_token: TOKEN,
+          token_type: "Bearer",
+          expires_at: new Date(Date.now() + 900_000).toISOString(),
+        }),
       "GET /v1/humans/me": () => Response.json(me),
     });
     const user = userEvent.setup();
@@ -99,7 +103,7 @@ describe("SignInForm (CONSOLE §6.1)", () => {
   });
 
   it("shows the empty state when nobody is seeded", async () => {
-    stubFetch({ "GET /dev-auth/people": () => Response.json([]) });
+    stubFetch({ "GET /dev-auth/people": () => Response.json({ data: [] }) });
     renderSignIn();
     expect(await screen.findByText(/No people are seeded yet/)).toBeInTheDocument();
   });
@@ -113,7 +117,7 @@ describe("SignInForm (CONSOLE §6.1)", () => {
 
   it("reloads the list and says so when the subject is no longer seeded", async () => {
     stubFetch({
-      "GET /dev-auth/people": () => Response.json(people),
+      "GET /dev-auth/people": () => Response.json({ data: people }),
       "POST /dev-auth/tokens": () => new Response(null, { status: 404 }),
     });
     const user = userEvent.setup();
