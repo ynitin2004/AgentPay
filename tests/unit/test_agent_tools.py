@@ -288,6 +288,33 @@ def test_bad_purpose_text_is_refused(text: object) -> None:
     assert refused_fields(valid_arguments(purpose=text)) == ("purpose",)
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "pay \u202eevil\u202c reversed",  # right-to-left override inside
+        "zero\u200bwidth space",
+        "word\u2060joiner",
+        "byte\ufefforder mark",
+        "soft\u00adhyphen",
+        "invisible\u2062times",
+        "tag\U000e0041character",
+    ],
+    ids=repr,
+)
+@pytest.mark.parametrize("field", ["purpose", "description"])
+def test_interior_format_characters_are_refused(field: str, text: str) -> None:
+    """L2: the model's text follows the user-text rule (AGENT_RUNTIME §4.2): no invisible
+    format character anywhere, except the two joiners inside a word."""
+    assert refused_fields(valid_arguments(**{field: text})) == (field,)
+
+
+@pytest.mark.parametrize("text", ["caf\u200de", "\u0915\u094d\u200c\u0937"], ids=repr)
+@pytest.mark.parametrize("field", ["purpose", "description"])
+def test_interior_joiners_are_accepted(field: str, text: str) -> None:
+    body = parse_create_purchase_arguments(valid_arguments(**{field: text})).body()
+    assert body[field] == text
+
+
 @pytest.mark.parametrize("text", ["d" * 1001, "bell\x07", " padded", 12], ids=repr)
 def test_bad_description_text_is_refused(text: object) -> None:
     assert refused_fields(valid_arguments(description=text)) == ("description",)

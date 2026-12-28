@@ -19,9 +19,11 @@ import re
 from dataclasses import dataclass, field
 from types import TracebackType
 from typing import Any, Final, Self
+from urllib.parse import urlsplit
 
 import httpx2
 
+from agentpay.agent_runtime.llm_provider import is_loopback_host
 from agentpay.domain.credential_marker import CREDENTIAL_PREFIX
 from agentpay.domain.secret import Secret
 
@@ -96,6 +98,14 @@ class AgentApiClient:
             raise AgentClientConfigurationError("the agent credential is not an agp_ credential")
         if not base_url.startswith(("http://", "https://")):
             raise AgentClientConfigurationError("the API base URL must be http or https")
+        # The credential goes on every request, so plain http only where it cannot leave the
+        # machine. An injected transport (tests) opens no connection; it decides on its own.
+        if transport is None and base_url.startswith("http://"):
+            host = urlsplit(base_url).hostname
+            if host is None or not is_loopback_host(host):
+                raise AgentClientConfigurationError(
+                    "the API base URL must use https unless it is loopback"
+                )
         self._credential = credential
         self._client = httpx2.Client(
             base_url=base_url,

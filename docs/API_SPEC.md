@@ -3271,7 +3271,7 @@ members added under a new `webhook_schema_version` only; version 1 never gains m
 | --- | --- |
 | `Content-Type` | `application/json` |
 | `User-Agent` | `AgentPay-Webhooks/1` |
-| `AgentPay-Webhook-Id` | The `event_id`. The same on every attempt of the delivery; the receiver's dedupe key |
+| `AgentPay-Webhook-Id` | The `event_id`, always equal to the body's `event_id`. The same on every attempt of the delivery. Not covered by the signature on its own: the receiver checks it against the signed body and dedupes on that value (§21.7) |
 | `AgentPay-Webhook-Timestamp` | Unix time in whole seconds (ASCII digits) when **this attempt** was signed; a retry carries a new value |
 | `AgentPay-Signature` | `v1=<sig>` for the current secret, followed during an overlap by `, v1=<sig>` for the previous secret. Comma-separated; optional spaces after commas |
 
@@ -3289,9 +3289,11 @@ Receivers must do all of this before acting on a delivery; the M8-06 reference r
 ```python
 import hashlib
 import hmac
+import json
 import time
 
 TOLERANCE_SECONDS = 300
+MAX_SIGNATURE_CANDIDATES = 4
 
 
 def verify_delivery(
@@ -3311,20 +3313,28 @@ def verify_delivery(
     now = int(time.time()) if now is None else now
     if abs(now - int(timestamp)) > TOLERANCE_SECONDS:
         return "reject"  # stale or future-dated: a replay outside the window
-    message = timestamp.encode("ascii") + b"." + raw_body
     presented = [
         part.strip()[3:] for part in signature_header.split(",") if part.strip().startswith("v1=")
     ]
+    if not presented or len(presented) > MAX_SIGNATURE_CANDIDATES:
+        return "reject"  # AgentPay sends one or two; more only multiplies the comparison work
     # compare_digest raises TypeError on non-ASCII str; such a value can never match.
     presented = [candidate if candidate.isascii() else "" for candidate in presented]
-    valid = any(
-        hmac.compare_digest(
-            hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest(), candidate
-        )
-        for secret in secrets
-        for candidate in presented
-    )
-    if not valid:
+    message = timestamp.encode("ascii") + b"." + raw_body
+    expected = [
+        hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest() for secret in secrets
+    ]
+    if not any(
+        hmac.compare_digest(digest, candidate) for digest in expected for candidate in presented
+    ):
+        return "reject"
+    # The ID header is not signed; the body's event_id is. Dedupe on the signed value, so a
+    # captured delivery replayed under a fresh header ID is refused, not accepted again.
+    try:
+        document = json.loads(raw_body)
+    except (ValueError, RecursionError):
+        return "reject"
+    if not isinstance(document, dict) or document.get("event_id") != webhook_id:
         return "reject"
     if not seen_ids.add_if_absent(webhook_id, ttl_seconds=86_400):
         return "duplicate"  # a replay inside the window, or an at-least-once resend
@@ -3334,6 +3344,12 @@ def verify_delivery(
 - Verify over the **raw** bytes before parsing; never re-serialise the JSON first.
 - Check the signature before recording the ID, so forged requests cannot fill or poison the
   dedupe store.
+- `AgentPay-Webhook-Id` is outside the signed message. Accept it only when it equals the
+  verified body's `event_id`, and dedupe on that value; otherwise a captured delivery replayed
+  inside the tolerance under a fresh header ID would pass dedupe and be processed twice.
+- Compute one expected digest per installed secret and compare it with each presented `v1=`
+  value. AgentPay sends at most two; a header with more than four `v1=` values is rejected
+  before any HMAC work, so a padded header cannot multiply the receiver's cost.
 - Respond `2xx` to `accept` and to `duplicate` (a duplicate is a resend; a non-`2xx` makes the
   sender retry); respond `4xx` to `reject`. AgentPay ignores the response body.
 - Keep IDs at least 24 h: longer than the whole retry schedule (about 10 h 42 min, §21.8.2) plus
@@ -3440,7 +3456,7 @@ local hosts are exempt only as §21.9.3 says.
 | # | Threat | Control | Test asserts |
 | --- | --- | --- | --- |
 | W1 | Forged delivery | HMAC-SHA256 with a per-endpoint secret (§21.6.3) | Reference receiver rejects: wrong secret, one changed body byte, missing or malformed signature header, `v0=`/unknown scheme only |
-| W2 | Replay of a captured delivery | Signed timestamp, 300 s tolerance; dedupe by `AgentPay-Webhook-Id` (§21.7) | A valid delivery replayed after 301 s → `reject`; replayed within 300 s → `duplicate`, processed once |
+| W2 | Replay of a captured delivery | Signed timestamp, 300 s tolerance; `AgentPay-Webhook-Id` must equal the signed body's `event_id`, and dedupe is on that value (§21.7) | A valid delivery replayed after 301 s → `reject`; replayed within 300 s → `duplicate`, processed once; replayed within 300 s with only `AgentPay-Webhook-Id` changed → `reject` |
 | W3 | Timestamp tampering | The timestamp is part of the signed message | Fresh timestamp with the old signature → `reject` |
 | W4 | SSRF through registration | §21.9.3 | `422 webhook_url_not_allowed` for `http://` (unlisted), `https://127.0.0.1/`, `https://[::1]/`, `https://[::ffff:127.0.0.1]/`, `https://169.254.169.254/`, `https://10.0.0.1/`, `https://2130706433/`, `https://0x7f.1/`, `https://localhost/`, `https://a.internal/`, `https://user:pw@example.com/`, a fragment; `422 validation_error` for over-long and non-ASCII URLs |
 | W5 | SSRF through DNS (private answer, rebinding) | §21.9.4 | A resolver stub returning `127.0.0.1` or `10.0.0.5` for a public-looking name → `address_not_allowed`, no connection attempted |

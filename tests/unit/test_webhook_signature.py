@@ -20,13 +20,15 @@ from apps.webhook_receiver.app import MemoryDedupeStore, verify_delivery
 CURRENT = "whsec_" + "A" * 43
 PREVIOUS = "whsec_" + "B" * 42 + "Q"
 OTHER = "whsec_" + "C" * 43
-BODY = b'{"webhook_schema_version":1}'
+# The receiver requires the ID header to equal the signed body's event_id (M1), so the body
+# carries EVENT_ID.
+BODY = b'{"webhook_schema_version":1,"event_id":"0194f2a0-0000-7000-8000-0000000000e1"}'
 TS = 1_767_000_000
 EVENT_ID = UUID("0194f2a0-0000-7000-8000-0000000000e1")
 
 # Fixed vectors: HMAC-SHA256(key = whole whsec_ string, "1767000000." + BODY), lower-case hex.
-VECTOR_CURRENT = "943052a39c929c3ade3661a5bc2c32c6c0cf86608af7dfa35c06c3e39df23fac"
-VECTOR_PREVIOUS = "7f6fdde5c76ff6bf7d51996b783ac44deca9f337eba82fa8ddf9757c6fd612c2"
+VECTOR_CURRENT = "f239cecda379d4ba9c22a0887382bd3a29dcac12ed9da8cdc9837ade21202e30"
+VECTOR_PREVIOUS = "cdaa94b0ac7c30ef42fdc21955b7f8186a42779df7a03282d9229aab25331b05"
 
 
 def spec_hmac(secret: str, timestamp: str, body: bytes) -> str:

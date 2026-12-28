@@ -36,6 +36,7 @@ from agentpay.agent_runtime.llm_provider import (
     ResponseSchema,
 )
 from agentpay.agent_runtime.tools import (
+    ALLOWED_FORMAT_CHARACTERS,
     CREATE_FIELDS,
     TOOL_CURRENCIES,
     PurchaseArguments,
@@ -58,10 +59,6 @@ ATTEMPTS_PER_ROUND: Final = 2
 # here with the same folding, so the provider never receives one either way.
 _WEBHOOK_SECRET_PREFIX: Final = "whsec_"  # noqa: S105 - a prefix to refuse, not a secret
 _ALLOWED_LAYOUT_CHARACTERS: Final = frozenset("\n\t")
-# Format characters (Cf) are invisible and include the bidirectional overrides (U+202E) that can
-# make text read differently from what is sent (AGENT_RUNTIME §5 P14). The two joiners are kept:
-# Indic scripts and emoji sequences need them.
-_ALLOWED_FORMAT_CHARACTERS: Final = frozenset("\u200c\u200d")
 
 # Valid stand-ins for fields the model left null, so a partial draft can be judged by the one
 # tool parser instead of a second copy of its rules. Never sent anywhere.
@@ -159,7 +156,7 @@ def validate_user_text(text: object) -> str:
     except ValueError:
         raise UserTextError("control_character") from None
     if any(
-        unicodedata.category(c) == "Cf" and c not in _ALLOWED_FORMAT_CHARACTERS for c in normalized
+        unicodedata.category(c) == "Cf" and c not in ALLOWED_FORMAT_CHARACTERS for c in normalized
     ):
         raise UserTextError("format_character")
     if _holds_secret_prefix(normalized):

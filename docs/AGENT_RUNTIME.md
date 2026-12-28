@@ -94,6 +94,10 @@ Before any call the adapter validates tool arguments against API_SPEC §20.2 wit
 - text fields pass `domain.text.refuse_control_characters` and are refused when
   `domain.credential_marker.contains_secret_prefix` finds `agp_`, `grt_` or, from M8, `whsec_`
   (ADR-090, ADR-120; API_SPEC §21.9);
+- text fields hold no invisible format character (`Cf`, including the U+202E bidi override)
+  other than U+200C/U+200D inside the text, the same rule as user text (§4.2), so model output
+  cannot carry text that reads differently from what is sent; this is stricter than the API,
+  which refuses `Cf` only at the start or end of `purpose`/`description`;
 - unknown members are refused (no `tenant_id`, `agent_id`, `status`, `decision`, ...);
 - `get_purchase_status` accepts only a `request_id` this runner session created (OQ-M8-8);
   anything else is refused locally with `not_found` and no API call, so a model or a
@@ -259,7 +263,7 @@ keeps `agent_runtime` out of core modules (ARCHITECTURE §4 rule 5).
 | Variable | Used by | Notes |
 | --- | --- | --- |
 | `AGENTPAY_AGENT_CREDENTIAL` | Agent CLI | The agent's `agp_` credential. Secret |
-| `AGENTPAY_API_BASE_URL` | Agent CLI | AgentPay API, e.g. the local stack |
+| `AGENTPAY_API_BASE_URL` | Agent CLI | AgentPay API, e.g. the local stack. Must be `https` (plain `http` only for a loopback host, e.g. `http://127.0.0.1:8080`), because the credential goes on every request; `AgentApiClient` applies the same rule |
 | `AGENTPAY_LLM_API_KEY` | Provider adapter | Secret. Absent → LLM mode skipped |
 | `AGENTPAY_LLM_BASE_URL` | Provider adapter | OpenAI-compatible base URL, e.g. `https://api.openai.com/v1`; no default in code. Must be `https` (plain `http` only for a loopback host, i.e. a local fake server); no user info, query or fragment |
 | `AGENTPAY_LLM_MODEL` | Provider adapter | Model name; no default in code. `.env.example` suggests, in a comment, a small low-cost model with structured-output support |

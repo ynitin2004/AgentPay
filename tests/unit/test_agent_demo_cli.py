@@ -48,6 +48,14 @@ def test_pending_approval_approves_nothing_and_times_out_with_exit_1(
         ({}, "set AGENTPAY_API_BASE_URL and AGENTPAY_AGENT_CREDENTIAL"),
         ({"AGENTPAY_API_BASE_URL": BASE_URL}, "set AGENTPAY_AGENT_CREDENTIAL"),
         ({**ENVIRON, "AGENTPAY_API_BASE_URL": "ftp://x"}, "must be an http(s) URL"),
+        (
+            {**ENVIRON, "AGENTPAY_API_BASE_URL": "http://agentpay.example"},
+            "must use https unless it is loopback",
+        ),
+        (
+            {**ENVIRON, "AGENTPAY_API_BASE_URL": "http://127.0.0.1.example:8080"},
+            "must use https unless it is loopback",
+        ),
         ({**ENVIRON, "AGENTPAY_AGENT_CREDENTIAL": "not-a-credential"}, "agent credential"),
         ({**ENVIRON, "AGENTPAY_ENVIRONMENT": "hosted"}, "refusing to run"),
     ],
@@ -92,3 +100,29 @@ def test_settings_hold_the_credential_as_a_secret() -> None:
     with pytest.raises(AgentDemoConfigurationError) as refused:
         AgentDemoSettings.from_environment({**ENVIRON, "AGENTPAY_AGENT_CREDENTIAL": "grt_x"})
     assert "grt_x" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://agentpay.example",
+        "http://127.0.0.1:8080",
+        "http://localhost:8080",
+        "http://[::1]:8080",
+        "http://127.10.0.1:8080",
+    ],
+)
+def test_api_url_may_be_plain_http_only_on_loopback(url: str) -> None:
+    """L3: the agent credential is sent on every request; plain http only where it cannot leave
+    the machine (the same rule as ``AGENTPAY_LLM_BASE_URL``)."""
+    settings = AgentDemoSettings.from_environment({**ENVIRON, "AGENTPAY_API_BASE_URL": url})
+    assert settings.api_base_url == url
+
+
+@pytest.mark.parametrize(
+    "url", ["http://agentpay.example", "http://10.0.0.5:8080", "http://api:8080", "http://[::2]"]
+)
+def test_api_url_over_plain_http_to_another_host_is_refused(url: str) -> None:
+    with pytest.raises(AgentDemoConfigurationError) as refused:
+        AgentDemoSettings.from_environment({**ENVIRON, "AGENTPAY_API_BASE_URL": url})
+    assert url not in str(refused.value)
