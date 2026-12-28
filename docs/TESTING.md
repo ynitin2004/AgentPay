@@ -632,6 +632,7 @@ the defect is fixed, so the marker must then be removed. Current list:
 | Test | Defect |
 | --- | --- |
 | `tests/integration/test_security_events_qa.py::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4) | QA-M1-18-1 (Low): `SecurityEventRecord` accepts NUL in `human_issuer` / `human_subject` and lone surrogates in `human_subject` / `request_path`; psycopg refuses NUL (`DataError`) and cannot encode a surrogate (`UnicodeEncodeError`), so the insert fails instead of the record |
+| `tests/security/test_dev_token_service_qa.py::test_a_duplicated_host_header_with_a_foreign_value_is_not_served` (1) | QA-M7-06-1 (Low): the dev token service reads only the first `Host` header; a request with `Host: 127.0.0.1:8095` followed by `Host: evil.example` is served (200). Browsers never send two `Host` headers, so a DNS-rebinding page cannot use it; RFC 9112 §3.2 says answer 400 |
 | `tests/security/test_log_scrubbing_m6_qa.py::test_partly_encoded_nested_query_secrets_are_scrubbed` (3) | QA-M6-13-1 (Low): a nested query that is only partly percent-encoded (`?next=/cb%3Ftoken=S`, `?next=/cb?token%3DS`, `?next=/cb%26token=S`) is read neither by rule 5e (needs a literal `?&;#` and `=`) nor by the M6-13 encoded pass (needs both encoded), so the token is logged. Not a regression: the same text leaked before M6-13 |
 
 The four M1-21 scrubbing rows (7 parametrised cases) were fixed by M6-13 (log scrubbing
@@ -774,6 +775,78 @@ Fixed and now asserted normally:
   presenter's tenant, or for an agent outside its own requests; detail with any query
   parameter is `422`; ADR-090 in `purpose`/`description` (see SECURITY.md). No defect found.
   Not mutation-checked.
+
+### M7 migration, token-service role and dev token service (M7-00a, M7-03b guards; QA)
+
+- `tests/integration/test_m7_migration_qa.py` (11 cases): reads raw ACLs (`aclexplode` on
+  `pg_class`, `pg_attribute`, `pg_namespace`, `pg_database`, `pg_default_acl`, `pg_proc`) in
+  every schema, so `agentpay_token_service` must hold exactly the nine ADR-166 column SELECTs
+  (granted by the migration role, not grantable), no relation-level privilege anywhere, `USAGE`
+  on `agentpay` only, `CONNECT` only, no default privilege, no function; no role attribute or
+  membership; NOLOGIN with a NULL password after a bootstrap without the password; a real login
+  runs the two DATA_MODEL §21.4 statements and is refused 22 others (neighbouring columns,
+  whole-row forms, writes, row locks, other tables, DDL, temporary tables). The index definition
+  is exact, and the **real** `SqlAuditEventReader` statement (captured with a SQLAlchemy event)
+  is planned on `audit_events_tenant_resource_idx` with no Sort node, on 30,000 analysed rows
+  with sequential scans enabled. Upgrade → downgrade → upgrade restores every privilege of every
+  role in schema `agentpay` exactly; a missing role stops the revision naming the bootstrap
+  script and `make bootstrap-roles`, leaves `alembic_version` at `083e20abea67`, and the same
+  command succeeds once the role is back. Mutation: a table-level `GRANT SELECT ON
+  human_principals` added to the revision fails 3 cases.
+- `tests/security/test_dev_token_service_qa.py` (71 cases): the script as a separate process
+  with a real key file, reading Testcontainers PostgreSQL as its role, over raw sockets. 15
+  near-misses of `AGENTPAY_ENVIRONMENT=local` (unset, empty, case, whitespace, other names) exit
+  2 before listening and never print the password, with a control start; 12 foreign/near-miss
+  `Host` values on 3 routes, a missing `Host` and an absolute-form target are `403` with nothing
+  minted; no `Access-Control-*` header on any answer, preflights included; the issued token has
+  exactly the ADR-164 (4) claims, ES256, no `jku`/`jwk`/`x5u`/`x5c`/`crit`, `exp - iat = 900`,
+  unique `jti`, and is never logged; bodies that try to choose a claim or duplicate `subject`
+  are `422`; near-miss subjects are `404`; `/people` returns display labels only; `docker
+  compose config` lists `dev-token-service` only with `--profile local`. One strict xfail,
+  QA-M7-06-1 (table above).
+- `tests/integration/test_identity_schema_qa.py::test_public_holds_no_privilege_on_any_table_or_column`
+  now allows, besides `agentpay_app`'s UPDATE column ACLs, exactly the nine
+  `agentpay_token_service=r/agentpay_migrator` column entries (ADR-166) and nothing else; the
+  PUBLIC checks are unchanged.
+
+### Live console suite (M7-06, `apps/web/e2e-live/`)
+
+Playwright against the production build and the **real** API and dev token service. Not run by
+`npm run e2e` or CI (its config is separate and its files match `*.live.spec.ts`). It seeds people
+with `scripts/agentpay_admin.py`, tenants, agents, policies and pending purchases through the API
+(names carry a run ID, so it can be re-run), then checks: real dev sign-in with the token kept out
+of storage, cookies and the URL; a dev-key token for an unroled person with added
+`role`/`roles`/`tenant_id`/`platform_admin`/`scope` claims gets `403 insufficient_role` on every
+console call and the console shows refusal states only; a tampered `GET /v1/humans/me` in the
+browser shows hidden controls whose calls the API refuses (`403`), purchase unchanged; a tenant-B
+approver/admin opening tenant-A purchase, agent, policy and audit URLs gets `404` or tenant-B rows
+only, approve/deny through the forwarder is `404`, and no tenant-A value is in the DOM or any
+response body; approve and deny end-to-end, a replayed `Idempotency-Key` (same body, marked
+`Idempotency-Replayed: true` at the API), the key on the other action `409`, an
+already-decided purchase `409 purchase_request_not_pending` with the new status shown; a console
+started without `AGENTPAY_CONSOLE_ENVIRONMENT` answers `404` for `/sign-in` and `/dev-auth/*`.
+
+Run it on an isolated Compose project (alternate ports; the token service's Host allow-list must
+name the published port), from the repository root in Git Bash:
+
+```bash
+export POSTGRES_PUBLISHED_PORT=25432 REDIS_PUBLISHED_PORT=26380 REDPANDA_PUBLISHED_PORT=29092 \
+  API_PUBLISHED_PORT=28080 SIMULATOR_PUBLISHED_PORT=28090 DEV_TOKEN_SERVICE_PUBLISHED_PORT=28095 \
+  DEV_TOKEN_SERVICE_ALLOWED_HOSTS=127.0.0.1:28095,localhost:28095,dev-token-service:8095
+uv run python scripts/dev_jwt.py generate-keys --dir .local/dev-jwt   # once
+docker compose -p agentpay-m7qa -f compose.yaml -f infra/compose.dev-auth.yaml --profile local \
+  up -d --build --wait postgres redis migrate api dev-token-service
+(cd apps/web && npm ci && npx next build && \
+  env -u AGENTPAY_CONSOLE_ENVIRONMENT npx playwright test -c e2e-live/playwright.live.config.ts)
+docker compose -p agentpay-m7qa -f compose.yaml -f infra/compose.dev-auth.yaml --profile local down -v
+```
+
+Defaults match those ports; override with `LIVE_API_URL`, `LIVE_TOKEN_SERVICE_URL`,
+`LIVE_POSTGRES_PORT`, `LIVE_CONSOLE_PORT` (3200), `LIVE_HOSTED_CONSOLE_PORT` (3201),
+`LIVE_PRIVATE_KEY_FILE`. `AGENTPAY_CONSOLE_ENVIRONMENT` must not be set in the shell: Playwright
+passes the shell environment to both servers (running with it set is the mutation check for (iv),
+which then fails). The seeded state, including the synthetic agent credential, is written to the
+git-ignored `apps/web/test-results/live-state.json`.
 
 ## 5. Rules
 
