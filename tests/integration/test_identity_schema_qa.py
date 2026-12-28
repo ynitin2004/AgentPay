@@ -1268,9 +1268,29 @@ def test_public_holds_no_privilege_on_any_table_or_column(migrator: psycopg.Conn
         " WHERE n.nspname = %s AND a.attacl IS NOT NULL",
         (SCHEMA,),
     ).fetchall()
-    # Column ACLs exist only for the application role's UPDATE grants.
+    # Column ACLs exist only for the application role's UPDATE grants and, since M7 (ADR-166),
+    # the token-service role's SELECT on exactly nine identity columns. No PUBLIC entry
+    # (an aclitem with an empty grantee, "=r/..."), no other grantee, no other privilege.
+    token_role = "agentpay_token_service"  # noqa: S105 -- a role name, not a password
+    allowed_entries = {f"{APP_ROLE}=w/{MIGRATION_ROLE}", f"{token_role}=r/{MIGRATION_ROLE}"}
+    token_columns: set[tuple[str, str]] = set()
     for relname, attname, acl in column_acls:
-        assert acl == f"{{{APP_ROLE}=w/{MIGRATION_ROLE}}}", (relname, attname, acl)
+        entries = acl.strip("{}").split(",")
+        assert entries and all(e in allowed_entries for e in entries), (relname, attname, acl)
+        assert not any(e.startswith("=") for e in entries), (relname, attname, acl)
+        if f"{token_role}=r/{MIGRATION_ROLE}" in entries:
+            token_columns.add((relname, attname))
+    assert token_columns == {
+        ("human_principals", "id"),
+        ("human_principals", "issuer"),
+        ("human_principals", "subject"),
+        ("tenant_memberships", "human_principal_id"),
+        ("tenant_memberships", "tenant_id"),
+        ("tenant_memberships", "tenant_admin"),
+        ("tenant_memberships", "approver"),
+        ("tenants", "id"),
+        ("tenants", "name"),
+    }
 
 
 def test_the_schema_has_no_sequences_and_no_security_definer_functions(
