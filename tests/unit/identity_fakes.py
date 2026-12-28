@@ -35,6 +35,7 @@ from agentpay.application.purchase_views import (
 )
 from agentpay.application.repositories import (
     AgentRow,
+    AllowListSourceRow,
     ApprovalRow,
     BudgetBucketRow,
     CredentialRow,
@@ -591,6 +592,19 @@ class FakePolicyVersions:
                 if row.policy_id == policy.id and row.version == policy.current_version
             ),
             None,
+        )
+
+    def current_allow_list(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID
+    ) -> AllowListSourceRow | None:
+        agent = self._s.agents.get(agent_id)
+        if agent is None or agent.tenant_id != tenant_id:
+            return None
+        version = self.current(tenant_id, agent_id)
+        return AllowListSourceRow(
+            agent_status=agent.status,
+            allowed_merchants=None if version is None else version.allowed_merchants,
+            valid_until=None if version is None else version.valid_until,
         )
 
     def list_versions(

@@ -90,6 +90,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/me/allowed-merchants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Merchant IDs the calling agent's current policy allows (a hint, not a check). */
+        get: operations["list_allowed_merchants_v1_agents_me_allowed_merchants_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/{agent_id}": {
         parameters: {
             query?: never;
@@ -428,6 +445,15 @@ export interface components {
             /** Revoked At */
             revoked_at: string | null;
             credential: components["schemas"]["CredentialResponse"];
+        };
+        /**
+         * AllowedMerchantsResponse
+         * @description ``200`` of ``GET /v1/agents/me/allowed-merchants`` (API_SPEC §20.4): merchant IDs only,
+         *     sorted ascending. No limit, threshold, currency, blocked list, expiry or version.
+         */
+        AllowedMerchantsResponse: {
+            /** Merchant Ids */
+            merchant_ids: string[];
         };
         /**
          * ApprovalResponse
@@ -1212,6 +1238,62 @@ export interface operations {
             };
             /** @description Missing or unusable credential */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Authentication cannot complete */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
+    list_allowed_merchants_v1_agents_me_allowed_merchants_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllowedMerchantsResponse"];
+                };
+            };
+            /** @description Missing or unusable credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Not an agent with purchase:create */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Any query parameter */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

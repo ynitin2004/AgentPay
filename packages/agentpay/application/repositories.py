@@ -333,6 +333,17 @@ class PolicyVersionRow:
         return f"PolicyVersionRow(id={self.id!s}, version={self.version})"
 
 
+@dataclass(frozen=True, slots=True)
+class AllowListSourceRow:
+    """What the allowed-merchants read needs (DATA_MODEL §22.1): the agent's status and, from
+    its current version, the allow-list and expiry. ``allowed_merchants`` and ``valid_until``
+    are ``None`` when the agent has no version; nothing else of the version is selected."""
+
+    agent_status: AgentStatus
+    allowed_merchants: tuple[str, ...] | None
+    valid_until: datetime | None
+
+
 class SpendingPolicyRepository(Protocol):
     """``spending_policies``: the per-agent serialisation point of a policy ``PUT`` (§16.9).
     Nothing deletes a policy; only ``current_version`` and ``updated_at`` ever change."""
@@ -366,6 +377,13 @@ class PolicyVersionRepository(Protocol):
     def current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> PolicyVersionRow | None:
         """The version ``spending_policies.current_version`` points at; ``None`` if the agent
         has no policy."""
+        ...
+
+    def current_allow_list(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID
+    ) -> AllowListSourceRow | None:
+        """One unlocked statement (DATA_MODEL §22.1): the agent left-joined to the version
+        ``current`` returns. ``None`` if the agent is not in the tenant."""
         ...
 
     def list_versions(

@@ -361,6 +361,51 @@
         }
       }
     },
+    "/v1/agents/me/allowed-merchants": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Merchant IDs the calling agent's current policy allows (a hint, not a check).",
+        "operationId": "list_allowed_merchants_v1_agents_me_allowed_merchants_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowedMerchantsResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not an agent with purchase:create",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Any query parameter",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
     "/v1/agents/{agent_id}": {
       "get": {
         "tags": [
@@ -2352,6 +2397,24 @@
         ],
         "title": "AgentResponse",
         "description": "The Agent representation (API_SPEC §6.7)."
+      },
+      "AllowedMerchantsResponse": {
+        "properties": {
+          "merchant_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Merchant Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "merchant_ids"
+        ],
+        "title": "AllowedMerchantsResponse",
+        "description": "``200`` of ``GET /v1/agents/me/allowed-merchants`` (API_SPEC §20.4): merchant IDs only,\nsorted ascending. No limit, threshold, currency, blocked list, expiry or version."
       },
       "ApprovalResponse": {
         "properties": {

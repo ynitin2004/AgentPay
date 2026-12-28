@@ -18,6 +18,7 @@ from agentpay.application.get_execution import GetExecution
 from agentpay.application.get_purchase_request import GetPurchaseRequest
 from agentpay.application.issue_grant import IssueGrant
 from agentpay.application.list_agents import ListAgents
+from agentpay.application.list_allowed_merchants import ListAllowedMerchants
 from agentpay.application.list_approval_queue import ListApprovalQueue
 from agentpay.application.list_audit_events import ListAuditEvents
 from agentpay.application.list_policy_versions import ListPolicyVersions
@@ -44,11 +45,13 @@ class IdentityAdminServices:
 
 @dataclass(frozen=True, slots=True)
 class PolicyServices:
-    """The use cases the policy router calls (DATA_MODEL §16.9, API_SPEC §6.11-§6.13)."""
+    """The use cases the policy router calls (DATA_MODEL §16.9, API_SPEC §6.11-§6.13), and the
+    agent's own allow-list read the agents router serves (API_SPEC §20.4, DATA_MODEL §22.1)."""
 
     create_policy_version: CreatePolicyVersion
     get_current_policy: GetCurrentPolicy
     list_policy_versions: ListPolicyVersions
+    list_allowed_merchants: ListAllowedMerchants
     record_rejection: RecordRejection
 
 
