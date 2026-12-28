@@ -61,6 +61,9 @@ class ProblemCode(StrEnum):
     GRANT_BINDING_MISMATCH = "grant_binding_mismatch"
     GRANT_NOT_REVOCABLE = "grant_not_revocable"
     INVALID_GRANT = "invalid_grant"
+    # M6 rate limits (API_SPEC §2.2 "Added in M6", §18).
+    RATE_LIMITED = "rate_limited"
+    RATE_LIMIT_UNAVAILABLE = "rate_limit_unavailable"
 
 
 _TITLES: dict[ProblemCode, str] = {
@@ -103,6 +106,8 @@ _TITLES: dict[ProblemCode, str] = {
     ProblemCode.GRANT_BINDING_MISMATCH: "Grant binding mismatch",
     ProblemCode.GRANT_NOT_REVOCABLE: "Grant not revocable",
     ProblemCode.INVALID_GRANT: "Invalid grant",
+    ProblemCode.RATE_LIMITED: "Rate limited",
+    ProblemCode.RATE_LIMIT_UNAVAILABLE: "Rate limiting unavailable",
 }
 
 

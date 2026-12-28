@@ -202,7 +202,12 @@ def test_the_application_role_can_delete_from_no_other_table(app: psycopg.Connec
             " WHERE n.nspname IN ('agentpay', 'public') AND c.relkind IN ('r', 'p')"
             " AND has_table_privilege('agentpay_app', c.oid, 'DELETE') ORDER BY 1"
         ).fetchall()
-    assert [row[0] for row in deletable] == ["idempotency_records"]
+    # M6 (ADR-140, DATA_MODEL §20.10) adds the two delivery tables, purged by the janitor.
+    assert [row[0] for row in deletable] == [
+        "consumer_inbox",
+        "idempotency_records",
+        "outbox_events",
+    ]
 
     with pytest.raises(errors.InsufficientPrivilege), app.transaction():
         app.execute("DELETE FROM agentpay.purchase_requests WHERE id = %s", (uuid.uuid4(),))

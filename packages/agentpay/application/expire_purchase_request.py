@@ -9,18 +9,22 @@ and it never commits: the caller commits the expiry with whatever else its trans
 or rolls everything back.
 
 Lock order continues the caller's (§19.17): request (held) -> grant (G1, ``AUTHORIZED`` only)
--> reservation (E2) -> bucket (E3). ``EXECUTING`` never expires (A19).
+-> reservation (E2) -> bucket (E3). ``EXECUTING`` never expires (A19). E4 also records
+``purchase_request.expired`` in the outbox (DATA_MODEL §20.5), so every source writes exactly
+one event per expiry it commits.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import Final
 
 from agentpay.application.errors import InvariantViolationError
+from agentpay.application.outbox import record_event
 from agentpay.application.ports import IdGenerator
 from agentpay.application.repositories import SpendingReservationRow
 from agentpay.application.settle_reservation import expire_reservation
@@ -29,6 +33,7 @@ from agentpay.audit.actions import AuditAction, ResourceType
 from agentpay.audit.records import Actor, AuditRecord, audit_timestamp
 from agentpay.domain.purchase import PurchaseStatus, can_transition, is_past_deadline
 from agentpay.domain.reservation import SettleOutcome
+from agentpay.events.payloads import ExpirySourceName, purchase_request_expired
 
 OPEN_STATUSES: Final = frozenset(
     {PurchaseStatus.PENDING_APPROVAL, PurchaseStatus.APPROVED, PurchaseStatus.AUTHORIZED}
@@ -45,6 +50,15 @@ class ExpirySource(StrEnum):
     APPROVAL_CALL = "approval_call"
     ISSUE_CALL = "issue_call"
     REVOKE_CALL = "revoke_call"
+
+
+_EVENT_SOURCE: Final[Mapping[ExpirySource, ExpirySourceName]] = {
+    ExpirySource.JANITOR: "janitor",
+    ExpirySource.APPROVAL_CALL: "approval_call",
+    ExpirySource.ISSUE_CALL: "issue_call",
+    ExpirySource.REVOKE_CALL: "revoke_call",
+}
+"""``source`` of ``purchase_request.expired`` (DATA_MODEL §20.4): the same names."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +178,27 @@ def expire_purchase_request(
                 },
             )
         )
+    # The request's agent is immutable and the row is locked by the caller; the reservation
+    # cannot supply it for an M2-era request, which has none.
+    agent_id = uow.purchase_requests.agent_of(tenant_id, request_id)
+    if agent_id is None:
+        raise InvariantViolationError("an expired request cannot be read back")
+    record_event(
+        uow,
+        purchase_request_expired(
+            tenant_id=tenant_id,
+            purchase_request_id=request_id,
+            agent_id=agent_id,
+            from_status=from_status,
+            source=_EVENT_SOURCE[source],
+            reservation_id=None if reservation is None else reservation.id,
+            reservation_status=None if reservation is None else reservation.status,
+            grant_id=None if grant is None else grant.id,
+        ),
+        event_id=ids.new_id(),
+        now=now,
+        correlation_id=correlation_id,
+    )
     return RequestExpiry(
         request_id=request_id,
         tenant_id=tenant_id,

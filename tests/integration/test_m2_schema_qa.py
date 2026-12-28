@@ -347,7 +347,9 @@ def test_delete_is_refused_on_every_schema_table_but_idempotency_records(
         except errors.InsufficientPrivilege:
             continue
         deletable.append(table)
-    assert deletable == ["idempotency_records"]
+    # ADR-140, DATA_MODEL §20.10 (083e20abea67): the retention purge deletes delivery
+    # bookkeeping; forbid_outbox_rewrite refuses deleting an unpublished event.
+    assert deletable == ["consumer_inbox", "idempotency_records", "outbox_events"]
     truncatable = [
         t
         for (t,) in world.conn.execute(

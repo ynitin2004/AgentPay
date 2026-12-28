@@ -35,6 +35,7 @@ from agentpay.application.repositories import (
     ExhaustedExecution,
     LockedGrant,
     LockedPurchaseRequest,
+    OutboxEventRow,
     SettledExecution,
     SpendingReservationRow,
 )
@@ -44,6 +45,7 @@ from agentpay.domain.execution import AttemptErrorCode, ExecutionStatus, Failure
 from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import Decision, PurchaseStatus
 from agentpay.domain.reservation import ReservationStatus
+from agentpay.events.catalogue import EventType
 from agentpay.execution.backoff import RetryPolicy
 from agentpay.execution.outcome import Answer, AnswerKind, SentExecution, TransportFailure
 from agentpay.infrastructure.settings import Settings
@@ -331,6 +333,19 @@ class FakeAudits:
         self._s.audits.append(record)
 
 
+class FakeOutbox:
+    """``uow.outbox_events`` (M6-02f): TX-B's event rows, kept by the store only on commit."""
+
+    def __init__(self) -> None:
+        self.rows: list[OutboxEventRow] = []
+
+    def add(self, event: OutboxEventRow) -> None:
+        self.rows.append(event)
+
+    def current_trace_context(self) -> str | None:
+        return None
+
+
 class FakeUow:
     def __init__(self, store: FakeStore) -> None:
         self.purchase_requests = FakeRequests(store.state)
@@ -339,6 +354,7 @@ class FakeUow:
         self.spending_reservations = FakeReservations(store.state)
         self.budget_buckets = FakeBuckets(store.state)
         self.audit_events = FakeAudits(store.state)
+        self.outbox_events = FakeOutbox()
         self.committed = False
 
     def commit(self) -> None:
@@ -352,6 +368,8 @@ class FakeStore:
         self.state = State()
         self.open_transactions = 0
         self.failures: dict[str, int] = {}
+        self.outbox: list[OutboxEventRow] = []
+        """Outbox rows of committed transactions."""
 
     def maybe_fail(self, statement: str) -> None:
         if self.failures.get(statement, 0) > 0:
@@ -369,6 +387,8 @@ class FakeStore:
             self.open_transactions -= 1
             if not uow.committed:
                 self._restore(snapshot)
+            else:
+                self.outbox.extend(uow.outbox_events.rows)
 
     def _restore(self, snapshot: State) -> None:
         for name in ("requests", "grants", "executions", "reservations", "bucket", "audits"):
@@ -895,6 +915,30 @@ def test_unreachable_probe_does_not_block_dispatch() -> None:
     rig.simulator.probes = [ProbeResult.UNREACHABLE]
     assert execution_iteration(rig.dispatcher, threading.Event()) is True
     assert rig.execution["last_error_code"] is AttemptErrorCode.CONNECT_FAILED
+
+
+def test_tx_b_settles_reconciliation_with_a_null_code_and_writes_it_as_null() -> None:
+    """ADR-157: an event's shape never blocks TX-B from recording an uncertain outcome."""
+    rig = make_rig([], max_attempts=1, attempt_count=1, outcome_uncertain=True)
+
+    assert rig.dispatcher.finalize_exhausted().settled == 1
+
+    assert rig.execution["status"] is ExecutionStatus.RECONCILIATION_REQUIRED
+    assert rig.execution["last_error_code"] is None
+    [event] = rig.store.outbox
+    assert event.event_type is EventType.EXECUTION_RECONCILIATION_REQUIRED
+    assert (event.tenant_id, event.aggregate_id) == (TENANT, REQUEST)
+    assert dict(event.payload) == {
+        "agent_id": str(AGENT),
+        "execution_id": str(EXECUTION),
+        "grant_id": str(GRANT),
+        "attempt_count": 1,
+        "last_error_code": None,
+    }
+    [audit] = rig.store.state.audits
+    assert audit.action is AuditAction.EXECUTION_RECONCILIATION_REQUIRED
+    assert event.correlation_id == audit.correlation_id
+    assert event.created_at == audit.created_at
 
 
 def test_finalize_runs_even_while_the_probe_refuses() -> None:

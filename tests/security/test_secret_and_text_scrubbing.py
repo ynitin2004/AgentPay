@@ -566,17 +566,9 @@ def test_a_log_call_through_a_handler_never_raises_at_the_recursion_limit() -> N
     assert stream.getvalue().count("\n") == 1
 
 
-# ---- M1-21 QA: open defects ------------------------------------------------------------------
+# ---- M1-21 QA C1-C4: fixed in M6-13 ----------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (M1-21 QA): the cap cuts inside a quoted value that contains whitespace. The "
-        "head 'password=' stays before the cut, the quoted value has no closing quote there, so "
-        "only its first word is redacted and the rest of the value up to the cut is logged."
-    ),
-)
 @pytest.mark.parametrize("quote", ["'", '"'])
 def test_a_quoted_value_cut_by_the_cap_is_not_logged(quote: str) -> None:
     head = f" password={quote}aa {RAW} "
@@ -585,14 +577,6 @@ def test_a_quoted_value_cut_by_the_cap_is_not_logged(quote: str) -> None:
     assert RAW not in scrub_text(text)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (M1-21 QA): escaped JSON (a JSON document inside a JSON or Python string, "
-        "e.g. a response body quoted in an error) is not recognised: rule 5f needs an "
-        "unescaped quote right after the name, and 5i refuses a name preceded by a quote."
-    ),
-)
 @pytest.mark.parametrize(
     "template",
     ['{{\\"password\\": \\"{s}\\"}}', "{{\\'password\\': \\'{s}\\'}}"],
@@ -602,25 +586,10 @@ def test_escaped_json_pairs_are_scrubbed(template: str) -> None:
     assert RAW not in scrub_text(template.format(s=RAW))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (M1-21 QA): a 'Name: value' pair inside a quoted string is not scrubbed, "
-        "because rule 5i refuses a name preceded by a quote (to skip JSON keys), while the "
-        "'name=value' form in the same place is scrubbed."
-    ),
-)
 @pytest.mark.parametrize("template", ['{{"note": "password: {s}"}}', "note='X-Api-Key: {s}'"])
 def test_header_style_pairs_inside_quoted_strings_are_scrubbed(template: str) -> None:
     assert RAW not in scrub_text(template.format(s=RAW))
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "DEFECT (M1-21 QA): a percent-encoded query inside a query value (an OAuth or login "
-        "'next' / 'redirect' parameter) is not decoded, so '%3Ftoken%3D<secret>' is logged."
-    ),
-)
 def test_percent_encoded_nested_query_secrets_are_scrubbed() -> None:
     assert RAW not in scrub_text(f"https://h/login?next=%2Fcb%3Ftoken%3D{RAW}")

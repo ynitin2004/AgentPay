@@ -776,7 +776,10 @@ def test_the_m5_indexes_are_exactly_these(migrator: psycopg.Connection) -> None:
         "SELECT indexname, indexdef FROM pg_catalog.pg_indexes WHERE schemaname = %s"
         " AND (tablename IN ('authorization_grants', 'execution_attempts')"
         " OR indexname IN ('purchase_requests_open_expiry_idx',"
-        " 'purchase_requests_grant_target_key')) ORDER BY 1",
+        " 'purchase_requests_grant_target_key'))"
+        # M6 (083e20abea67; ADR-144, ADR-147) adds this one to execution_attempts;
+        # test_m6_schema.py::test_the_m6_indexes_are_exactly_these asserts it exactly.
+        " AND indexname <> 'execution_attempts_reconciliation_idx' ORDER BY 1",
         (SCHEMA,),
     ).fetchall()
     assert [r[0] for r in rows] == [

@@ -10,7 +10,10 @@ from fastapi import FastAPI
 from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.credential_keyring import credential_keyring_from_settings
 from agentpay.infrastructure.db.engine import create_app_engine
-from agentpay.infrastructure.db.unit_of_work import sql_unit_of_work_factory
+from agentpay.infrastructure.db.observed_unit_of_work import (
+    business_metric_catalogue,
+    observed_unit_of_work_factory,
+)
 from agentpay.infrastructure.grant_keyring import grant_keyring_from_settings
 from agentpay.infrastructure.jwt_verifier import (
     UnconfiguredTokenVerifier,
@@ -18,6 +21,8 @@ from agentpay.infrastructure.jwt_verifier import (
 )
 from agentpay.infrastructure.settings import Settings
 from agentpay.observability.logging import configure_logging
+from agentpay.observability.metrics import BusinessMetrics, HttpMetrics
+from agentpay.observability.tracing import configure_tracing, shutdown_tracing
 from apps.api.app import (
     agent_auth_services,
     authentication_metrics,
@@ -26,6 +31,7 @@ from apps.api.app import (
     identity_admin_services,
     policy_services,
     purchase_services,
+    rate_limiter,
 )
 
 logger = logging.getLogger("agentpay.api.startup")
@@ -39,7 +45,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     settings, or no key when hosted, raise ``HumanJwtConfigurationError`` (ADR-061,
     DATA_MODEL §6); a missing application-role password raises
     ``MissingDatabaseCredentialError``; and missing or unsafe grant hash keys raise
-    ``GrantKeyConfigurationError`` (ADR-124, F-92). Without a human-token key in ``local`` or
+    ``GrantKeyConfigurationError`` (ADR-124, F-92); and a ``hosted`` environment with a
+    rate-limit backend other than ``redis`` is refused by ``Settings`` and again by
+    ``RateLimitConfigurationError`` (ADR-145 (5), F-110). Without a human-token key in ``local`` or
     ``test`` the process starts, logs a WARNING, and answers every JWT ``503`` (DATA_MODEL §6,
     "Key missing").
     """
@@ -54,9 +62,17 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     # Missing or unsafe grant hash keys refuse to start (ADR-124, F-92). Checked after the
     # settings above so their refusals keep their order.
     grant_keyring = grant_keyring_from_settings(settings)
-    uow_factory = sql_unit_of_work_factory(engine)
-    # One registry for the three authentication counters (ADR-070); /metrics is M6-07.
+    # One registry per process (ADR-070): the authentication counters, then the M6-07 HTTP and
+    # purchase-path families on the same registry, all exposed by GET /metrics.
     metrics = authentication_metrics()
+    business = BusinessMetrics(metrics.registry, business_metric_catalogue())
+    # Counts committed audit records by action (ADR-152); otherwise the plain unit of work.
+    uow_factory = observed_unit_of_work_factory(engine, business)
+    # ADR-145: always built; the disabled backend skips step 3a. Redis is not contacted here,
+    # so the API starts while it is down and each class then fails open or closed.
+    limiter = rate_limiter(settings, metrics)
+    if not limiter.enabled:
+        logger.warning("startup.rate_limiting_disabled")
     return create_app(
         settings,
         agent_auth=agent_auth_services(
@@ -86,24 +102,34 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             metrics.security_events,
             grant_ttl_seconds=settings.grant_ttl_seconds,
         ),
+        http_metrics=HttpMetrics(metrics.registry),
+        limiter=limiter,
     )
 
 
 def main() -> None:
     settings = Settings()
+    app = build_app(settings)
+    # Off (no-op) unless OTEL_EXPORTER_OTLP_ENDPOINT is set (M6-07). After build_app, so the
+    # JSON log handler exists; before serving, so the first request is traced.
+    provider = configure_tracing("agentpay-api")
     # log_config=None keeps uvicorn from replacing the JSON handler; its access log is off
     # because RequestContextMiddleware writes one line per request with the correlation ID.
     # proxy_headers=False: the socket peer is the only client address source until M9-02
     # decides proxy trust; uvicorn's default would let a local caller set it with
     # X-Forwarded-For (ADR-068).
-    uvicorn.run(
-        build_app(settings),
-        host=settings.api_host,
-        port=settings.api_port,
-        log_config=None,
-        access_log=False,
-        proxy_headers=False,
-    )
+    try:
+        uvicorn.run(
+            app,
+            host=settings.api_host,
+            port=settings.api_port,
+            log_config=None,
+            access_log=False,
+            proxy_headers=False,
+        )
+    finally:
+        if provider is not None:
+            shutdown_tracing(provider)
 
 
 if __name__ == "__main__":

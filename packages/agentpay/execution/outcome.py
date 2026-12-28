@@ -334,6 +334,156 @@ def classify_response(
     return Answer.ambiguous(AttemptErrorCode.UNEXPECTED_STATUS)
 
 
+# --- the simulator's record (operator resolution; DATA_MODEL §20.9, ADR-144) ------------------
+
+_RECORD_KEYS: Final = frozenset(
+    {
+        "execution_id",
+        "merchant_id",
+        "amount_minor",
+        "currency",
+        "outcome",
+        "simulator_reference",
+        "decline_code",
+        "effect_count",
+        "request_count",
+        "first_seen_at",
+        "recorded_at",
+    }
+)
+
+
+class RecordKind(StrEnum):
+    SUCCEEDED = "SUCCEEDED"
+    DECLINED = "DECLINED"
+    NO_OUTCOME = "NO_OUTCOME"
+    """``404``, or a record that holds only transient answers (``outcome: null``)."""
+    REFUSED = "REFUSED"
+    """Anything that is not evidence: nothing may be settled on it."""
+
+
+class RecordRefusal(StrEnum):
+    BINDING_MISMATCH = "binding_mismatch"
+    AUTH_REJECTED = "auth_rejected"
+    UNREACHABLE = "unreachable"
+    UNPARSEABLE = "unparseable"
+    UNEXPECTED_STATUS = "unexpected_status"
+
+
+@dataclass(frozen=True, slots=True)
+class RecordReading:
+    """What ``GET /v1/executions/{id}`` proved. Construct through the class methods."""
+
+    kind: RecordKind
+    simulator_reference: str | None
+    recorded_at: datetime | None
+    refusal: RecordRefusal | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, RecordKind):
+            raise ValueError("kind must be a RecordKind")
+        if self.kind is RecordKind.SUCCEEDED:
+            if not isinstance(self.simulator_reference, str) or (
+                _REFERENCE_PATTERN.fullmatch(self.simulator_reference) is None
+            ):
+                raise ValueError("a success carries a sim_<uuid> reference")
+            _require_aware(self.recorded_at, "recorded_at")
+        elif self.simulator_reference is not None or self.recorded_at is not None:
+            raise ValueError("only a success carries a reference and recorded_at")
+        if (self.kind is RecordKind.REFUSED) != isinstance(self.refusal, RecordRefusal):
+            raise ValueError("a refusal, and only a refusal, carries its reason")
+
+    @classmethod
+    def succeeded(cls, simulator_reference: str, recorded_at: datetime) -> RecordReading:
+        return cls(RecordKind.SUCCEEDED, simulator_reference, recorded_at, None)
+
+    @classmethod
+    def declined(cls) -> RecordReading:
+        return cls(RecordKind.DECLINED, None, None, None)
+
+    @classmethod
+    def no_outcome(cls) -> RecordReading:
+        return cls(RecordKind.NO_OUTCOME, None, None, None)
+
+    @classmethod
+    def refused(cls, refusal: RecordRefusal) -> RecordReading:
+        return cls(RecordKind.REFUSED, None, None, refusal)
+
+
+def _aware_timestamp(value: object) -> datetime:
+    if not isinstance(value, str):
+        _fail()
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        _fail()
+    if parsed.utcoffset() is None:
+        _fail()
+    return parsed
+
+
+def _parse_record(body: bytes, sent: SentExecution) -> RecordReading:
+    obj = _parse_object(body)
+    if set(obj) != _RECORD_KEYS:
+        _fail()
+    amount, effects, requests = obj["amount_minor"], obj["effect_count"], obj["request_count"]
+    if (
+        not isinstance(obj["merchant_id"], str)
+        or type(amount) is not int
+        or not isinstance(obj["currency"], str)
+        or type(effects) is not int
+        or type(requests) is not int
+        or requests < 0
+    ):
+        _fail()
+    _aware_timestamp(obj["first_seen_at"])
+    if (
+        not _same_uuid(obj["execution_id"], sent.execution_id)
+        or obj["merchant_id"] != sent.merchant_id
+        or amount != sent.amount_minor
+        or obj["currency"] != sent.currency
+    ):
+        return RecordReading.refused(RecordRefusal.BINDING_MISMATCH)
+    outcome, reference = obj["outcome"], obj["simulator_reference"]
+    decline_code = obj["decline_code"]
+    if outcome == "SUCCEEDED":
+        if (
+            effects != 1
+            or decline_code is not None
+            or not isinstance(reference, str)
+            or _REFERENCE_PATTERN.fullmatch(reference) is None
+        ):
+            _fail()
+        return RecordReading.succeeded(reference, _aware_timestamp(obj["recorded_at"]))
+    if outcome == "DECLINED":
+        if effects != 0 or reference is not None or not isinstance(decline_code, str):
+            _fail()
+        if not decline_code:
+            _fail()
+        return RecordReading.declined()
+    if outcome is None:
+        if effects != 0 or reference is not None or decline_code is not None:
+            _fail()
+        return RecordReading.no_outcome()
+    _fail()
+
+
+def classify_record(status_code: int, body: bytes, *, sent: SentExecution) -> RecordReading:
+    """Classify an HTTP response from ``GET /v1/executions/{id}`` (API_SPEC §17.12.3) against
+    the binding the core holds. Only a schema-valid ``200`` with our binding and a definitive
+    outcome is evidence; a binding that differs is refused, never trusted (ADR-144 (2))."""
+    if status_code == 200:
+        try:
+            return _parse_record(body, sent)
+        except _Unparseable:
+            return RecordReading.refused(RecordRefusal.UNPARSEABLE)
+    if status_code == 404:
+        return RecordReading.no_outcome()
+    if status_code in (401, 403):
+        return RecordReading.refused(RecordRefusal.AUTH_REJECTED)
+    return RecordReading.refused(RecordRefusal.UNEXPECTED_STATUS)
+
+
 # --- the outcome decision --------------------------------------------------------------------
 
 

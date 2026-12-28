@@ -38,6 +38,7 @@ from apps.merchant_simulator.store import (
     Store,
     Unavailable,
 )
+from apps.merchant_simulator.tracing import NATIVE_TELEMETRY_OFF, ServerSpans
 
 PROBLEM_MEDIA_TYPE = "application/problem+json"
 PROBLEM_TYPE_PREFIX = "urn:agentpay-simulator:problem:"
@@ -364,6 +365,9 @@ def create_app(settings: SimulatorSettings, store: Store) -> FastAPI:
         version="1",
         docs_url=None,
         redoc_url=None,
+        # FastAPI's native OpenTelemetry is on by default and records the raw path, exception
+        # messages and stack traces; ServerSpans below is the only instrumentation (M6-07).
+        telemetry=NATIVE_TELEMETRY_OFF,
     )
     app.add_exception_handler(RequestValidationError, _validation_error)
     app.add_exception_handler(StarletteHTTPException, _http_error)
@@ -432,4 +436,6 @@ def create_app(settings: SimulatorSettings, store: Store) -> FastAPI:
         settings.service_token.get_secret_value(), settings.admin_token.get_secret_value()
     )
     app.add_middleware(RequestGuard, routes=app.router.routes, tokens=tokens)
+    # Outermost (M6-07): a guard refusal is traced too. No-op unless tracing is configured.
+    app.add_middleware(ServerSpans)
     return app

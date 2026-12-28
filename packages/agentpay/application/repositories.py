@@ -26,6 +26,8 @@ from agentpay.domain.execution import AttemptErrorCode, ExecutionStatus, Failure
 from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
+from agentpay.events.catalogue import AggregateType, EventType, Topic
+from agentpay.events.payloads import JsonValue
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.principals import Role
@@ -1029,6 +1031,77 @@ class ExecutionAttemptRepository(Protocol):
         and the lease still set exactly when ``finalize_leased`` (the state the decision was made
         on). ``error_code`` ``None`` keeps the stored one; ``outcome_uncertain`` is OR'd in.
         ``None`` when no row matched (stale worker or already settled)."""
+        ...
+
+    # M6-02c (resolving RECONCILIATION_REQUIRED, DATA_MODEL §20.9; ADR-144)
+
+    def get_for_operator(self, execution_id: uuid.UUID) -> ExecutionRow | None:
+        """§20.9 step 1: unlocked read by primary key, in **any** tenant. Only the platform
+        operator's ``resolve-execution`` command may call it (cross-tenant by design, like the
+        janitor); the row's ``tenant_id`` scopes every later statement. ``None`` when absent."""
+        ...
+
+    def resolve_reconciliation(
+        self,
+        tenant_id: uuid.UUID,
+        execution_id: uuid.UUID,
+        *,
+        now: datetime,
+        to_status: ExecutionStatus,
+        failure_code: FailureCode | None,
+        simulator_reference: str | None,
+        result_recorded_at: datetime | None,
+    ) -> SettledExecution | None:
+        """§20.9 step 6, under the request and grant locks: ``RECONCILIATION_REQUIRED`` to
+        ``SUCCEEDED`` (with ``simulator_reference`` and ``result_recorded_at``) or ``FAILED``
+        (with ``failure_code``), ``completed_at = now``, ``updated_at = GREATEST(updated_at,
+        now)``; attempt count, due time, lease, uncertainty and error code are left as they are
+        (``forbid_execution_reopen``'s exit). Fenced on ``status = 'RECONCILIATION_REQUIRED'``:
+        ``None`` when no row matched (another resolver won, or it was never in that state).
+        ``ValueError`` for any other ``to_status``."""
+        ...
+
+
+# M6-02c (DATA_MODEL §20.3, §20.5; ADR-138, ADR-140)
+@dataclass(frozen=True, slots=True)
+class OutboxEventRow:
+    """One ``outbox_events`` row as a business transaction inserts it: born unpublished and
+    unclaimed (``attempt_count = 0``, ``next_attempt_at = created_at``, no error, no
+    ``published_at``), which ``forbid_outbox_rewrite`` requires. Built only by
+    ``agentpay.application.outbox.record_event``."""
+
+    event_id: uuid.UUID
+    tenant_id: uuid.UUID
+    aggregate_type: AggregateType
+    aggregate_id: uuid.UUID
+    event_type: EventType
+    schema_version: int
+    topic: Topic
+    correlation_id: str
+    trace_context: str | None
+    payload: Mapping[str, JsonValue]
+    created_at: datetime
+    next_attempt_at: datetime
+    attempt_count: int
+
+    def __repr__(self) -> str:
+        return f"OutboxEventRow(event_id={self.event_id!s}, event_type={self.event_type.value})"
+
+
+class OutboxEventRepository(Protocol):
+    """``outbox_events`` from a business transaction (§20.5): one fresh insert beside the audit
+    rows, so the event commits if and only if the change does (OB-1). The insert waits on no
+    lock, so the use case's lock order is unchanged (§20.12). Every constraint or trigger
+    violation propagates (a bug, ``500``)."""
+
+    def add(self, event: OutboxEventRow) -> None:
+        """Insert the row as given."""
+        ...
+
+    def current_trace_context(self) -> str | None:
+        """The W3C ``traceparent`` of the span current in this process, or ``None`` when no
+        span is recording (tracing off). The application layer may not import OpenTelemetry,
+        so the infrastructure answers this."""
         ...
 
 

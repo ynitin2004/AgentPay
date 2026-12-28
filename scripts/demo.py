@@ -10,10 +10,11 @@ purchase are ``SUCCEEDED`` and the simulator's own record for the execution show
 ``effect_count = 1`` (API_SPEC §17.12.3).
 
 Bootstrap as in ``bench_seed.py``: the admin CLI sets the platform-admin flag for a local
-operator subject, ``dev_jwt.py`` mints that operator a short-lived token, the API creates the
-tenant, and the admin CLI grants the operator ``tenant_admin`` and ``approver`` (one human may
-hold both, ADR-056; the agent never approves). The API must run with the matching
-``AGENTPAY_HUMAN_JWT_*`` settings (infra/compose.demo.yaml).
+operator subject that is new on every run (one tenant per human, ADR-059, so a fixed subject
+would make the second run on one database fail), ``dev_jwt.py`` mints that operator a
+short-lived token, the API creates the tenant, and the admin CLI grants the operator
+``tenant_admin`` and ``approver`` (one human may hold both, ADR-056; the agent never approves).
+The API must run with the matching ``AGENTPAY_HUMAN_JWT_*`` settings (infra/compose.demo.yaml).
 
 Secrets stay in memory: the agent credential, the human token, the grant token and the
 simulator admin token (read from ``SIMULATOR_ADMIN_TOKEN``) are never printed or written. The
@@ -32,12 +33,14 @@ import importlib.util
 import io
 import json
 import os
+import secrets
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -45,7 +48,7 @@ from typing import Any
 from agentpay.infrastructure.settings import Settings
 
 SCRIPTS = Path(__file__).resolve().parent
-OPERATOR_SUBJECT = "demo-operator"
+OPERATOR_SUBJECT_PREFIX = "demo-operator"
 MERCHANT_ID = "merchant-demo-store"
 CURRENCY = "INR"
 # Above the approval threshold and within every other limit, so the run always takes the
@@ -133,21 +136,37 @@ def _step(message: str) -> None:
     print(f"demo: {message}", flush=True)
 
 
-def _human_token(settings: Settings, private_key: Path, dev_jwt: ModuleType) -> str:
+@dataclass(frozen=True)
+class DemoRun:
+    """The synthetic names one run creates: its own operator and its own tenant."""
+
+    operator_subject: str
+    tenant_name: str
+
+
+def new_run() -> DemoRun:
+    """A fresh operator subject and tenant name sharing one random run slug. A human may belong
+    to one tenant only (ADR-059), so each run's tenant needs its own human."""
+    slug = f"{time.strftime('%Y%m%dT%H%M%S')}-{secrets.token_hex(4)}"
+    return DemoRun(operator_subject=f"{OPERATOR_SUBJECT_PREFIX}-{slug}", tenant_name=f"demo-{slug}")
+
+
+def _human_token(settings: Settings, private_key: Path, dev_jwt: ModuleType, subject: str) -> str:
     minted = io.StringIO()
     with contextlib.redirect_stdout(minted):
-        status = dev_jwt.mint(settings, private_key, OPERATOR_SUBJECT, 900)
+        status = dev_jwt.mint(settings, private_key, subject, 900)
     if status != 0:
         raise DemoError("could not mint the operator's human token")
     return minted.getvalue().strip()
 
 
-def _seed(api: str, human: str, admin: ModuleType, issuer: str) -> tuple[str, str]:
+def _seed(
+    api: str, human: str, admin: ModuleType, issuer: str, demo_run: DemoRun
+) -> tuple[str, str]:
     """Tenant, roles, agent and policy. Returns the agent ID and its credential."""
-    operator = ["--issuer", issuer, "--subject", OPERATOR_SUBJECT]
-    suffix = time.strftime("%Y%m%dT%H%M%S")
+    operator = ["--issuer", issuer, "--subject", demo_run.operator_subject]
     tenant = _call(
-        api, "POST", "/v1/tenants", human, body={"name": f"demo-{suffix}"}, expect=(201,)
+        api, "POST", "/v1/tenants", human, body={"name": demo_run.tenant_name}, expect=(201,)
     )
     tenant_id = tenant["tenant_id"]
     for role in ("tenant_admin", "approver"):
@@ -206,9 +225,11 @@ def run(arguments: argparse.Namespace, settings: Settings, simulator_admin: str)
     api, simulator = arguments.api.rstrip("/"), arguments.simulator.rstrip("/")
     admin, dev_jwt = _load("agentpay_admin"), _load("dev_jwt")
 
-    _admin(admin, ["set-platform-admin", "--issuer", issuer, "--subject", OPERATOR_SUBJECT])
-    human = _human_token(settings, arguments.private_key, dev_jwt)
-    _, agent = _seed(api, human, admin, issuer)
+    demo_run = new_run()
+    subject = demo_run.operator_subject
+    _admin(admin, ["set-platform-admin", "--issuer", issuer, "--subject", subject])
+    human = _human_token(settings, arguments.private_key, dev_jwt, subject)
+    _, agent = _seed(api, human, admin, issuer, demo_run)
 
     _call(
         simulator,

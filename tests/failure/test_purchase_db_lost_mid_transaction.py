@@ -11,6 +11,8 @@ the failure; every other endpoint uses the normal one.
 - F-44, commit reached but its acknowledgement lost: ``COMMIT`` succeeds and the API is told
   the connection failed. The client gets ``500`` without either outcome claimed; the retry
   replays the stored response; there is never a second purchase.
+- F-97 (M6-02e): the backend is terminated right after the ``purchase_request.created`` outbox
+  insert. Nothing commits: no purchase, reservation, audit row or outbox row.
 """
 
 import uuid
@@ -25,7 +27,10 @@ from fastapi.testclient import TestClient
 
 from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.credential_keyring import PepperKeyring
-from agentpay.infrastructure.db.repositories import SqlPurchaseRequestRepository
+from agentpay.infrastructure.db.repositories import (
+    SqlOutboxEventRepository,
+    SqlPurchaseRequestRepository,
+)
 from agentpay.infrastructure.db.unit_of_work import SqlUnitOfWork, sql_unit_of_work_factory
 from agentpay.infrastructure.jwt_verifier import human_token_verifier_from_settings
 from agentpay.infrastructure.readiness import ReadinessCheck
@@ -75,6 +80,22 @@ class _InsertThenTerminate:
             self._fault.terminate(self._connection)
 
 
+class _OutboxInsertThenTerminate:
+    def __init__(self, inner: SqlOutboxEventRepository, fault: Fault, connection: Any) -> None:
+        self._inner = inner
+        self._fault = fault
+        self._connection = connection
+
+    def add(self, event: Any) -> None:
+        self._inner.add(event)
+        if self._fault.point == "after_outbox":
+            self._fault.point = None
+            self._fault.terminate(self._connection)
+
+    def current_trace_context(self) -> str | None:
+        return self._inner.current_trace_context()
+
+
 class FaultyUnitOfWork(SqlUnitOfWork):
     def __init__(self, engine: sa.Engine, fault: Fault) -> None:
         super().__init__(engine)
@@ -83,6 +104,10 @@ class FaultyUnitOfWork(SqlUnitOfWork):
     @property
     def purchase_requests(self) -> Any:
         return _InsertThenTerminate(super().purchase_requests, self._fault, self._connection)
+
+    @property
+    def outbox_events(self) -> Any:
+        return _OutboxInsertThenTerminate(super().outbox_events, self._fault, self._connection)
 
     def commit(self) -> None:
         point, self._fault.point = self._fault.point, None
@@ -170,6 +195,48 @@ def test_lost_connection_before_commit_leaves_nothing_and_the_key_reusable(
     [record] = env.records()
     assert bytes(record["response_body"]) == retry.content
     assert len(env.audit("purchase_request.created")) == 1
+
+
+def test_lost_connection_after_the_outbox_insert_leaves_no_purchase_hold_audit_or_event(
+    env: Env, fault: Fault
+) -> None:
+    """F-97 for create purchase: the event commits if and only if the purchase does (OB-1)."""
+    env.put_policy()
+    key = f"outbox-{uuid.uuid4().hex[:8]}"
+    fault.point = "after_outbox"
+
+    response = env.post(purchase(), key=key)
+
+    _assert_internal_error(response)
+    assert fault.point is None, "the fault was not reached"
+    assert env.purchases() == []
+    assert env.records() == []
+    assert _reservations(env) == []
+    assert env.audit("purchase_request.created") == []
+    assert _events(env) == []
+
+    retry = env.post(purchase(), key=key)
+
+    assert retry.status_code == 201, retry.text
+    [row] = env.purchases()
+    assert len(_reservations(env)) == 1
+    [event] = _events(env)
+    assert (event["event_type"], event["aggregate_id"]) == ("purchase_request.created", row["id"])
+
+
+def _reservations(env: Env) -> list[dict[str, Any]]:
+    return env.rows(
+        "SELECT id FROM agentpay.spending_reservations WHERE tenant_id = %s", env.tenant_id
+    )
+
+
+def _events(env: Env) -> list[dict[str, Any]]:
+    """Scoped by tenant: other tests leave unpublished rows in the shared database."""
+    return env.rows(
+        "SELECT event_type, aggregate_id FROM agentpay.outbox_events WHERE tenant_id = %s"
+        " AND event_type LIKE 'purchase_request.%%'",
+        env.tenant_id,
+    )
 
 
 def test_lost_commit_acknowledgement_is_a_500_and_the_retry_replays(env: Env, fault: Fault) -> None:

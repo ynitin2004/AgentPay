@@ -115,7 +115,11 @@ def main(argv: list[str] | None = None) -> int:
         "POST",
         "/v1/agents",
         token,
-        {"name": "bench-agent", "scopes": ["purchase:create", "purchase:read"]},
+        # execution:* for load/contention.js (grant issue and execute, M5); unused by hot_path.js.
+        {
+            "name": "bench-agent",
+            "scopes": ["purchase:create", "purchase:read", "execution:create", "execution:read"],
+        },
     )
     policy = _call(
         arguments.api,

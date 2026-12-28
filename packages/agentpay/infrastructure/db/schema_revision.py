@@ -18,6 +18,7 @@ KNOWN_SCHEMA_REVISIONS: tuple[str, ...] = (
     "f86fd9327d90",  # M3 budget buckets and spending reservations (M3-03)
     "69a91957fb9a",  # M4 approvals, request expiry, human idempotency records (M4-03)
     "3ce4f2d51d45",  # M5 grants, executions, execution idempotency, grt_ backstops (M5-03)
+    "083e20abea67",  # M6 outbox, inbox, RECONCILIATION_REQUIRED exit (M6-02a)
 )
 """Every revision of the linear chain, base first."""
 

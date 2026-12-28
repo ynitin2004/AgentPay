@@ -1,5 +1,5 @@
-"""SQLAlchemy Core tables for the M1 identity, M2 policy and purchase, M3 budget and M4
-approval schemas.
+"""SQLAlchemy Core tables for the M1 identity, M2 policy and purchase, M3 budget, M4
+approval, M5 grant and execution, and M6 outbox and inbox schemas.
 
 The Alembic revisions are the source of truth: ``18bb3aa4fb5a`` (DATA_MODEL §3),
 ``4f0ffc4a5b5a`` (which tightens six of its CHECKs under the same names), ``446d3cbf2d46``
@@ -13,7 +13,9 @@ key, ``purchase_requests.expires_at`` with its CHECKs and partial indexes, and t
 principal on ``idempotency_records``) and the M5 revision ``3ce4f2d51d45`` (DATA_MODEL §19.3:
 ``authorization_grants``, ``execution_attempts``, the nine-state request status, the grant FK
 target on ``purchase_requests``, the widened scopes and idempotency CHECKs, and the ``grt_``
-backstops under the existing constraint names). These
+backstops under the existing constraint names) and the M6 revision ``083e20abea67``
+(DATA_MODEL §20.3: ``outbox_events``, ``consumer_inbox`` and
+``execution_attempts_reconciliation_idx``). These
 definitions mirror them so repositories can build queries, and so repositories can map a
 violated constraint to a domain error by its name (DATA_MODEL §12, §16.14). Every constraint and
 index carries the migration's name. tests/integration/test_identity_schema.py builds a database
@@ -22,9 +24,9 @@ suite.
 
 Not represented here, because only the migration manages them: the terminal-state triggers
 ``agentpay.forbid_identity_reopen``, ``agentpay.forbid_reservation_reopen``,
-``agentpay.forbid_purchase_request_reopen``, ``agentpay.forbid_grant_reopen`` and
-``agentpay.forbid_execution_reopen``, and the application role's privileges
-(DATA_MODEL §3.8, §4, §16.4, §17.4, §18.4, §18.5, §19.4, §19.5).
+``agentpay.forbid_purchase_request_reopen``, ``agentpay.forbid_grant_reopen``,
+``agentpay.forbid_execution_reopen`` and ``agentpay.forbid_outbox_rewrite``, and the application
+role's privileges (DATA_MODEL §3.8, §4, §16.4, §17.4, §18.4, §18.5, §19.4, §19.5, §20.10).
 """
 
 from __future__ import annotations
@@ -1299,4 +1301,126 @@ sa.Index(
     execution_attempts.c.next_attempt_at,
     execution_attempts.c.id,
     postgresql_where=sa.text("status = 'PENDING'"),
+)
+# The reconciliation-required gauge and report (f) (083e20abea67, DATA_MODEL §20.3, §20.9).
+sa.Index(
+    "execution_attempts_reconciliation_idx",
+    execution_attempts.c.id,
+    postgresql_where=sa.text("status = 'RECONCILIATION_REQUIRED'"),
+)
+
+# ---- M6: outbox and inbox (revision 083e20abea67, DATA_MODEL §20.3) ----
+
+OUTBOX_EVENT_TYPES = (
+    "policy.version_created",
+    "purchase_request.created",
+    "purchase_request.approved",
+    "purchase_request.denied",
+    "purchase_request.cancelled",
+    "purchase_request.expired",
+    "grant.issued",
+    "execution.requested",
+    "execution.succeeded",
+    "execution.failed",
+    "execution.reconciliation_required",
+)
+# The fixed delivery error codes (ADR-140): broker error text is never stored.
+OUTBOX_ERROR_CODES = ("BROKER_UNAVAILABLE", "DELIVERY_TIMEOUT", "DELIVERY_REJECTED")
+
+# ADR-140. The application may change only attempt_count, next_attempt_at, last_error_code and
+# published_at (§20.10); forbid_outbox_rewrite keeps the content immutable, a published row
+# final and an unpublished row undeletable (OB-2, OB-3).
+outbox_events = sa.Table(
+    "outbox_events",
+    metadata,
+    # UUIDv7; the envelope's event_id.
+    _uuid("event_id"),
+    _uuid("tenant_id"),
+    _text("aggregate_type"),
+    # The Kafka key.
+    _uuid("aggregate_id"),
+    _text("event_type"),
+    sa.Column("schema_version", sa.SmallInteger(), nullable=False),
+    _text("topic"),
+    _text("correlation_id"),
+    # W3C traceparent; NULL until M6-07 wires OTel.
+    _text("trace_context", nullable=True),
+    sa.Column("payload", postgresql.JSONB(), nullable=False),
+    # The event's occurred_at.
+    _timestamp("created_at"),
+    # Due instant; the claim lease while claimed (§20.6).
+    _timestamp("next_attempt_at"),
+    # Claims so far.
+    sa.Column("attempt_count", sa.Integer(), nullable=False),
+    _text("last_error_code", nullable=True),
+    # Set once, after a broker ack.
+    _timestamp("published_at", nullable=True),
+    sa.PrimaryKeyConstraint("event_id", name="outbox_events_pkey"),
+    # No index: tenants are never deleted.
+    sa.ForeignKeyConstraint(
+        ["tenant_id"], [tenants.c.id], name="outbox_events_tenant_fkey", ondelete="RESTRICT"
+    ),
+    _check(
+        "event_type IN (" + ", ".join(f"'{t}'" for t in OUTBOX_EVENT_TYPES) + ")",
+        "outbox_events_type_valid",
+    ),
+    # OB-5: topic and aggregate type per event type (ADR-139).
+    _check(
+        "CASE WHEN event_type = 'policy.version_created'"
+        " THEN topic = 'agentpay.policies.v1' AND aggregate_type = 'spending_policy'"
+        " WHEN event_type LIKE 'execution.%'"
+        " THEN topic = 'agentpay.executions.v1' AND aggregate_type = 'purchase_request'"
+        " ELSE topic = 'agentpay.purchase-requests.v1' AND aggregate_type = 'purchase_request' END",
+        "outbox_events_topic_matches_type",
+    ),
+    _check("schema_version >= 1", "outbox_events_schema_version_positive"),
+    _check(_CORRELATION_ID_FORMAT, "outbox_events_correlation_id_format"),
+    # NULL passes.
+    _check(
+        "trace_context ~ '^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$'",
+        "outbox_events_trace_context_format",
+    ),
+    # OB-4 backstop: payload::text is the canonical jsonb text, so every key and string value
+    # is tested.
+    _check(
+        "jsonb_typeof(payload) = 'object'"
+        " AND octet_length(payload::text) <= 16384"
+        " AND payload::text !~* 'agp_' AND payload::text !~* 'grt_'",
+        "outbox_events_payload_valid",
+    ),
+    _check("attempt_count >= 0", "outbox_events_attempt_count_nonnegative"),
+    # NULL passes.
+    _check(
+        "last_error_code IN (" + ", ".join(f"'{c}'" for c in OUTBOX_ERROR_CODES) + ")",
+        "outbox_events_last_error_code_valid",
+    ),
+    _check(
+        "isfinite(created_at) AND isfinite(next_attempt_at)"
+        " AND (published_at IS NULL OR published_at >= created_at)",
+        "outbox_events_timestamps",
+    ),
+)
+# The publisher's claim queue and backlog metrics (§20.6); created_at included for the
+# oldest-age metric as an index-only scan.
+sa.Index(
+    "outbox_events_unpublished_idx",
+    outbox_events.c.next_attempt_at,
+    outbox_events.c.event_id,
+    postgresql_include=["created_at"],
+    postgresql_where=sa.text("published_at IS NULL"),
+)
+
+# IN-1. Platform-level dedupe: no tenant_id, no FK to outbox_events. The application may
+# insert, read and delete, never update (§20.10).
+consumer_inbox = sa.Table(
+    "consumer_inbox",
+    metadata,
+    _text("consumer_name"),
+    _uuid("event_id"),
+    _text("event_type"),
+    _timestamp("processed_at"),
+    sa.PrimaryKeyConstraint("consumer_name", "event_id", name="consumer_inbox_pkey"),
+    _check("consumer_name ~ '^[a-z][a-z0-9-]{0,62}$'", "consumer_inbox_consumer_name_format"),
+    _check(r"event_type ~ '^[a-z_]{1,64}\.[a-z_]{1,64}$'", "consumer_inbox_event_type_format"),
+    _check("isfinite(processed_at)", "consumer_inbox_processed_finite"),
 )

@@ -59,7 +59,8 @@ Rules:
 Start every investigation by getting the `correlation_id` and reading `audit_events` for it in order.
 
 **Budget bucket does not reconcile**
-1. Run the reconciliation query for the bucket; note which counter is off and by how much.
+1. Run `uv run python scripts/reconcile.py` (exit 1 and `check=a` lines name the tenant and
+   agent), then the reconciliation query for that bucket; note which counter is off and by how much.
 2. List reservations for the bucket by status; look for one that changed state twice or not at all.
 3. Check audit events for that purchase request: a release and a commit for the same reservation means a missing conditional transition.
 4. Reproduce with a concurrency test before changing code.
@@ -67,8 +68,20 @@ Start every investigation by getting the `correlation_id` and reading `audit_eve
 **Outbox backlog growing**
 1. `outbox_events` where `published_at IS NULL`: count, oldest `created_at`, `last_error`.
 2. Is Redpanda reachable from the publisher container? Is the publisher process running?
+   (`docker compose ps outbox-publisher redpanda`, `docker compose logs outbox-publisher`; the
+   `AgentPayOutboxBacklogOldestAge` / `...Count` alerts, docs/OBSERVABILITY.md §6.)
 3. If rows have high `attempt_count` and the same error, it is a poison event — fix the cause; do not delete the row.
 4. Business state is safe while the backlog exists; say so in the incident note.
+
+**Events in the DLQ (`agentpay_dlq_events_total` rising)**
+1. `uv run python scripts/replay_dlq.py list` (read-only; IDs, reasons and ages, never payloads).
+   `reason=handler_failed` lines carry `attempts=` and the consumer; the class name is in the
+   record's `dlq_error_class` header.
+2. Fix the cause first (database down, a handler bug). `invalid_envelope` records are never
+   replayable; `unsupported_schema_version` ones become replayable after the consumer upgrade.
+3. `uv run python scripts/replay_dlq.py replay --offset N` for one record, or `replay --all` from
+   the `agentpay-dlq-replay` group's position. Replaying twice is safe (inbox dedupe); records
+   older than `INBOX_RETENTION_DAYS - 1` days are refused (exit 1). ADR-142 (4).
 
 **Execution stuck in `EXECUTING`**
 1. Find the `execution_attempts` row: `attempt_count`, `last_error`, `started_at`.
@@ -86,16 +99,17 @@ Treat as a release blocker. Find the query that lacks tenant scope; add the nega
 
 | Command (planned) | Does |
 | --- | --- |
-| `make up` / `make down` | Start/stop PostgreSQL, Redis, Redpanda, API, workers, simulator |
-| `make migrate` | `alembic upgrade head` |
+| `make up` / `make down` | Start/stop PostgreSQL, Redis, Redpanda, API, workers (janitor, execution worker, outbox publisher), simulator. `up` runs the one-shot `migrate` service (`alembic upgrade head` as the migration role) after PostgreSQL is healthy and starts the API and the workers only once it exits 0 (ADR-148), so a fresh volume comes up migrated. If `migrate` fails, `up` fails: read `docker compose logs migrate`. A second one-shot, `redpanda-config`, turns broker topic auto-creation off (ADR-139) before the publisher and the execution worker start; both one-shots show `Exited (0)` in `docker compose ps -a`. Memory limits: 4.25 GiB running, 5 GiB with `make obs-up` (comment at the top of `compose.yaml`) |
+| `make migrate` | `alembic upgrade head` from the host (still works; `make up` already migrates) |
 | `make seed` | `scripts/seed_demo.py` — synthetic tenant, agent, policy, credential |
 | `make logs` | Follow structured logs |
-| `make demo` | One synthetic purchase end to end against the running stack (`make up` first): create, approve, issue a grant, execute, poll until `SUCCEEDED`, then check the simulator recorded exactly one effect. Recreates the API with local human tokens (`infra/compose.demo.yaml`), migrates, and creates a new synthetic tenant each run; prints no secrets. The M8 LLM agent demo is separate |
+| `make demo` | One synthetic purchase end to end against the running stack (`make up` first): create, approve, issue a grant, execute, poll until `SUCCEEDED`, then check the simulator recorded exactly one effect. Recreates the API with local human tokens (`infra/compose.demo.yaml`), migrates, and creates a new synthetic tenant and operator each run (re-runnable on one database); prints no secrets. The M8 LLM agent demo is separate |
 | `make bootstrap-simulator` | For a Postgres volume created before M5: runs the simulator's database bootstrap (`infra/postgres/bootstrap-simulator.sh`) inside the postgres container, then restarts `merchant-simulator`. Idempotent |
 | `uv run python scripts/dev_jwt.py generate-keys` | Local P-256 keypair under `.local/dev-jwt/` (git-ignored); prints the `AGENTPAY_HUMAN_JWT_*` lines for `.env`. Refuses when hosted |
 | `uv run python scripts/dev_jwt.py mint --subject <sub> [--ttl 900]` | Prints a local human JWT. It carries no roles; roles come from the admin CLI (M1-17) |
 | `uv run python scripts/agentpay_admin.py set-platform-admin --issuer <iss> --subject <sub> [--revoke]` | Sets (or clears) the human's `platform_admin` flag, creating the principal row if needed; records `platform_admin_granted`/`_revoked` in `security_events`. Runs as `agentpay_app` and needs the `AGENTPAY_CREDENTIAL_PEPPER*` settings (refuses to start without them). Re-running changes nothing |
 | `uv run python scripts/agentpay_admin.py grant-role --tenant <tenant_id> --issuer <iss> --subject <sub> --role tenant_admin\|approver` | Grants a role in an existing tenant (create it first with `POST /v1/tenants` as a platform admin); audited as `membership.role_granted`, actor `operator`. A human in another tenant is refused (exit 1, nothing changed). Exit 0 success or no-op, 1 failure, 2 usage |
+| `uv run python scripts/agentpay_admin.py resolve-execution <execution_id> [--send-if-unknown]` | Platform operator only (ADR-144, DATA_MODEL §20.9): settles a `RECONCILIATION_REQUIRED` execution from the simulator's own record (`GET /v1/executions/{id}`): `SUCCEEDED` commits the hold, `DECLINED` fails it `MERCHANT_DECLINED` and releases it. No record or `outcome: null` is refused unless `--send-if-unknown` (typed in full), which re-sends once with the same ID and binding and resolves from a definitive answer. Runs as `agentpay_app` with the worker's `AGENTPAY_SIMULATOR_BASE_URL`, `AGENTPAY_SIMULATOR_SERVICE_TOKEN`, `AGENTPAY_SIMULATOR_TIMEOUT_SECONDS` (no pepper needed). Audited `execution.reconciliation_resolved`, actor `operator`; outbox `execution.succeeded`/`.failed` with `settled_by: operator`. Prints `resolved:`/`unchanged:` (exit 0) or `refused: <reason>; nothing was changed` (exit 1); 2 usage. A re-run, or a second operator, changes nothing |
 
 PowerShell 5.1 has no `&&`; chain with `;` or use Git Bash. Plain `python` is 3.14 on this
 machine — always go through `uv run`.

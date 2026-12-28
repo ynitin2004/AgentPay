@@ -1,10 +1,12 @@
-"""Reconciliation queries for budgets, reservations, requests, approvals, grants and executions
-(DATA_MODEL §17.9, task M3-12; §18.10, task M4-12; §19.13, task M5-12).
+"""Reconciliation queries for budgets, reservations, requests, approvals, grants, executions and
+outbox delivery (DATA_MODEL §17.9, task M3-12; §18.10, task M4-12; §19.13, task M5-12; §20.11,
+task M6-14).
 
 Read-only, no locks, runnable as ``agentpay_app``. Each query returns the rows that violate an
 invariant; an empty list is the pass. A non-empty result is a bug to investigate, never
 something to auto-correct, so nothing here writes. Query (f) is the exception to "empty is the
-pass": it is an operational report of executions needing attention.
+pass": it is an operational report of executions needing attention, as is (g), outbox events
+not delivered in time.
 
 All run on the caller's snapshot: they are exact only when no reserve, settle, approve, deny,
 expiry, issue, execute, revoke or worker transaction is in flight (tests run them after joining
@@ -12,16 +14,24 @@ their threads).
 
 Queries (c) and (d) are the M4 forms, kept because their checks are exact for a database with no
 M5 state; (c') and (d') replace them wherever M5 states can exist.
+
+``SqlReconciliationQueries`` adapts (a), (b), (c'), (d'), (e), (f) and (g) to the
+``CheckReconciliation`` use case, and ``read_only_reconciliation`` opens the one session they
+share: ``REPEATABLE READ READ ONLY``, so the seven checks read one snapshot and the database
+itself refuses any write.
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 import sqlalchemy as sa
 
+from agentpay.application.check_reconciliation import Finding
 from agentpay.infrastructure.db.tables import (
     approvals,
     budget_buckets,
@@ -124,6 +134,19 @@ class ExecutionNeedingAttention:
     attempt_count: int
     last_error_code: str | None
     next_attempt_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class UndeliveredEvent:
+    """An outbox event still unpublished longer after its creation than the caller allows.
+    A report, not an invariant: normally empty, non-empty while the broker is down."""
+
+    tenant_id: uuid.UUID
+    event_id: uuid.UUID
+    event_type: str
+    created_at: datetime
+    attempt_count: int
+    last_error_code: str | None
 
 
 def bucket_discrepancies(
@@ -548,3 +571,94 @@ def executions_needing_attention(
         )
         for row in connection.execute(sa.text(sql), params)
     ]
+
+
+# DATA_MODEL §20.11 (g). The partial index outbox_events_unpublished_idx covers exactly the
+# unpublished rows and carries created_at, so the read stays small while the broker is down.
+_UNDELIVERED_EVENTS_SQL = """
+SELECT tenant_id, event_id, event_type, created_at, attempt_count, last_error_code
+  FROM agentpay.outbox_events
+ WHERE published_at IS NULL
+   AND created_at < CAST(:now AS timestamptz) - CAST(:stale AS interval)
+"""
+
+
+def undelivered_events(
+    connection: sa.Connection,
+    *,
+    now: datetime,
+    stale: timedelta,
+    tenant_id: uuid.UUID | None = None,
+) -> list[UndeliveredEvent]:
+    """Query (g): every outbox event unpublished and created more than ``stale`` before
+    ``now``. A report, like (f): not part of the empty-is-the-pass set."""
+    _require_aware(now, "now")
+    if stale < timedelta(0):
+        raise ValueError("stale must not be negative")
+    sql = _UNDELIVERED_EVENTS_SQL
+    params: dict[str, object] = {"now": now, "stale": stale}
+    if tenant_id is not None:
+        sql += "   AND tenant_id = :tenant_id\n"
+        params["tenant_id"] = tenant_id
+    sql += " ORDER BY tenant_id, event_id"
+    return [
+        UndeliveredEvent(
+            tenant_id=row.tenant_id,
+            event_id=row.event_id,
+            event_type=row.event_type,
+            created_at=row.created_at,
+            attempt_count=int(row.attempt_count),
+            last_error_code=row.last_error_code,
+        )
+        for row in connection.execute(sa.text(sql), params)
+    ]
+
+
+class SqlReconciliationQueries:
+    """The seven checks over one connection, reduced to ``(tenant_id, id)`` findings.
+    Satisfies ``agentpay.application.check_reconciliation.ReconciliationQueries``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def bucket_discrepancies(self) -> list[Finding]:
+        return [Finding(r.tenant_id, r.agent_id) for r in bucket_discrepancies(self._connection)]
+
+    def decision_discrepancies(self, *, since: datetime) -> list[Finding]:
+        rows = decision_discrepancies(self._connection, since=since)
+        return [Finding(r.tenant_id, r.purchase_request_id) for r in rows]
+
+    def request_reservation_discrepancies(self, *, now: datetime) -> list[Finding]:
+        rows = request_reservation_discrepancies_m5(self._connection, now=now)
+        return [Finding(r.tenant_id, r.purchase_request_id) for r in rows]
+
+    def approval_discrepancies(self) -> list[Finding]:
+        rows = approval_discrepancies_m5(self._connection)
+        return [Finding(r.tenant_id, r.purchase_request_id) for r in rows]
+
+    def execution_discrepancies(self) -> list[Finding]:
+        rows = execution_discrepancies(self._connection)
+        return [Finding(r.tenant_id, r.purchase_request_id) for r in rows]
+
+    def executions_needing_attention(self, *, now: datetime, stale: timedelta) -> list[Finding]:
+        rows = executions_needing_attention(self._connection, now=now, stale=stale)
+        return [Finding(r.tenant_id, r.execution_id) for r in rows]
+
+    def undelivered_events(self, *, now: datetime, stale: timedelta) -> list[Finding]:
+        rows = undelivered_events(self._connection, now=now, stale=stale)
+        return [Finding(r.tenant_id, r.event_id) for r in rows]
+
+
+@contextmanager
+def read_only_reconciliation(engine: sa.Engine) -> Iterator[SqlReconciliationQueries]:
+    """One ``REPEATABLE READ READ ONLY`` transaction for all seven checks, rolled back at the
+    end. Only plain reads, so it takes no row lock and blocks no writer."""
+    with engine.connect() as connection:
+        snapshot = connection.execution_options(
+            isolation_level="REPEATABLE READ", postgresql_readonly=True
+        )
+        transaction = snapshot.begin()
+        try:
+            yield SqlReconciliationQueries(snapshot)
+        finally:
+            transaction.rollback()

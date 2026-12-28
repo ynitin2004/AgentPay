@@ -43,6 +43,7 @@ from agentpay.application.repositories import (
     HumanPrincipalRow,
     IdempotencyRecordRow,
     LockedPurchaseRequest,
+    OutboxEventRow,
     PolicyVersionRow,
     PurchaseRequestRow,
     SpendingPolicyRow,
@@ -95,6 +96,7 @@ class IdentityState:
         default_factory=dict
     )
     approvals: dict[uuid.UUID, ApprovalRow] = field(default_factory=dict)
+    outbox: list[OutboxEventRow] = field(default_factory=list)
 
     def seed_tenant(self, tenant_id: uuid.UUID) -> None:
         """Add an ``ACTIVE`` tenant with a name unique to its ID, for tests that need only
@@ -123,6 +125,7 @@ class IdentityState:
             dict(self.spending_reservations),
             dict(self.human_idempotency_records),
             dict(self.approvals),
+            list(self.outbox),
         )
 
 
@@ -404,6 +407,19 @@ class FakeAuditEvents:
 
     def add(self, record: AuditRecord) -> None:
         self._s.audit.append(record)
+
+
+class FakeOutboxEvents:
+    """Tracing is off in unit tests, so there is no trace context to store."""
+
+    def __init__(self, state: IdentityState) -> None:
+        self._s = state
+
+    def add(self, event: OutboxEventRow) -> None:
+        self._s.outbox.append(event)
+
+    def current_trace_context(self) -> str | None:
+        return None
 
 
 class FakeSecurityEvents:
@@ -1173,6 +1189,7 @@ class FakeUnitOfWork:
         self.audit_events = FakeAuditEvents(self._work)
         self.security_events = FakeSecurityEvents(self._work)
         self.approvals = FakeApprovals(self._work)
+        self.outbox_events = FakeOutboxEvents(self._work)
         self.agents.share_lock_failure = store.agent_lock_failure
         self.spending_reservations.lock_failure = store.reservation_lock_failure
         self._lock_timeout_error: type[Exception] | None = None

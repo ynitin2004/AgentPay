@@ -45,6 +45,8 @@ class AuditAction(StrEnum):
     EXECUTION_SUCCEEDED = "execution.succeeded"
     EXECUTION_FAILED = "execution.failed"
     EXECUTION_RECONCILIATION_REQUIRED = "execution.reconciliation_required"
+    # M6-00b: the platform operator's resolve-execution, actor operator (DATA_MODEL §20.15).
+    EXECUTION_RECONCILIATION_RESOLVED = "execution.reconciliation_resolved"
 
 
 class ResourceType(StrEnum):
@@ -200,6 +202,20 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
     ),
     AuditAction.EXECUTION_RECONCILIATION_REQUIRED: frozenset(
         {"execution_id", "grant_id", "attempt_count", "last_error_code"}
+    ),
+    # M6-00b (ADR-144 (3), DATA_MODEL §20.15): resource the purchase request; evidence is
+    # simulator_record or simulator_resend. Never the service token or any simulator text.
+    AuditAction.EXECUTION_RECONCILIATION_RESOLVED: frozenset(
+        {
+            "execution_id",
+            "grant_id",
+            "outcome",
+            "failure_code",
+            "simulator_reference",
+            "evidence",
+            "reservation_id",
+            "reservation_status",
+        }
     ),
 }
 

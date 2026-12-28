@@ -1,5 +1,8 @@
-"""SQLAlchemy Unit of Work: one connection, one transaction, the identity, event, policy and
-budget repositories."""
+"""SQLAlchemy Unit of Work: one connection, one transaction, the identity, event, policy,
+budget, grant, execution and outbox repositories.
+
+``ObservedSqlUnitOfWork`` and the janitor and execution-worker stores build on this class, so
+each of their transactions has ``outbox_events`` too (DATA_MODEL §20.5)."""
 
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ from agentpay.infrastructure.db.repositories import (
     SqlExecutionAttemptRepository,
     SqlHumanPrincipalRepository,
     SqlIdempotencyRecordRepository,
+    SqlOutboxEventRepository,
     SqlPolicyVersionRepository,
     SqlPurchaseRequestRepository,
     SqlSecurityEventRepository,
@@ -60,6 +64,7 @@ class SqlUnitOfWork:
         self._approvals: SqlApprovalRepository | None = None
         self._authorization_grants: SqlAuthorizationGrantRepository | None = None
         self._execution_attempts: SqlExecutionAttemptRepository | None = None
+        self._outbox_events: SqlOutboxEventRepository | None = None
         self._lock_timeout_error: type[ApplicationError] | None = None
         self._committed = False
 
@@ -90,6 +95,7 @@ class SqlUnitOfWork:
         self._approvals = SqlApprovalRepository(connection)
         self._authorization_grants = SqlAuthorizationGrantRepository(connection)
         self._execution_attempts = SqlExecutionAttemptRepository(connection)
+        self._outbox_events = SqlOutboxEventRepository(connection)
         return self
 
     def __exit__(
@@ -232,6 +238,12 @@ class SqlUnitOfWork:
         if self._execution_attempts is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._execution_attempts
+
+    @property
+    def outbox_events(self) -> SqlOutboxEventRepository:
+        if self._outbox_events is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._outbox_events
 
 
 def sql_unit_of_work_factory(engine: sa.Engine) -> UnitOfWorkFactory:

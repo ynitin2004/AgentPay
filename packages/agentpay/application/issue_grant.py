@@ -40,6 +40,7 @@ from agentpay.application.errors import (
     PurchaseRequestNotFoundError,
 )
 from agentpay.application.expire_purchase_request import ExpirySource, expire_purchase_request
+from agentpay.application.outbox import record_event
 from agentpay.application.ports import Clock, GrantKeyring, IdGenerator, SecretGenerator
 from agentpay.application.repositories import GrantRow, LockedPurchaseRequest
 from agentpay.application.unit_of_work import UnitOfWork, UnitOfWorkFactory
@@ -48,9 +49,11 @@ from agentpay.audit.records import AuditRecord, audit_timestamp
 from agentpay.authorization.lifetime import grant_expires_at, validate_grant_ttl_seconds
 from agentpay.authorization.tokens import format_grant_token, grant_hash
 from agentpay.domain.grant import GrantStatus, effective_status, is_usable
+from agentpay.domain.money import PurchaseAmount
 from agentpay.domain.purchase import PurchaseStatus, is_past_deadline
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.domain.secret import Secret
+from agentpay.events import payloads
 
 logger = logging.getLogger(__name__)
 
@@ -127,11 +130,13 @@ class IssueGrant:
             raise TypeError("issue takes an AgentContext")
         if not isinstance(request_id, uuid.UUID):
             raise TypeError("request_id must be a UUID (the API answers a non-UUID path 404)")
-        # Before BEGIN (§19.9.1): the candidate grant ID and the token. No `now` yet.
+        # Before BEGIN (§19.9.1, §20.1): the candidate grant ID, the event ID and the token.
+        # No `now` yet.
         candidate_id = self._ids.new_id()
+        event_id = self._ids.new_id()
         secret = self._secrets.new_secret()
         try:
-            return self._transact(context, request_id, candidate_id, secret)
+            return self._transact(context, request_id, candidate_id, event_id, secret)
         except CredentialNoLongerValidError as refusal:
             record_auth_rejection(
                 self._uow_factory,
@@ -150,6 +155,7 @@ class IssueGrant:
         context: AgentContext,
         request_id: uuid.UUID,
         candidate_id: uuid.UUID,
+        event_id: uuid.UUID,
         secret: Secret,
     ) -> GrantIssue:
         tenant_id = context.tenant_id
@@ -211,6 +217,7 @@ class IssueGrant:
                 grant=grant,
                 now=now,
                 ids=self._ids,
+                event_id=event_id,
             )
             if outcome.refusal is not None:
                 uow.commit()
@@ -222,9 +229,12 @@ class IssueGrant:
                 **revalidation_metadata(outcome.proceed),
             }
             if grant is None:
-                issued = self._issue(uow, context, request, candidate_id, secret, now, audit)
+                issued = self._issue(
+                    uow, context, request, candidate_id, event_id, secret, now, audit
+                )
                 reissued = False
             else:
+                # Re-issue changes no status, so it writes no event (§20.5).
                 issued = self._reissue(uow, context, grant, secret, now, audit)
                 reissued = True
             uow.commit()  # step 9
@@ -238,6 +248,7 @@ class IssueGrant:
         context: AgentContext,
         request: LockedPurchaseRequest,
         grant_id: uuid.UUID,
+        event_id: uuid.UUID,
         secret: Secret,
         now: datetime,
         audit: dict[str, object],
@@ -276,6 +287,22 @@ class IssueGrant:
         ):
             raise InvariantViolationError("the locked APPROVED request did not move")
         self._audit(uow, context, AuditAction.GRANT_ISSUED, row, now, audit)
+        # §20.5, beside the audit row. The builder has no member for the token, hash or key ID.
+        record_event(
+            uow,
+            payloads.grant_issued(
+                tenant_id=row.tenant_id,
+                purchase_request_id=row.purchase_request_id,
+                agent_id=row.agent_id,
+                grant_id=row.id,
+                expires_at=row.expires_at,
+                merchant_id=row.merchant_id,
+                amount=PurchaseAmount(row.amount_minor, row.currency),
+            ),
+            event_id=event_id,
+            now=now,
+            correlation_id=context.correlation_id,
+        )
         return row
 
     def _reissue(

@@ -1,0 +1,175 @@
+{
+  "uid": "agentpay-purchase-path",
+  "title": "AgentPay purchase path",
+  "description": "Local development view of the purchase path (M6-07). Synthetic data only. Panels use the metrics catalogued in docs/OBSERVABILITY.md; no latency target is drawn because none has been set (plan section 11).",
+  "tags": ["agentpay"],
+  "timezone": "utc",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "10s",
+  "time": {"from": "now-30m", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "API requests per second by route and status class",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "agentpay-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "reqps"}, "overrides": []},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (route, status_class) (rate(agentpay_http_requests_total{route!=\"/metrics\"}[1m]))",
+          "legendFormat": "{{route}} {{status_class}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "API latency p50 / p95 / p99 (POST /v1/purchase-requests)",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
+      "datasource": {"type": "prometheus", "uid": "agentpay-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "s"}, "overrides": []},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(agentpay_http_request_duration_seconds_bucket{method=\"POST\",route=\"/v1/purchase-requests\"}[5m])))",
+          "legendFormat": "p50"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(agentpay_http_request_duration_seconds_bucket{method=\"POST\",route=\"/v1/purchase-requests\"}[5m])))",
+          "legendFormat": "p95"
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(agentpay_http_request_duration_seconds_bucket{method=\"POST\",route=\"/v1/purchase-requests\"}[5m])))",
+          "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Policy decisions at creation",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "agentpay-prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (decision) (increase(agentpay_purchase_decisions_total[5m]))",
+          "legendFormat": "{{decision}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Reservation transitions",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "agentpay-prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (transition) (increase(agentpay_reservation_transitions_total[5m]))",
+          "legendFormat": "{{transition}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Grant transitions",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 8},
+      "datasource": {"type": "prometheus", "uid": "agentpay-prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (transition) (increase(agentpay_grant_transitions_total[5m]))",
+          "legendFormat": "{{transition}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Executions settled by outcome",
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 16},
+      "datasource": {"type": "prometheus", "uid": "agentpay-prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (increase(agentpay_executions_settled_total[5m]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Execution dispatches by outcome (retry_scheduled = worker retries)",
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 16},
+      "datasource": {"type": "prometheus", "uid": "agentpay-prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (outcome) (increase(agentpay_execution_dispatches_total[5m]))",
+          "legendFormat": "{{outcome}}"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Simulator answers and call p95",
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 16},
+      "datasource": {"type": "prometheus", "uid": "agentpay-prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (answer) (increase(agentpay_simulator_calls_total[5m]))",
+          "legendFormat": "{{answer}}"
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(agentpay_simulator_call_duration_seconds_bucket[5m])))",
+          "legendFormat": "call p95 (s)"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "stat",
+      "title": "Executions awaiting reconciliation (total settled RECONCILIATION_REQUIRED)",
+      "gridPos": {"h": 6, "w": 8, "x": 0, "y": 24},
+      "datasource": {"type": "prometheus", "uid": "agentpay-prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(agentpay_executions_reconciliation_required_total)"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Security events and authentication 503s",
+      "gridPos": {"h": 6, "w": 16, "x": 8, "y": 24},
+      "datasource": {"type": "prometheus", "uid": "agentpay-prometheus"},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum by (reason) (increase(agentpay_security_events_total[5m])) > 0",
+          "legendFormat": "security {{reason}}"
+        },
+        {
+          "refId": "B",
+          "expr": "sum by (cause) (increase(agentpay_authentication_unavailable_total[5m])) > 0",
+          "legendFormat": "auth 503 {{cause}}"
+        }
+      ]
+    }
+  ]
+}

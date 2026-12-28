@@ -20,10 +20,27 @@ is refused: exit 1, nothing created and nothing recorded (ADR-074). Bootstrap:
 ``set-platform-admin`` for the first operator, then create the tenant over HTTP, then
 ``grant-role``.
 
+Resolving an execution the worker left in ``RECONCILIATION_REQUIRED`` (ADR-144, DATA_MODEL
+§20.9; platform operator only, no API route)::
+
+    uv run python scripts/agentpay_admin.py resolve-execution <execution_id> [--send-if-unknown]
+
+It runs as ``agentpay_app`` with the execution worker's ``AGENTPAY_SIMULATOR_BASE_URL``,
+``AGENTPAY_SIMULATOR_SERVICE_TOKEN`` and ``AGENTPAY_SIMULATOR_TIMEOUT_SECONDS`` (the credential
+pepper is not needed). It first reads the simulator's record of the execution: ``SUCCEEDED``
+commits the hold, ``DECLINED`` fails the purchase ``MERCHANT_DECLINED`` and releases it. No
+record, or a record with no outcome, is refused unless ``--send-if-unknown``, which sends the
+execution once more with the same ID and binding (the simulator dedupes it) and resolves from a
+definitive answer; that may complete a purchase long after its claim (DM-26). Writes
+``execution.reconciliation_resolved`` to the tenant's audit as ``operator`` and an
+``execution.succeeded``/``.failed`` outbox event with ``settled_by: operator``, with the change.
+Prints ``resolved: <status> execution <id>`` or ``unchanged: ...`` (exit 0) or
+``refused: <reason>; nothing was changed`` (exit 1).
+
 Exit status: 0 on success, including a re-run that changed nothing; 1 on any failure,
 including a failed record write, after which nothing was committed; 2 on a usage error.
-Output names principals, memberships and tenants by ID and prints the correlation ID; it never
-prints an issuer, subject, password, pepper or other setting value.
+Output names principals, memberships, tenants and executions by ID and prints the correlation
+ID; it never prints an issuer, subject, password, pepper, token or other setting value.
 """
 
 from __future__ import annotations
@@ -39,8 +56,10 @@ from prometheus_client import CollectorRegistry
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
-from agentpay.application.errors import AdminCommandRefusedError
+from agentpay.application.dispatch_executions import DispatchDatabaseError
+from agentpay.application.errors import AdminCommandRefusedError, InvariantViolationError
 from agentpay.application.grant_role import GrantRole
+from agentpay.application.resolve_execution import ResolutionOutcome, ResolveExecution
 from agentpay.application.set_platform_admin import SetPlatformAdmin
 from agentpay.audit.records import SecurityEventReason
 from agentpay.identity.human_tokens import InvalidHumanIdentifierError
@@ -51,9 +70,14 @@ from agentpay.infrastructure.credential_keyring import (
     credential_keyring_from_settings,
 )
 from agentpay.infrastructure.db.engine import create_app_engine
+from agentpay.infrastructure.db.execution_dispatch import SqlExecutionDispatchStore
 from agentpay.infrastructure.db.unit_of_work import sql_unit_of_work_factory
 from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.infrastructure.settings import MissingDatabaseCredentialError, Settings
+from agentpay.infrastructure.simulator_client import (
+    SimulatorConfigurationError,
+    simulator_client_from_settings,
+)
 from agentpay.observability.correlation import new_correlation_id
 from agentpay.observability.logging import JsonFormatter
 from agentpay.observability.metrics import SecurityEventMetrics
@@ -61,6 +85,7 @@ from agentpay.observability.metrics import SecurityEventMetrics
 PROGRAM = "agentpay_admin"
 EXIT_OK = 0
 EXIT_FAILED = 1
+RESOLVE_EXECUTION = "resolve-execution"
 
 logger = logging.getLogger(PROGRAM)
 
@@ -70,6 +95,13 @@ def _tenant_id(text: str) -> uuid.UUID:
         return uuid.UUID(text)
     except ValueError:
         raise argparse.ArgumentTypeError("--tenant must be a tenant ID (a UUID)") from None
+
+
+def _execution_id(text: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError("execution_id must be a UUID") from None
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -84,6 +116,18 @@ def _parser() -> argparse.ArgumentParser:
     admin.add_argument("--issuer", required=True, help="the human's JWT iss")
     admin.add_argument("--subject", required=True, help="the human's JWT sub")
     admin.add_argument("--revoke", action="store_true", help="clear the flag instead of setting it")
+    # No abbreviations: --send-if-unknown may complete a purchase, so it is typed in full.
+    resolve = commands.add_parser(
+        RESOLVE_EXECUTION,
+        help="settle a RECONCILIATION_REQUIRED execution from the simulator's record",
+        allow_abbrev=False,
+    )
+    resolve.add_argument("execution_id", type=_execution_id, help="execution ID")
+    resolve.add_argument(
+        "--send-if-unknown",
+        action="store_true",
+        help="with no outcome on record, send the execution once more (same ID and binding)",
+    )
     return parser
 
 
@@ -160,6 +204,100 @@ def execute(
         )
 
 
+def execute_resolution(
+    arguments: argparse.Namespace,
+    resolve: ResolveExecution,
+    correlation_id: str,
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    """Run ``resolve-execution`` and map its outcome to output and an exit status."""
+    execution_id = arguments.execution_id
+    try:
+        result = resolve(
+            execution_id,
+            send_if_unknown=arguments.send_if_unknown,
+            correlation_id=correlation_id,
+        )
+    except InvariantViolationError:
+        logger.error(
+            "admin_cli.resolution_invariant_violation",
+            extra={"correlation_id": correlation_id, "execution_id": str(execution_id)},
+        )
+        return _fail(
+            err,
+            f"refused: execution {execution_id}'s purchase or grant is not in the state an "
+            f"unresolved execution implies; nothing was changed. correlation_id={correlation_id}",
+        )
+    except DispatchDatabaseError as error:
+        logger.error(
+            "admin_cli.database_error",
+            extra={"correlation_id": correlation_id, "sqlstate": error.sqlstate},
+        )
+        return _fail(
+            err,
+            f"database error (SQLSTATE {error.sqlstate}); nothing was changed and the command "
+            f"can be re-run. correlation_id={correlation_id}",
+        )
+    except Exception as error:
+        logger.error(
+            "admin_cli.failed",
+            extra={"correlation_id": correlation_id, "error_type": type(error).__name__},
+        )
+        return _fail(
+            err,
+            f"failed ({type(error).__name__}); the command did not complete and can be "
+            f"re-run. correlation_id={correlation_id}",
+        )
+    if result.outcome is ResolutionOutcome.REFUSED:
+        return _fail(
+            err,
+            f"refused: {result.refusal}; nothing was changed (execution {execution_id}). "
+            f"correlation_id={correlation_id}",
+        )
+    status = "unknown" if result.status is None else result.status.value
+    if result.outcome is ResolutionOutcome.RESOLVED:
+        evidence = "unknown" if result.evidence is None else result.evidence.value
+        print(
+            f"resolved: {status} execution {execution_id} (evidence {evidence}); "
+            f"correlation_id={correlation_id}",
+            file=out,
+        )
+    else:
+        print(
+            f"unchanged: execution {execution_id} is already {status}; "
+            f"correlation_id={correlation_id}",
+            file=out,
+        )
+    return EXIT_OK
+
+
+def _run_resolution(
+    arguments: argparse.Namespace, settings: Settings, out: TextIO, err: TextIO
+) -> int:
+    # The worker's simulator settings, checked before the database is touched.
+    try:
+        simulator = simulator_client_from_settings(settings)
+    except SimulatorConfigurationError as error:
+        return _fail(err, f"refusing to start: {error}")
+    try:
+        engine = create_app_engine(settings)
+    except MissingDatabaseCredentialError as error:
+        simulator.close()
+        return _fail(err, f"refusing to start: {error}")
+    try:
+        resolve = ResolveExecution(
+            store=SqlExecutionDispatchStore(engine),
+            simulator=simulator,
+            clock=SystemClock(),
+            ids=UuidV7Generator(),
+        )
+        return execute_resolution(arguments, resolve, new_correlation_id(), out, err)
+    finally:
+        simulator.close()
+        engine.dispose()
+
+
 def _configure_logging(err: TextIO) -> None:
     # JSON with the project's scrubbing formatter, on stderr so stdout stays the result line.
     handler = logging.StreamHandler(err)
@@ -182,6 +320,8 @@ def main(
         # Name the settings only: pydantic's message would repeat the rejected values.
         names = sorted({str(detail["loc"][0]) for detail in error.errors() if detail["loc"]})
         return _fail(err, f"invalid AGENTPAY_ settings: {', '.join(names)}")
+    if arguments.command == RESOLVE_EXECUTION:
+        return _run_resolution(arguments, settings, out, err)
     # Same startup rule as the API (QA-M1-04-1, FAILURE_MATRIX F-30): a missing or weak
     # pepper stops the process before it touches the database, so an operator cannot seed a
     # deployment whose API would refuse to start. The keyring itself is not needed here.
