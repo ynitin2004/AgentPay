@@ -157,8 +157,10 @@ status and expiry, execution ID with status, final execution status with `attemp
 | 1 | A step failed: API error, unexpected state or decision, timeout |
 | 2 | Usage or configuration: bad arguments, missing setting or scope, `AGENTPAY_ENVIRONMENT=hosted` refused |
 
-(Today missing `SIMULATOR_ADMIN_TOKEN` and the hosted refusal return 1; argparse errors already
-return 2.)
+(Before M8-02b, missing `SIMULATOR_ADMIN_TOKEN` and the hosted refusal returned 1; since M8-02b
+they return 2, as do missing `AGENTPAY_HUMAN_JWT_*` settings in the harness and missing
+`AGENTPAY_API_BASE_URL`/`AGENTPAY_AGENT_CREDENTIAL` in `python -m apps.agent_demo`. A rejected
+credential (`401` at self-check) is also 2.)
 
 ## 4. Optional LLM extraction (M8-03)
 

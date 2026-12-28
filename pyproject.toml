@@ -170,13 +170,23 @@ forbidden_modules = ["agentpay.application", "agentpay.infrastructure", "agentpa
                      "pydantic_settings", "openai"]
 
 [[tool.importlinter.contracts]]
-# docs/ARCHITECTURE.md §20.1: nothing in the core or in a server imports the agent runtime.
-# apps.agent_demo joins forbidden_modules when M8-02b creates it (import-linter rejects a
-# forbidden agentpay/apps module that does not exist yet).
+# docs/ARCHITECTURE.md §20.1: nothing in the core or in a server imports the agent runtime or
+# the agent CLI.
 name = "Core and servers do not import the agent runtime"
 type = "forbidden"
 source_modules = ["agentpay.domain", "agentpay.identity", "agentpay.policy", "agentpay.spending",
                   "agentpay.approvals", "agentpay.authorization", "agentpay.execution",
                   "agentpay.audit", "agentpay.events", "agentpay.application",
                   "agentpay.infrastructure", "agentpay.observability", "apps.api", "apps.worker"]
-forbidden_modules = ["agentpay.agent_runtime"]
+forbidden_modules = ["agentpay.agent_runtime", "apps.agent_demo"]
+
+[[tool.importlinter.contracts]]
+# docs/ARCHITECTURE.md §20.1, ADR-183: the CLI composes the runtime; it never reaches the database
+# or another server's code. apps.webhook_receiver joins forbidden_modules when the task that
+# creates it lands (import-linter rejects a forbidden apps module that does not exist yet).
+name = "Agent demo is a client composition root"
+type = "forbidden"
+source_modules = ["apps.agent_demo"]
+forbidden_modules = ["agentpay.application", "agentpay.infrastructure", "apps.api", "apps.worker",
+                     "apps.merchant_simulator", "sqlalchemy", "psycopg", "redis",
+                     "confluent_kafka", "openai"]
