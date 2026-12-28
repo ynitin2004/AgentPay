@@ -16,7 +16,8 @@ Rules (ADR-164):
   the database role can connect. Exit 2: configuration; exit 3: database.
 - Every request whose ``Host`` header is not in ``DEV_TOKEN_SERVICE_ALLOWED_HOSTS`` gets ``403``
   before anything else (a DNS-rebinding page would otherwise be same-origin with the service).
-  No CORS headers are ever sent.
+  No CORS headers are ever sent. A request with more than one ``Host`` header is ``400``
+  (``duplicate_host``, RFC 9112 §3.2) ahead of that check; a request with none is ``403``.
 - ``POST /tokens`` needs ``Content-Type: application/json`` exactly (``415`` otherwise) and a body
   of at most 1 KiB that is exactly ``{"subject": <1-255 characters, no control characters>}``
   (``422`` otherwise). A subject without a ``human_principals`` row for the issuer is ``404`` and
@@ -372,6 +373,13 @@ def make_handler(service: Service) -> type[BaseHTTPRequestHandler]:
             return host in service.config.allowed_hosts
 
         def _dispatch(self, method: str) -> tuple[HTTPStatus, str, bytes]:
+            # RFC 9112 §3.2: more than one Host is malformed. Refuse it before the allow-list,
+            # which reads only the first copy, so a proxy reading another copy cannot be steered.
+            if len(self.headers.get_all("Host") or []) > 1:
+                self.close_connection = True
+                return _problem(
+                    HTTPStatus.BAD_REQUEST, "duplicate_host", "Exactly one Host header is allowed."
+                )
             if not self._host_allowed():
                 self.close_connection = True
                 return _problem(HTTPStatus.FORBIDDEN, "host_not_allowed", "Host is not allowed.")

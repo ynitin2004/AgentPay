@@ -632,7 +632,6 @@ the defect is fixed, so the marker must then be removed. Current list:
 | Test | Defect |
 | --- | --- |
 | `tests/integration/test_security_events_qa.py::test_a_value_the_database_refuses_is_refused_by_the_record_first` (4) | QA-M1-18-1 (Low): `SecurityEventRecord` accepts NUL in `human_issuer` / `human_subject` and lone surrogates in `human_subject` / `request_path`; psycopg refuses NUL (`DataError`) and cannot encode a surrogate (`UnicodeEncodeError`), so the insert fails instead of the record |
-| `tests/security/test_dev_token_service_qa.py::test_a_duplicated_host_header_with_a_foreign_value_is_not_served` (1) | QA-M7-06-1 (Low): the dev token service reads only the first `Host` header; a request with `Host: 127.0.0.1:8095` followed by `Host: evil.example` is served (200). Browsers never send two `Host` headers, so a DNS-rebinding page cannot use it; RFC 9112 §3.2 says answer 400 |
 | `tests/security/test_log_scrubbing_m6_qa.py::test_partly_encoded_nested_query_secrets_are_scrubbed` (3) | QA-M6-13-1 (Low): a nested query that is only partly percent-encoded (`?next=/cb%3Ftoken=S`, `?next=/cb?token%3DS`, `?next=/cb%26token=S`) is read neither by rule 5e (needs a literal `?&;#` and `=`) nor by the M6-13 encoded pass (needs both encoded), so the token is logged. Not a regression: the same text leaked before M6-13 |
 
 The four M1-21 scrubbing rows (7 parametrised cases) were fixed by M6-13 (log scrubbing
@@ -642,6 +641,12 @@ polish) and their markers removed; the developer's regression cases are in
 (2026-12-17, `8cfdd55`): `uv run pytest tests/unit tests/security -q -p no:cacheprovider -rx`
 → 3022 passed, 7 xfailed (exactly the four M1-21 tests, since fixed by M6-13), 50.5 s; QA-M1-18-1's four
 are in `tests/integration` and were reported xfailed by the per-file Docker run.
+
+QA-M7-06-1 (a request with two `Host` headers was served by the dev token service) is fixed:
+more than one `Host` is now `400 duplicate_host` before the allow-list, and its marker was
+removed; the developer's regression case is
+`tests/unit/test_dev_token_service.py::test_more_than_one_host_header_is_400_before_anything_else`
+(3). A request with no `Host` stays `403 host_not_allowed`.
 
 Fixed and now asserted normally:
 
@@ -802,8 +807,8 @@ Fixed and now asserted normally:
   exactly the ADR-164 (4) claims, ES256, no `jku`/`jwk`/`x5u`/`x5c`/`crit`, `exp - iat = 900`,
   unique `jti`, and is never logged; bodies that try to choose a claim or duplicate `subject`
   are `422`; near-miss subjects are `404`; `/people` returns display labels only; `docker
-  compose config` lists `dev-token-service` only with `--profile local`. One strict xfail,
-  QA-M7-06-1 (table above).
+  compose config` lists `dev-token-service` only with `--profile local`. Two `Host` headers in
+  either order are `400 duplicate_host` (QA-M7-06-1, fixed; strict xfail removed).
 - `tests/integration/test_identity_schema_qa.py::test_public_holds_no_privilege_on_any_table_or_column`
   now allows, besides `agentpay_app`'s UPDATE column ACLs, exactly the nine
   `agentpay_token_service=r/agentpay_migrator` column entries (ADR-166) and nothing else; the
