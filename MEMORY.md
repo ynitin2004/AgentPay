@@ -67,8 +67,8 @@ Date every environment fact. Delete entries that stop being true; do not append 
 - Compose project `agentpay` (`compose.yaml` at the root); volumes `agentpay_postgres-data`, `agentpay_redpanda-data`.
 - Images: `postgres:16.14-alpine`, `redis:7.4.12-alpine`, `redpandadata/redpanda:v26.3.2`, API on `python:3.12.16-slim`.
 - Memory limits: postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (`--memory=1G --smp=1`), api 512 MiB,
-  worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB, outbox-publisher 256 MiB:
-  about 4.25 GiB in total (M6-15). One-shots `migrate` (256 MiB) and `redpanda-config` (128 MiB,
+  worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB, outbox-publisher 256 MiB,
+  webhook-sender 256 MiB (M8-06c, `python -m apps.worker webhooks`): about 4.5 GiB in total. One-shots `migrate` (256 MiB) and `redpanda-config` (128 MiB,
   sets `auto_create_topics_enabled=false`) exit first. Profile `observability` adds 768 MiB (5 GiB).
 - Host ports, all on 127.0.0.1: **API 8080**, Postgres 5432, **Redis 6380**, Redpanda 9092,
   **merchant simulator 8090** (`SIMULATOR_PUBLISHED_PORT` overrides).
