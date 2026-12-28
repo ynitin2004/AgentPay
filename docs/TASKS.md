@@ -255,7 +255,7 @@ ADR-144 and ADR-145 as drafted (a change touches M6-00b or M6-06 only).
 | [x] M6-08 | QA | Failure-injection suite: every row of FAILURE_MATRIX §9 and F-02–F-05, F-15, F-19, F-23, F-24 not already covered by a developer test, over real Redpanda, Redis and PostgreSQL; mutation checks on the publisher's `published_at IS NULL` filter, the inbox `ON CONFLICT`, the consumer's offset-after-commit order and the resolution fence | Each row of `docs/FAILURE_MATRIX.md` has a passing test; each mutation makes at least one test fail |
 | [x] M6-09 | QA | Recovery drill (F-116): kill API, publisher, execution worker, Redpanda and Redis mid-load, restart, run `scripts/reconcile.py` | Zero unreconciled rows (exit 0), drill log in `docs/reports/M6.md` |
 | [x] M6-10 | DEP | Benchmarks: hot path, reservation at several concurrency levels, duplicate storm, grant contention, outbox drain (rate limiter backend recorded) | `docs/BENCHMARK.md` with raw output |
-| [ ] M6-11 | CO + USER | Milestone report; gate G4; tag `v0.1.0` | User approves the tag |
+| [x] M6-11 | CO + USER | Milestone report; gate G4; tag `v0.1.0` | User approves the tag |
 
 ---
 
@@ -265,6 +265,7 @@ ADR-144 and ADR-145 as drafted (a change touches M6-00b or M6-06 only).
 
 | ID | Role | Task | Check |
 | --- | --- | --- | --- |
+| [ ] M7-00 | DES + ARC + DEV + QA | `GET /v1/audit-events` (tenant-scoped, cursor-paged, filters by resource and time; user decision 2026-12-24) | Contract in `API_SPEC.md`; cross-tenant read refused; no secret in any row returned |
 | [ ] M7-01 | CO | Re-audit skills and MCP servers; authorize Supabase if the user wants hosted auth now | `SKILLS_MCP_AUDIT.md` updated |
 | [ ] M7-02 | DES | Console flows and screens: queue, purchase detail with evidence, policy history, agent status, audit timeline | Uses existing endpoints only |
 | [ ] M7-03 | DEV | Next.js app in `apps/web`, human sign-in, typed API client generated from OpenAPI | Builds; lint and types clean |
