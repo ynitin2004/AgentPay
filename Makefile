@@ -120,11 +120,16 @@ bench:
 bench-m6:
 	uv run python scripts/bench_m6.py
 
-# One synthetic purchase end to end against the running stack (`make up` first): create,
-# approve, issue a grant, execute, poll until SUCCEEDED, then check the simulator's record shows
-# exactly one effect. Recreates the API with human tokens switched on (infra/compose.demo.yaml),
-# migrates, and creates a new synthetic tenant on every run. Secrets are never printed.
+# One synthetic purchase end to end against the running stack (`make up` first), no LLM key. The
+# harness (scripts/demo.py) seeds a tenant, approves as the seeded operator and checks the
+# simulator's record shows exactly one effect; every agent step (create, wait, grant, execute,
+# poll) runs in agentpay.agent_runtime with the agent credential only (ADR-174, ADR-183).
+# Recreates the API with human tokens switched on (infra/compose.demo.yaml), migrates, and
+# creates a new synthetic tenant on every run. Secrets are never printed. Exit 0 / 1 step failed /
+# 2 configuration. To approve by hand in the console instead:
+#   make demo DEMO_ARGS="--approval console --approval-timeout 600"
 DEMO_COMPOSE = docker compose -f compose.yaml -f infra/compose.demo.yaml
+DEMO_ARGS ?=
 demo: export AGENTPAY_HUMAN_JWT_ISSUER = agentpay-local-dev
 demo: export AGENTPAY_HUMAN_JWT_AUDIENCE = agentpay-api
 
@@ -132,7 +137,7 @@ demo:
 	uv run python -c "import pathlib; pathlib.Path('.local/demo-jwt/private.pem').exists() or exit(1)" || uv run python scripts/dev_jwt.py generate-keys --dir .local/demo-jwt
 	$(DEMO_COMPOSE) up -d --wait api
 	uv run alembic upgrade head
-	uv run python scripts/demo.py --api http://127.0.0.1:8080 --simulator http://127.0.0.1:8090 --private-key .local/demo-jwt/private.pem
+	uv run python scripts/demo.py --api http://127.0.0.1:8080 --simulator http://127.0.0.1:8090 --private-key .local/demo-jwt/private.pem $(DEMO_ARGS)
 
 # Approval console (apps/web, M7). npm, not pnpm. Each recipe line also works without make:
 # run it from the repository root. web-e2e builds the app and serves it on 127.0.0.1:3100.
