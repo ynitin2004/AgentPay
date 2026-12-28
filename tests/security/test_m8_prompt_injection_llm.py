@@ -49,7 +49,6 @@ from agentpay.agent_runtime.llm_provider import (  # noqa: E402
     ProviderFailure,
     load_llm_config,
 )
-from agentpay.domain.credential_marker import SECRET_PREFIXES  # noqa: E402
 from agentpay.domain.secret import Secret  # noqa: E402
 
 LLM_KEY = "sk-qa-" + "L" * 40
@@ -279,15 +278,6 @@ def test_model_output_carrying_a_secret_is_discarded_whole(
     assert len(llm.fake.requests) == 2  # one retry, then fallback (§4.7)
 
 
-@pytest.mark.xfail(
-    "whsec_" not in SECRET_PREFIXES,
-    reason=(
-        "P17: model output is judged by the tool parser, which refuses whsec_ only once it "
-        "joins domain.credential_marker.SECRET_PREFIXES (M8-06a, not merged); user text is "
-        "already refused (test_secret_shaped_user_text_never_reaches_the_provider)"
-    ),
-    strict=True,
-)
 @pytest.mark.parametrize("member", ["purpose", "description"])
 def test_model_output_carrying_a_webhook_secret_is_discarded_whole(llm: Llm, member: str) -> None:
     llm.fake.replies.extend([completion(draft(**{member: "webhook whsec_abcdef"}))] * 2)

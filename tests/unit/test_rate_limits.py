@@ -632,9 +632,61 @@ def test_waiting_for_a_worker_counts_against_the_whole_call_bound() -> None:
     assert all(elapsed < TIMEOUT + MARGIN for _, elapsed in results)
 
 
+class WaveRedis:
+    """Counts per key as Redis does, but holds each transaction until ``wave`` of them are
+    inside ``execute`` at once: every wave of INCRs is provably in flight together, with no
+    sleep standing in for latency."""
+
+    def __init__(self, wave: int) -> None:
+        self.counts: dict[str, int] = {}
+        self.waves = 0
+        self._lock = threading.Lock()
+        # A wave that never fills is a hang: break the barrier and fail loudly instead.
+        self._wave = threading.Barrier(wave, action=self._wave_full, timeout=30)
+
+    def _wave_full(self) -> None:
+        self.waves += 1
+
+    def pipeline(self, transaction: bool = True) -> WavePipeline:
+        return WavePipeline(self)
+
+
+class WavePipeline:
+    def __init__(self, client: WaveRedis) -> None:
+        self._client = client
+        self._key = ""
+
+    def incr(self, key: str) -> None:
+        self._key = key
+
+    def expire(self, key: str, seconds: int, nx: bool = False) -> None:
+        return None
+
+    def execute(self) -> list[Any]:
+        self._client._wave.wait()
+        with self._client._lock:
+            count = self._client.counts.get(self._key, 0) + 1
+            self._client.counts[self._key] = count
+        return [count, True]
+
+
+ANSWERED_IN_TIME = 3600.0
+"""A call bound no answer here reaches. With the monotonic clock frozen, the only way a call
+can be unavailable is Redis not answering at all, never the machine being slow to schedule a
+thread (which made this test fail open on a loaded runner)."""
+
+
 def test_one_agent_cannot_exceed_its_limit_by_sending_concurrently() -> None:
+    calls = 200
+    client = WaveRedis(API_THREADPOOL_SIZE)
     measured, registry = metrics()
-    limiter = RateLimiter(RedisWindowCounter(HealthyRedis(0.002), TIMEOUT), measured)  # type: ignore[arg-type]
+    counter = RedisWindowCounter(
+        client,  # type: ignore[arg-type]
+        ANSWERED_IN_TIME,
+        Clock(T0),
+        monotonic=lambda: 0.0,
+    )
+    limiter = RateLimiter(counter, measured)
 
     def create() -> int:
         try:
@@ -643,7 +695,10 @@ def test_one_agent_cannot_exceed_its_limit_by_sending_concurrently() -> None:
             return error.problem.status
         return 201
 
-    statuses = _concurrently(200, API_THREADPOOL_SIZE, create)
+    statuses = _concurrently(calls, API_THREADPOOL_SIZE, create)
+    # Every call reached Redis in a full wave of API_THREADPOOL_SIZE concurrent INCRs.
+    assert client.waves == calls // API_THREADPOOL_SIZE
+    assert sum(client.counts.values()) == calls
     assert statuses.count(201) == LIMITS[RateLimitClass.PURCHASE_CREATE]
     assert statuses.count(429) == 200 - LIMITS[RateLimitClass.PURCHASE_CREATE]
     assert unavailable(registry, "purchase_create", "allowed") == 0.0
