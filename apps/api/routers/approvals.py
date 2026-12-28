@@ -25,6 +25,12 @@ from agentpay.application.context import ApproverContext
 from agentpay.application.list_purchase_requests import MAX_PAGE_SIZE, MIN_PAGE_SIZE
 from agentpay.application.record_rejection import canonical_uuid
 from agentpay.domain.problem_details import PROBLEM_MEDIA_TYPE, ProblemCode
+from apps.api.openapi_docs import (
+    cursor_parameter,
+    limit_parameter,
+    openapi_input,
+    uuid_query_parameter,
+)
 from apps.api.pagination import InvalidCursorError, decode_queue_cursor, encode_queue_cursor
 from apps.api.purchase_schemas import PurchaseRequestListResponse, PurchaseRequestResponse
 from apps.api.request_input import (
@@ -41,6 +47,13 @@ from apps.api.services import PurchaseServices
 _PROBLEM: dict[str, Any] = {"content": {PROBLEM_MEDIA_TYPE: {}}}
 _QUERY = frozenset({"agent_id", "limit", "cursor"})
 _DEFAULT_LIMIT = 50
+_QUERY_DOCS = openapi_input(
+    parameters=[
+        uuid_query_parameter("agent_id", "Only this agent's requests (lowercase hyphenated)."),
+        limit_parameter(minimum=MIN_PAGE_SIZE, maximum=MAX_PAGE_SIZE, default=_DEFAULT_LIMIT),
+        cursor_parameter(),
+    ]
+)
 
 
 def _queue_query(given: AdminRequest[ApproverContext]) -> tuple[uuid.UUID | None, int]:
@@ -109,6 +122,7 @@ def approvals_router(
             422: {"description": "Invalid or forbidden query parameter", **_PROBLEM},
             503: {"description": "Authentication cannot complete", **_PROBLEM},
         },
+        openapi_extra=_QUERY_DOCS,
     )
     def list_approval_queue(
         given: Annotated[AdminRequest[ApproverContext], Depends(queue_input)],
