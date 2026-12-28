@@ -50,7 +50,7 @@ from agentpay.infrastructure.credential_keyring import LOCAL_ONLY_PEPPER, Pepper
 from agentpay.infrastructure.ids import UuidV7Generator
 from agentpay.infrastructure.jwt_verifier import Es256TokenVerifier, UnconfiguredTokenVerifier
 from agentpay.infrastructure.readiness import ReadinessCheck
-from agentpay.infrastructure.settings import Settings
+from agentpay.infrastructure.settings import LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY, Settings
 from agentpay.observability.metrics import (
     AUTHENTICATION_UNAVAILABLE_METRIC,
     REJECTION_RECORD_FAILURES_METRIC,
@@ -597,6 +597,9 @@ def running_api(tmp_path: Path) -> Iterator[tuple[str, Callable[[], str]]]:
                     # M5 (ADR-124): the API also refuses to start without a grant hash key.
                     "AGENTPAY_GRANT_HASH_KEY": "agentpay-local-only",
                     "AGENTPAY_GRANT_HASH_KEY_ID": "local",
+                    # M8 (ADR-179): the API also refuses to start without the webhook key.
+                    "AGENTPAY_WEBHOOK_ENCRYPTION_KEY": LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY,
+                    "AGENTPAY_WEBHOOK_ENCRYPTION_KEY_ID": "local",
                     "AGENTPAY_API_PORT": str(port),
                     "AGENTPAY_POSTGRES_PORT": str(closed_db_port),
                 }
