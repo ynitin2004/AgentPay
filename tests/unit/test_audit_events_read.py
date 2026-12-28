@@ -474,6 +474,9 @@ def _code(response: Any) -> str:
         "occurred_from=2026-12-18T10:00:00%2B24:00",
         "occurred_from=2026-12-18 10:00:00Z",
         "occurred_before=yesterday",
+        # The offset moves the instant outside years 1-9999 (QA-M7-00c-1).
+        "occurred_from=9999-12-31T23:59:59-01:00",
+        "occurred_before=0001-01-01T00:00:00%2B01:00",
         "occurred_from=2026-12-18T10:00:00Z&occurred_before=2026-12-18T10:00:00Z",
         "occurred_from=2026-12-18T10:00:01Z&occurred_before=2026-12-18T10:00:00Z",
         "occurred_from=2026-12-18T15:30:00%2B05:30&occurred_before=2026-12-18T10:00:00Z",

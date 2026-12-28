@@ -117,7 +117,11 @@ def _timestamp(raw: str) -> datetime | None:
         return None
     if parsed.utcoffset() is None:  # pragma: no cover - the pattern requires an offset
         return None
-    return parsed.astimezone(UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except OverflowError:
+        # The offset moves the instant outside years 1-9999 (QA-M7-00c-1).
+        return None
 
 
 def _audit_query(given: AdminRequest[AuditReaderContext]) -> tuple[AuditEventFilters, int]:
