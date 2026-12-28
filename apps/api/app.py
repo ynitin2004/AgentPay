@@ -28,6 +28,7 @@ from agentpay.application.get_execution import GetExecution
 from agentpay.application.get_purchase_request import GetPurchaseRequest
 from agentpay.application.issue_grant import IssueGrant
 from agentpay.application.list_agents import ListAgents
+from agentpay.application.list_allowed_merchants import ListAllowedMerchants
 from agentpay.application.list_approval_queue import ListApprovalQueue
 from agentpay.application.list_audit_events import ListAuditEvents
 from agentpay.application.list_policy_versions import ListPolicyVersions
@@ -189,6 +190,7 @@ def policy_services(
         create_policy_version=CreatePolicyVersion(uow_factory, clock, ids),
         get_current_policy=GetCurrentPolicy(uow_factory, clock),
         list_policy_versions=ListPolicyVersions(uow_factory, clock),
+        list_allowed_merchants=ListAllowedMerchants(uow_factory, clock),
         record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
     )
 
@@ -309,7 +311,8 @@ def create_app(
 
     ``agent_auth`` is what every endpoint authenticates with; without it they answer
     ``503 authentication_unavailable`` (fail closed). The human-only endpoints also need
-    ``identity_admin`` (tenants and agents) or ``policies`` (policy endpoints), and the
+    ``identity_admin`` (tenants and agents) or ``policies`` (policy endpoints and the agent's own
+    allow-list, ``GET /v1/agents/me/allowed-merchants``), and the
     purchase-request endpoint ``purchases``, the grant and execution endpoints ``grants``, and
     the audit-history endpoint ``audits``; each fails closed the same way without it.
     ``GET /v1/humans/me`` needs only ``agent_auth``. The process entrypoint always supplies all
@@ -345,9 +348,17 @@ def create_app(
         app.include_router(metrics_router(lambda: render_metrics(registry)))
     human_access = HumanAccess(agent_auth if identity_admin is not None else None)
     app.include_router(tenants_router(human_access.platform_admin, identity_admin))
+    # ADR-173, OQ-M8-2: the agent's own allow-list needs purchase:create and the policy reads.
+    allow_list_agent = AgentAuthentication(agent_auth if policies is not None else None).context(
+        Scope.PURCHASE_CREATE
+    )
     app.include_router(
         agents_router(
-            AgentAuthentication(agent_auth).principal, human_access.tenant_admin, identity_admin
+            AgentAuthentication(agent_auth).principal,
+            human_access.tenant_admin,
+            identity_admin,
+            allow_list_agent,
+            policies,
         )
     )
     policy_access = HumanAccess(agent_auth if policies is not None else None)

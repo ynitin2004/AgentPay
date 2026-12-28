@@ -41,6 +41,7 @@ from agentpay.application.purchase_views import (
 from agentpay.application.repositories import (
     AgentRow,
     AgentWithCredential,
+    AllowListSourceRow,
     ApprovalRow,
     AuditEventRow,
     BudgetBucketRow,
@@ -711,6 +712,16 @@ _pv = policy_versions.c
 _pl = policy_limits.c
 
 
+def _is_current_version() -> sa.ColumnElement[bool]:
+    """The one definition of "current version" (DATA_MODEL §16.8): the version
+    ``spending_policies.current_version`` points at, within the policy's tenant."""
+    return sa.and_(
+        _pv.tenant_id == _sp.tenant_id,
+        _pv.policy_id == _sp.id,
+        _pv.version == _sp.current_version,
+    )
+
+
 class SqlSpendingPolicyRepository:
     """Implements ``agentpay.application.repositories.SpendingPolicyRepository``. The
     application role may update only ``current_version`` and ``updated_at`` (DATA_MODEL §16.4).
@@ -822,20 +833,35 @@ class SqlPolicyVersionRepository:
     def current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> PolicyVersionRow | None:
         statement = (
             sa.select(policy_versions)
-            .select_from(
-                policy_versions.join(
-                    spending_policies,
-                    sa.and_(
-                        _sp.id == _pv.policy_id,
-                        _sp.current_version == _pv.version,
-                        _sp.tenant_id == _pv.tenant_id,
-                    ),
-                )
-            )
+            .select_from(policy_versions.join(spending_policies, _is_current_version()))
             .where(_sp.tenant_id == tenant_id, _sp.agent_id == agent_id)
         )
         rows = self._with_limits(tenant_id, self._connection.execute(statement).mappings().all())
         return rows[0] if rows else None
+
+    def current_allow_list(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID
+    ) -> AllowListSourceRow | None:
+        # DATA_MODEL §22.1: one statement, no lock, only the three columns the rule needs.
+        statement = (
+            sa.select(_a.status, _pv.allowed_merchants, _pv.valid_until)
+            .select_from(
+                agents.outerjoin(
+                    spending_policies,
+                    sa.and_(_sp.tenant_id == _a.tenant_id, _sp.agent_id == _a.id),
+                ).outerjoin(policy_versions, _is_current_version())
+            )
+            .where(_a.tenant_id == tenant_id, _a.id == agent_id)
+        )
+        row = self._connection.execute(statement).mappings().one_or_none()
+        if row is None:
+            return None
+        allowed = row["allowed_merchants"]
+        return AllowListSourceRow(
+            agent_status=AgentStatus(row["status"]),
+            allowed_merchants=None if allowed is None else tuple(allowed),
+            valid_until=row["valid_until"],
+        )
 
     def list_versions(
         self,

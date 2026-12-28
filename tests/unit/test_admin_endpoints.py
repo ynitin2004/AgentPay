@@ -1044,6 +1044,8 @@ def test_the_route_inventory_matches_api_spec_section_10() -> None:
         # M7-00b (API_SPEC §19.6).
         ("GET", "/v1/audit-events"),
         ("GET", "/v1/humans/me"),
+        # M8-02c (API_SPEC §20.4).
+        ("GET", "/v1/agents/me/allowed-merchants"),
     }
 
 
