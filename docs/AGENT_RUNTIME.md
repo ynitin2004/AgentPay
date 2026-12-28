@@ -156,6 +156,7 @@ status and expiry, execution ID with status, final execution status with `attemp
 | 0 | Purchase `SUCCEEDED` with exactly one simulator effect |
 | 1 | A step failed: API error, unexpected state or decision, timeout |
 | 2 | Usage or configuration: bad arguments, missing setting or scope, `AGENTPAY_ENVIRONMENT=hosted` refused |
+| 3 | LLM mode only (§4.5, §4.7): a field or the confirmation is missing or declined, no terminal and no `--yes`, or extraction unavailable without a terminal; nothing was created |
 
 (Before M8-02b, missing `SIMULATOR_ADMIN_TOKEN` and the hosted refusal returned 1; since M8-02b
 they return 2, as do missing `AGENTPAY_HUMAN_JWT_*` settings in the harness and missing
@@ -265,6 +266,10 @@ keeps `agent_runtime` out of core modules (ARCHITECTURE §4 rule 5).
 | `AGENTPAY_LLM_TIMEOUT_SECONDS` | Provider adapter | Default 20, range 1–120 |
 | `AGENTPAY_LLM_MAX_OUTPUT_TOKENS` | Provider adapter | Default 300, range 64–1,000; always sent |
 | `AGENTPAY_LLM_MAX_CALLS` | Provider adapter | Hard cap on provider calls per process run, default 4, range 1–10. Retries and clarification rounds count. When reached, extraction stops as "LLM extraction unavailable (call_budget)" and §4.7's fallback applies; no further call is made |
+
+The agent CLI and the `make demo-llm` harness read the `AGENTPAY_LLM_*` variables from the process
+environment first, then from the untracked `.env` (as the API's own settings do); nothing else is
+read from that file, and no value is printed (M8-03b).
 
 Names and defaults: OQ-M8-11 (accepted). `.env.example` lists them with empty values for the
 secret and the provider-specific ones.

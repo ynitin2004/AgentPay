@@ -1,19 +1,28 @@
 """Agent CLI settings from the environment (AGENT_RUNTIME §4.8; ADR-183).
 
-Read from the process environment only. The credential is wrapped in ``Secret`` as soon as it is
-read, and no error message carries its value: errors name the variable, never its content.
+The agent credential and API URL are read from the process environment only. The
+``AGENTPAY_LLM_*`` variables are read from the process environment and then from ``.env``
+(``read_llm_environment``), so a key kept in the untracked ``.env`` reaches ``make demo-llm``
+without being exported. The credential and the key are wrapped in ``Secret`` as soon as they are
+used, and no error message carries a value: errors name the variable, never its content.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Final
 from urllib.parse import urlsplit
 
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from agentpay.agent_runtime.llm_provider import ENV_API_KEY, LLM_ENVIRONMENT_VARIABLES
 from agentpay.domain.credential_marker import CREDENTIAL_PREFIX
 from agentpay.domain.secret import Secret
 
+DEFAULT_ENV_FILE: Final = Path(".env")
 CREDENTIAL_VARIABLE: Final = "AGENTPAY_AGENT_CREDENTIAL"
 API_BASE_URL_VARIABLE: Final = "AGENTPAY_API_BASE_URL"
 ENVIRONMENT_VARIABLE: Final = "AGENTPAY_ENVIRONMENT"
@@ -53,3 +62,34 @@ class AgentDemoSettings:
                 f"{CREDENTIAL_VARIABLE} is not an {CREDENTIAL_PREFIX} agent credential"
             )
         return cls(api_base_url=base_url, credential=Secret(raw))
+
+
+class _LlmVariables(BaseSettings):
+    """The ``AGENTPAY_LLM_*`` variables only. The process environment wins over ``.env``
+    (pydantic-settings precedence), as for the API's own settings."""
+
+    model_config = SettingsConfigDict(
+        env_file_encoding="utf-8", extra="ignore", case_sensitive=False
+    )
+
+    agentpay_llm_api_key: SecretStr = SecretStr("")
+    agentpay_llm_base_url: str = ""
+    agentpay_llm_model: str = ""
+    agentpay_llm_timeout_seconds: str = ""
+    agentpay_llm_max_output_tokens: str = ""
+    agentpay_llm_max_calls: str = ""
+
+
+def read_llm_environment(env_file: Path | None = DEFAULT_ENV_FILE) -> dict[str, str]:
+    """``AGENTPAY_LLM_*`` from the process environment, then from ``env_file`` (AGENT_RUNTIME
+    §4.8), for ``load_llm_config``. Nothing else is read from the file, and nothing is printed:
+    the key leaves here only inside the returned mapping, which ``load_llm_config`` wraps in
+    ``Secret`` at once."""
+    variables = _LlmVariables(_env_file=env_file)  # type: ignore[call-arg]
+    values = {
+        name: str(getattr(variables, name.lower()))
+        for name in LLM_ENVIRONMENT_VARIABLES
+        if name != ENV_API_KEY
+    }
+    values[ENV_API_KEY] = variables.agentpay_llm_api_key.get_secret_value()
+    return {name: value for name, value in values.items() if value}
