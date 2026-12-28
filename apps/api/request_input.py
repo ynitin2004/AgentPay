@@ -13,7 +13,8 @@ order of checks:
 2. ``400 idempotency_not_supported`` for any ``Idempotency-Key`` on a mutating endpoint;
 3. ``422 forbidden_field`` for a server-owned name in the body or the query string, recorded
    as ``request.rejected`` in the caller's tenant, or as a ``security_events`` row with reason
-   ``forbidden_field`` for a platform admin with no tenant (R18, ADR-073);
+   ``forbidden_field`` for a human with no tenant (a platform admin, or any seeded human on
+   ``GET /v1/humans/me``) (R18, ADR-073);
 4. ``422 validation_error`` for malformed JSON, a body that is not an object, a duplicate key,
    ``null`` (unless the endpoint allows it for that field), unknown query parameters, or a
    body on an endpoint that takes none.
@@ -42,6 +43,7 @@ from pydantic import BaseModel, ValidationError
 from agentpay.application.context import AgentContext, PlatformAdminContext, RequestOrigin
 from agentpay.application.create_purchase_request import check_idempotency_key
 from agentpay.application.errors import InvalidIdempotencyKeyError
+from agentpay.application.get_current_human import CurrentHumanContext
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.audit.actions import SERVER_OWNED_FIELDS
 from agentpay.audit.records import Actor
@@ -390,8 +392,9 @@ def _record_forbidden(
     tenant_id = caller.tenant_id
     if tenant_id is not None:
         record.forbidden_fields(tenant_id, caller.actor, fields, origin)
-    elif isinstance(caller, PlatformAdminContext):
-        # A platform admin with no membership has no tenant audit (ADR-073).
+    elif isinstance(caller, PlatformAdminContext | CurrentHumanContext):
+        # A human with no membership (a platform admin, or any seeded human on GET
+        # /v1/humans/me) has no tenant audit (ADR-073).
         record.forbidden_fields_without_tenant(caller.principal, origin)
     else:
-        raise RuntimeError("a caller with no tenant is a platform admin")
+        raise RuntimeError("a caller with no tenant is a human with a principal row")
