@@ -1105,15 +1105,27 @@ package. No new HTTP dependency is added for M8.
 | --- | --- | --- |
 | Hosted refusal, argument parsing, key generation | `scripts/demo.py` (harness) | — |
 | Seed tenant, operator, agent (four scopes), policy; reset simulator scenario | harness | platform admin / operator human token; simulator admin token |
-| Register a webhook endpoint at `http://webhook-receiver:8091/webhooks`, hand the `whsec_` secret to the receiver over its loopback admin route (OQ-M8-19) | harness | operator human token; receiver admin token |
+| Register a webhook endpoint at `http://webhook-receiver:8091/webhooks` for all ten §21.6.1 types, hand the `whsec_` secret to the receiver over its loopback admin route (OQ-M8-19), before the purchase | harness | operator human token (tenant admin); the receiver admin token stays inside the receiver container (below) |
 | Steps 1–8 of AGENT_RUNTIME §3.1 | `agent_runtime.runner` via `TrustedToolAdapter` | **agent credential only**, passed in memory |
-| Approval while `PENDING_APPROVAL` | harness `ApprovalWaiter`: approves with the operator token (default), or with `--approval console` prints the request ID and console URL and approves nothing | operator human token (never given to the runtime) |
-| Simulator effect check; receiver check (verified event types printed) | harness | simulator admin token; receiver admin token |
+| Approval while `PENDING_APPROVAL` | harness `ApprovalWaiter`: approves with the operator token (default; in LLM mode only after reading the request and finding `merchant_id`, `amount_minor`, `currency` equal to the confirmed draft, else it denies and the run exits 1), or with `--approval console` prints the request ID and console URL and approves nothing | operator human token (never given to the runtime) |
+| Simulator effect check; receiver check: poll until deliveries verified after the secret install include `purchase_request.created`, `grant.issued`, `execution.succeeded`, print them, exit 1 after `--webhook-timeout` (90 s) | harness | simulator admin token; receiver admin route as above |
 
 The runtime object is constructed with the agent credential and an `ApprovalWaiter` callable; it
 never receives the human token, so it cannot approve even through a bug. `make demo-llm` runs the
 same harness with `--agent llm` (M8-03b): the runner takes its draft from `extraction` instead of
-the scripted constants, after the user's confirmation or `--yes`.
+the scripted constants, after the user's confirmation or `--yes`. `run_llm_agent` hands the
+harness a copy of the confirmed draft through `on_confirmed` (data out only), which the approver
+checks the stored request against.
+
+**Reaching the receiver's admin routes (M8-06f).** ADR-188 keeps `PUT /secrets` and
+`GET /deliveries` loopback-only, so the harness on the host cannot call them through a published
+port, and none is published. It runs `docker compose -f compose.yaml -f infra/compose.demo.yaml
+exec -T webhook-receiver python -I -c <client>`: a stdlib client (`RECEIVER_ADMIN_CLIENT` in
+`scripts/demo.py`) that runs inside the receiver container, connects to `127.0.0.1`, reads
+`WEBHOOK_RECEIVER_ADMIN_TOKEN` from the container's environment and takes the request on stdin.
+The secret is therefore never in an argument list (visible to `docker events`/`ps`), a host port
+or the host environment, and the loopback rule is unchanged. The receiver binds `0.0.0.0` inside
+its container only so the sender reaches `POST /webhooks` by service name.
 
 ### 20.3 Webhook pipeline
 

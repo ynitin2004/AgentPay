@@ -22,7 +22,7 @@ The run reports how many provider calls it made (§4.9); the caller prints it.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
 
@@ -226,10 +226,14 @@ def run_llm_agent(
     timings: RunnerTimings = DEFAULT_TIMINGS,
     client_factory: Callable[[str, Secret], AgentApiClient] = AgentApiClient,
     provider_factory: ProviderFactory = OpenAICompatibleProvider,
+    on_confirmed: Callable[[Mapping[str, object]], None] | None = None,
 ) -> LlmRunOutcome:
     """One LLM-mode purchase with the agent credential only. ``text`` ``None`` asks for it.
 
-    ``client_factory`` and ``provider_factory`` let a test supply mock transports."""
+    ``client_factory`` and ``provider_factory`` let a test supply mock transports.
+    ``on_confirmed`` receives a copy of the draft the person confirmed (or accepted with
+    ``--yes``) before anything is created, so a harness approver can check the request against
+    it (security review L4). Data flows out only; nothing of the caller's reaches the runner."""
     if not conversation.interactive and not conversation.assume_yes:
         return LlmRunOutcome(
             _stop(EXIT_NEEDS_INPUT, "confirmation", "no terminal", "pass --yes to skip it"), 0
@@ -269,5 +273,7 @@ def run_llm_agent(
                 provider.calls_made,
             )
         draft = {name: getattr(extracted, name) for name in CREATE_FIELDS}
+        if on_confirmed is not None:
+            on_confirmed(dict(draft))
         outcome = Runner(adapter, approval_waiter, emit=emit, timings=timings).run(draft)
         return LlmRunOutcome(outcome, provider.calls_made)
