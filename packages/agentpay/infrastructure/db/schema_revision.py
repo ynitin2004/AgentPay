@@ -20,6 +20,7 @@ KNOWN_SCHEMA_REVISIONS: tuple[str, ...] = (
     "3ce4f2d51d45",  # M5 grants, executions, execution idempotency, grt_ backstops (M5-03)
     "083e20abea67",  # M6 outbox, inbox, RECONCILIATION_REQUIRED exit (M6-02a)
     "7d3e5a91c2b4",  # M7 audit resource index, token-service column grants (M7-00a)
+    "054dda388d6a",  # M8 webhook endpoints and deliveries, whsec_ backstops (M8-06a)
 )
 """Every revision of the linear chain, base first."""
 

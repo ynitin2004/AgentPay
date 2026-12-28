@@ -1,5 +1,5 @@
 """SQLAlchemy Core tables for the M1 identity, M2 policy and purchase, M3 budget, M4
-approval, M5 grant and execution, and M6 outbox and inbox schemas.
+approval, M5 grant and execution, M6 outbox and inbox, and M8 webhook schemas.
 
 The Alembic revisions are the source of truth: ``18bb3aa4fb5a`` (DATA_MODEL §3),
 ``4f0ffc4a5b5a`` (which tightens six of its CHECKs under the same names), ``446d3cbf2d46``
@@ -15,7 +15,9 @@ principal on ``idempotency_records``) and the M5 revision ``3ce4f2d51d45`` (DATA
 target on ``purchase_requests``, the widened scopes and idempotency CHECKs, and the ``grt_``
 backstops under the existing constraint names) and the M6 revision ``083e20abea67``
 (DATA_MODEL §20.3: ``outbox_events``, ``consumer_inbox`` and
-``execution_attempts_reconciliation_idx``). These
+``execution_attempts_reconciliation_idx``) and the M8 revision ``054dda388d6a`` (DATA_MODEL
+§22.3: ``webhook_endpoints``, ``webhook_deliveries``, the ``whsec_`` backstops under the existing
+constraint names and the ``webhook_endpoint`` audit resource type). These
 definitions mirror them so repositories can build queries, and so repositories can map a
 violated constraint to a domain error by its name (DATA_MODEL §12, §16.14). Every constraint and
 index carries the migration's name. tests/integration/test_identity_schema.py builds a database
@@ -25,8 +27,10 @@ suite.
 Not represented here, because only the migration manages them: the terminal-state triggers
 ``agentpay.forbid_identity_reopen``, ``agentpay.forbid_reservation_reopen``,
 ``agentpay.forbid_purchase_request_reopen``, ``agentpay.forbid_grant_reopen``,
-``agentpay.forbid_execution_reopen`` and ``agentpay.forbid_outbox_rewrite``, and the application
-role's privileges (DATA_MODEL §3.8, §4, §16.4, §17.4, §18.4, §18.5, §19.4, §19.5, §20.10).
+``agentpay.forbid_execution_reopen``, ``agentpay.forbid_outbox_rewrite``,
+``agentpay.forbid_webhook_endpoint_reopen`` and ``agentpay.forbid_webhook_delivery_reopen``, and
+the application role's privileges (DATA_MODEL §3.8, §4, §16.4, §17.4, §18.4, §18.5, §19.4,
+§19.5, §20.10, §22.8).
 """
 
 from __future__ import annotations
@@ -45,11 +49,11 @@ metadata = sa.MetaData(schema=SCHEMA)
 _NAME_CHARS = r"name !~ '[[:cntrl:]]' AND name !~ '^\s|\s$' AND name IS NFC NORMALIZED"
 # ADR-069: never a presented agent credential, in any letter case (added by 4f0ffc4a5b5a).
 # ADR-089 (f4472ce48603): a stored name never holds a credential, in any letter case.
-# ADR-120 (3ce4f2d51d45): nor a grant token.
-_NAME_NO_CREDENTIAL = "name !~* 'agp_' AND name !~* 'grt_'"
+# ADR-120 (3ce4f2d51d45): nor a grant token. ADR-180 (054dda388d6a): nor a webhook secret.
+_NAME_NO_CREDENTIAL = "name !~* 'agp_' AND name !~* 'grt_' AND name !~* 'whsec_'"
 _CORRELATION_ID_FORMAT = (
     r"correlation_id ~ '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' AND correlation_id !~* 'agp_'"
-    " AND correlation_id !~* 'grt_'"
+    " AND correlation_id !~* 'grt_' AND correlation_id !~* 'whsec_'"
 )
 
 
@@ -281,11 +285,11 @@ audit_events = sa.Table(
     _check(r"action ~ '^[a-z][a-z_]*(\.[a-z][a-z_]*)+$'", "audit_events_action_format"),
     # policy_version and purchase_request added by f4472ce48603 (DATA_MODEL §16.4);
     # spending_reservation by f86fd9327d90 (ADR-096); authorization_grant and execution_attempt
-    # by 3ce4f2d51d45 (ADR-137).
+    # by 3ce4f2d51d45 (ADR-137); webhook_endpoint by 054dda388d6a (DATA_MODEL §22.11).
     _check(
         "resource_type IN ('tenant', 'agent', 'agent_credential', 'tenant_membership',"
         " 'policy_version', 'purchase_request', 'spending_reservation',"
-        " 'authorization_grant', 'execution_attempt')",
+        " 'authorization_grant', 'execution_attempt', 'webhook_endpoint')",
         "audit_events_resource_type_valid",
     ),
     _check(_CORRELATION_ID_FORMAT, "audit_events_correlation_id_format"),
@@ -360,9 +364,10 @@ security_events = sa.Table(
     _check("request_method ~ '^[A-Z]{1,16}$'", "security_events_method_format"),
     _check("char_length(request_path) <= 2048", "security_events_path_length"),
     # ADR-072 (5), revision 446d3cbf2d46: the backstop for normalise_request_path's redaction;
-    # grt_ from 3ce4f2d51d45 (ADR-120).
+    # grt_ from 3ce4f2d51d45 (ADR-120), whsec_ from 054dda388d6a (ADR-180).
     _check(
-        "request_path !~* 'agp_' AND request_path !~* 'grt_'", "security_events_path_no_credential"
+        "request_path !~* 'agp_' AND request_path !~* 'grt_' AND request_path !~* 'whsec_'",
+        "security_events_path_no_credential",
     ),
     _check(_CORRELATION_ID_FORMAT, "security_events_correlation_id_format"),
 )
@@ -401,10 +406,11 @@ def _merchant_list_check(column: str, *, at_least_one: bool) -> str:
 
 def _free_text_check(column: str) -> str:
     # ADR-089: LLM-supplied text never holds a credential, in any letter case; ADR-120
-    # (3ce4f2d51d45): nor a grant token.
+    # (3ce4f2d51d45): nor a grant token; ADR-180 (054dda388d6a): nor a webhook secret.
     return (
         rf"{column} !~ '[[:cntrl:]]' AND {column} !~ '^\s|\s$'"
         f" AND {column} IS NFC NORMALIZED AND {column} !~* 'agp_' AND {column} !~* 'grt_'"
+        f" AND {column} !~* 'whsec_'"
     )
 
 
@@ -918,10 +924,10 @@ idempotency_records = sa.Table(
         "operation IN (" + ", ".join(f"'{op}'" for op in IDEMPOTENCY_OPERATIONS) + ")",
         "idempotency_records_operation_valid",
     ),
-    # ADR-084, ADR-120.
+    # ADR-084, ADR-120, ADR-180.
     _check(
         "idempotency_key ~ '^[A-Za-z0-9._:-]{1,128}$' AND idempotency_key !~* 'agp_'"
-        " AND idempotency_key !~* 'grt_'",
+        " AND idempotency_key !~* 'grt_' AND idempotency_key !~* 'whsec_'",
         "idempotency_records_key_format",
     ),
     _check("octet_length(request_hash) = 32", "idempotency_records_request_hash_length"),
@@ -1390,11 +1396,12 @@ outbox_events = sa.Table(
         "outbox_events_trace_context_format",
     ),
     # OB-4 backstop: payload::text is the canonical jsonb text, so every key and string value
-    # is tested.
+    # is tested. whsec_ from 054dda388d6a (ADR-180).
     _check(
         "jsonb_typeof(payload) = 'object'"
         " AND octet_length(payload::text) <= 16384"
-        " AND payload::text !~* 'agp_' AND payload::text !~* 'grt_'",
+        " AND payload::text !~* 'agp_' AND payload::text !~* 'grt_'"
+        " AND payload::text !~* 'whsec_'",
         "outbox_events_payload_valid",
     ),
     _check("attempt_count >= 0", "outbox_events_attempt_count_nonnegative"),
@@ -1432,4 +1439,226 @@ consumer_inbox = sa.Table(
     _check("consumer_name ~ '^[a-z][a-z0-9-]{0,62}$'", "consumer_inbox_consumer_name_format"),
     _check(r"event_type ~ '^[a-z_]{1,64}\.[a-z_]{1,64}$'", "consumer_inbox_event_type_format"),
     _check("isfinite(processed_at)", "consumer_inbox_processed_finite"),
+)
+
+# ---- M8: signed webhooks (revision 054dda388d6a, DATA_MODEL §22.3) ----
+
+# API_SPEC §21.6.1: the outbox catalogue without policy.version_created (ADR-181 (6)).
+WEBHOOK_EVENT_TYPES = tuple(t for t in OUTBOX_EVENT_TYPES if t != "policy.version_created")
+WEBHOOK_ENDPOINT_STATUSES = ("ACTIVE", "DISABLED")
+WEBHOOK_DELIVERY_STATUSES = ("PENDING", "SUCCEEDED", "DEAD", "CANCELLED")
+# API_SPEC §21.4.3; secret_unavailable is the worker's (DATA_MODEL §22.3).
+WEBHOOK_FAILURES = (
+    "timeout",
+    "dns_failed",
+    "address_not_allowed",
+    "connection_failed",
+    "tls_failed",
+    "redirect_not_followed",
+    "non_2xx_response",
+    "secret_unavailable",
+)
+_WEBHOOK_EVENT_TYPE_LIST = ", ".join(f"'{t}'" for t in WEBHOOK_EVENT_TYPES)
+_KEY_ID_PATTERN = "'^[a-z0-9][a-z0-9-]{0,15}$'"
+
+# ADR-185. The current and previous secrets are columns; the ciphertext is nonce || AES-GCM
+# ciphertext || tag (ADR-179). forbid_webhook_endpoint_reopen keeps DISABLED final and the
+# identity columns fixed; the application may update only the secret, status and time
+# columns (§22.8).
+webhook_endpoints = sa.Table(
+    "webhook_endpoints",
+    metadata,
+    # UUIDv7; webhook_endpoint_id.
+    _uuid("id"),
+    _uuid("tenant_id"),
+    # Normalised (API_SPEC §21.9.2).
+    _text("url"),
+    # Sorted and unique (application).
+    sa.Column("event_types", postgresql.ARRAY(sa.Text()), nullable=False),
+    _text("status"),
+    # WH-1; meaningless once DISABLED.
+    sa.Column("slot", sa.SmallInteger(), nullable=False),
+    # Kept after disable.
+    _uuid("secret_id"),
+    _timestamp("secret_created_at"),
+    # NULL iff DISABLED.
+    sa.Column("secret_ciphertext", sa.LargeBinary(), nullable=True),
+    _text("secret_key_id", nullable=True),
+    _uuid("previous_secret_id", nullable=True),
+    sa.Column("previous_secret_ciphertext", sa.LargeBinary(), nullable=True),
+    _text("previous_secret_key_id", nullable=True),
+    _timestamp("previous_secret_expires_at", nullable=True),
+    _timestamp("created_at"),
+    _timestamp("updated_at"),
+    _timestamp("disabled_at", nullable=True),
+    sa.PrimaryKeyConstraint("id", name="webhook_endpoints_pkey"),
+    # The composite FK target of webhook_deliveries (WH-6).
+    sa.UniqueConstraint("tenant_id", "id", name="webhook_endpoints_tenant_id_key"),
+    sa.ForeignKeyConstraint(
+        ["tenant_id"], [tenants.c.id], name="webhook_endpoints_tenant_fkey", ondelete="RESTRICT"
+    ),
+    _check(
+        "status IN (" + ", ".join(f"'{s}'" for s in WEBHOOK_ENDPOINT_STATUSES) + ")",
+        "webhook_endpoints_status_valid",
+    ),
+    _check("slot BETWEEN 1 AND 10", "webhook_endpoints_slot_range"),
+    _check(
+        "char_length(url) BETWEEN 1 AND 2048"
+        " AND url ~ '^https?://[!-~]+$'"
+        " AND url !~ '#'"
+        " AND url !~* 'agp_' AND url !~* 'grt_' AND url !~* 'whsec_'",
+        "webhook_endpoints_url_valid",
+    ),
+    _check(
+        "cardinality(event_types) BETWEEN 1 AND 10"
+        " AND array_ndims(event_types) = 1"
+        " AND array_position(event_types, NULL) IS NULL"
+        f" AND event_types <@ ARRAY[{_WEBHOOK_EVENT_TYPE_LIST}]::text[]",
+        "webhook_endpoints_event_types_valid",
+    ),
+    _check("(status = 'DISABLED') = (disabled_at IS NOT NULL)", "webhook_endpoints_disabled_iff"),
+    _check(
+        "(status = 'ACTIVE') = (secret_ciphertext IS NOT NULL)"
+        " AND (secret_ciphertext IS NULL) = (secret_key_id IS NULL)",
+        "webhook_endpoints_secret_iff_active",
+    ),
+    _check(
+        "(previous_secret_id IS NULL) = (previous_secret_ciphertext IS NULL)"
+        " AND (previous_secret_id IS NULL) = (previous_secret_key_id IS NULL)"
+        " AND (previous_secret_id IS NULL) = (previous_secret_expires_at IS NULL)"
+        " AND (previous_secret_id IS NULL OR status = 'ACTIVE')",
+        "webhook_endpoints_previous_all_or_none",
+    ),
+    # NULL passes.
+    _check("previous_secret_id <> secret_id", "webhook_endpoints_previous_distinct"),
+    _check(
+        "octet_length(secret_ciphertext) BETWEEN 29 AND 512"
+        " AND octet_length(previous_secret_ciphertext) BETWEEN 29 AND 512",
+        "webhook_endpoints_ciphertext_size",
+    ),
+    # ADR-060 key-ID rule.
+    _check(
+        f"secret_key_id ~ {_KEY_ID_PATTERN} AND previous_secret_key_id ~ {_KEY_ID_PATTERN}",
+        "webhook_endpoints_key_id_format",
+    ),
+    _check(
+        "isfinite(created_at) AND isfinite(updated_at) AND isfinite(secret_created_at)"
+        " AND updated_at >= created_at AND secret_created_at >= created_at"
+        " AND (disabled_at IS NULL OR disabled_at >= created_at)"
+        " AND (previous_secret_expires_at IS NULL OR isfinite(previous_secret_expires_at))",
+        "webhook_endpoints_timestamps",
+    ),
+)
+# WH-1 and WH-2: partial, so a disabled endpoint frees its slot and its URL.
+sa.Index(
+    "webhook_endpoints_active_slot_key",
+    webhook_endpoints.c.tenant_id,
+    webhook_endpoints.c.slot,
+    unique=True,
+    postgresql_where=sa.text("status = 'ACTIVE'"),
+)
+sa.Index(
+    "webhook_endpoints_active_url_key",
+    webhook_endpoints.c.tenant_id,
+    webhook_endpoints.c.url,
+    unique=True,
+    postgresql_where=sa.text("status = 'ACTIVE'"),
+)
+# GET /v1/webhook-endpoints keyset (created_at DESC, id DESC).
+sa.Index(
+    "webhook_endpoints_tenant_created_idx",
+    webhook_endpoints.c.tenant_id,
+    webhook_endpoints.c.created_at.desc(),
+    webhook_endpoints.c.id.desc(),
+)
+
+# ADR-185. One row per (endpoint, event); the body is stored once so every attempt sends the
+# same bytes (API_SPEC §21.6.2). forbid_webhook_delivery_reopen keeps the content fixed and
+# terminal rows final (WH-7).
+webhook_deliveries = sa.Table(
+    "webhook_deliveries",
+    metadata,
+    # UUIDv7; delivery_id.
+    _uuid("id"),
+    # The event's tenant.
+    _uuid("tenant_id"),
+    _uuid("endpoint_id"),
+    # The outbox event; AgentPay-Webhook-Id.
+    _uuid("event_id"),
+    _text("event_type"),
+    _text("body"),
+    _text("status"),
+    # Claims so far.
+    sa.Column("attempt_count", sa.SmallInteger(), nullable=False),
+    # Due instant, and the lease while claimed; NULL iff terminal.
+    _timestamp("next_attempt_at", nullable=True),
+    _timestamp("last_attempt_at", nullable=True),
+    sa.Column("last_response_status", sa.SmallInteger(), nullable=True),
+    _text("last_failure", nullable=True),
+    _timestamp("created_at"),
+    _timestamp("completed_at", nullable=True),
+    sa.PrimaryKeyConstraint("id", name="webhook_deliveries_pkey"),
+    # WH-5.
+    sa.UniqueConstraint("endpoint_id", "event_id", name="webhook_deliveries_endpoint_event_key"),
+    # WH-6.
+    sa.ForeignKeyConstraint(
+        ["tenant_id", "endpoint_id"],
+        [webhook_endpoints.c.tenant_id, webhook_endpoints.c.id],
+        name="webhook_deliveries_endpoint_fkey",
+        ondelete="RESTRICT",
+    ),
+    _check(
+        "status IN (" + ", ".join(f"'{s}'" for s in WEBHOOK_DELIVERY_STATUSES) + ")",
+        "webhook_deliveries_status_valid",
+    ),
+    _check(f"event_type IN ({_WEBHOOK_EVENT_TYPE_LIST})", "webhook_deliveries_event_type_valid"),
+    # Compact ASCII JSON object (ensure_ascii), at most 8 KiB.
+    _check(
+        "octet_length(body) BETWEEN 2 AND 8192"
+        r" AND body ~ '^\{[ -~]*\}$'"
+        " AND body !~* 'agp_' AND body !~* 'grt_' AND body !~* 'whsec_'",
+        "webhook_deliveries_body_valid",
+    ),
+    _check("attempt_count BETWEEN 0 AND 8", "webhook_deliveries_attempt_count_range"),
+    _check(
+        "(status = 'PENDING') = (next_attempt_at IS NOT NULL)",
+        "webhook_deliveries_pending_iff_due",
+    ),
+    _check("(status = 'PENDING') = (completed_at IS NULL)", "webhook_deliveries_completed_iff"),
+    _check(
+        "status <> 'SUCCEEDED'"
+        " OR (last_response_status BETWEEN 200 AND 299 AND last_failure IS NULL"
+        " AND attempt_count >= 1)",
+        "webhook_deliveries_succeeded_shape",
+    ),
+    _check("status <> 'DEAD' OR attempt_count = 8", "webhook_deliveries_dead_shape"),
+    # NULL passes.
+    _check("last_response_status BETWEEN 100 AND 599", "webhook_deliveries_response_status_range"),
+    # NULL passes.
+    _check(
+        "last_failure IN (" + ", ".join(f"'{f}'" for f in WEBHOOK_FAILURES) + ")",
+        "webhook_deliveries_last_failure_valid",
+    ),
+    _check(
+        "isfinite(created_at)"
+        " AND (next_attempt_at IS NULL OR isfinite(next_attempt_at))"
+        " AND (last_attempt_at IS NULL OR last_attempt_at >= created_at)"
+        " AND (completed_at IS NULL OR completed_at >= created_at)",
+        "webhook_deliveries_timestamps",
+    ),
+)
+# Claim queue (§22.7 S1): due PENDING rows in due order.
+sa.Index(
+    "webhook_deliveries_due_idx",
+    webhook_deliveries.c.next_attempt_at,
+    webhook_deliveries.c.id,
+    postgresql_where=sa.text("status = 'PENDING'"),
+)
+# GET .../deliveries keyset and the disable cancel (W-D); leads with the composite FK.
+sa.Index(
+    "webhook_deliveries_endpoint_created_idx",
+    webhook_deliveries.c.tenant_id,
+    webhook_deliveries.c.endpoint_id,
+    webhook_deliveries.c.created_at.desc(),
+    webhook_deliveries.c.id.desc(),
 )

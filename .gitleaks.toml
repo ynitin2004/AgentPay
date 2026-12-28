@@ -1,9 +1,9 @@
-# gitleaks configuration: the default rule set plus one allowlisted literal.
+# gitleaks configuration: the default rule set plus two allowlisted local-only literals.
 #
 # `agentpay-local-only` is the fixed local-development PostgreSQL password (ADR-053/054). It
 # appears in compose.yaml, the Makefile, .env.example, and the CI workflow, and protects only
 # loopback-bound local containers and CI service containers. It is allowlisted as an exact
-# secret value; nothing else is, and no path is excluded.
+# secret value, as is the webhook key literal below; nothing else is, and no path is excluded.
 
 title = "AgentPay Gateway gitleaks config"
 
@@ -14,3 +14,11 @@ useDefault = true
 description = "Local-only development password (ADR-053/054); not a secret"
 regexTarget = "secret"
 regexes = ['''^agentpay-local-only$''']
+
+# `YWdl...S0` is the local-only webhook encryption key (ADR-179, DATA_MODEL §22.12): unpadded
+# base64url of the 32 ASCII bytes `agentpay-local-only-webhook-key-`, in compose.yaml, the
+# Makefile, .env.example, CI and settings.py, and refused by the API and sender in `hosted`.
+[[allowlists]]
+description = "Local-only webhook encryption key literal (ADR-179); not a secret"
+regexTarget = "secret"
+regexes = ['''^YWdlbnRwYXktbG9jYWwtb25seS13ZWJob29rLWtleS0$''']

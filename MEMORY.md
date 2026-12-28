@@ -36,7 +36,12 @@ Date every environment fact. Delete entries that stop being true; do not append 
   `make dev-auth-up` starts the `local`-profile dev token service on 127.0.0.1:8095 (ADR-164/172).
   **An existing local Postgres volume needs `make bootstrap-roles` once before the M7 migration**
   (role `agentpay_token_service`, ADR-166); otherwise `make up` stops at `migrate`.
-  Migrations head: `7d3e5a91c2b4` (M7: audit resource index, token-service column grants). M6 was `083e20abea67` (outbox_events, consumer_inbox, reconciliation exit). M5 was `3ce4f2d51d45` (grants, executions, nine-state requests,
+  Migrations head (branch `m8/agent-runtime`, M8-06a, 2026-12-28): `054dda388d6a` (M8:
+  `webhook_endpoints`, `webhook_deliveries`, `whsec_` backstops, audit resource type
+  `webhook_endpoint`; no new role, no bootstrap step). The webhook encryption key's local-only
+  literal is `LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY` in `infrastructure/settings.py` (also in
+  `compose.yaml`, `Makefile`, `.env.example`, CI; allowlisted in `.gitleaks.toml`).
+  M7 was `7d3e5a91c2b4` (audit resource index, token-service column grants). M6 was `083e20abea67` (outbox_events, consumer_inbox, reconciliation exit). M5 was `3ce4f2d51d45` (grants, executions, nine-state requests,
   scope backfill, `grt_` backstops, audit resource types `authorization_grant`/`execution_attempt`).
   M4 was `69a91957fb9a` (approvals, request
   `expires_at`, human idempotency records), M3 `f86fd9327d90`, M2 `f4472ce48603`. A worker process
