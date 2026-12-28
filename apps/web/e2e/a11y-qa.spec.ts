@@ -1,6 +1,8 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Locator, type Page, type Route } from "@playwright/test";
 
+import { expectRouteTitle } from "./page-title";
+
 /**
  * M7-07 QA: WCAG 2.2 AA for the approval console, judged against STANDARDS.md §3 and CONSOLE §8.
  *
@@ -444,6 +446,7 @@ async function mockBackend(page: Page, options: MockOptions = {}): Promise<MockS
 
 /** axe on the current state; soft, so one test reports every state's violations. */
 async function axe(page: Page, label: string) {
+  await expectRouteTitle(page, true);
   const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze();
   const summary = results.violations.map((violation) => ({
     id: violation.id,
@@ -529,9 +532,17 @@ const SCREENS: readonly Screen[] = [
   },
 ];
 
+/**
+ * Opens a screen and waits until every section has finished loading, not only the first one:
+ * the purchase detail's timeline, the execution and the policy versions are separate requests
+ * that render after `ready` shows. Each loading state carries `aria-busy="true"`, and each is in
+ * the same commit as the section that owns it, so once `ready` is visible none may be left.
+ * Measuring before then reads a half-built page (e.g. tab stops added after they were numbered).
+ */
 async function visit(page: Page, screen: Screen) {
   await go(page, screen.href);
   await expect(screen.ready(page)).toBeVisible();
+  await expect(page.locator('[aria-busy="true"]')).toHaveCount(0);
 }
 
 /** WCAG relative luminance contrast of two `rgb(...)` colours. */
@@ -1315,6 +1326,8 @@ test.describe("criteria axe does not cover", () => {
     // The denied request has no long hold badge, so only the popup can cause overflow here.
     await go(page, `/purchases/${REQ_DENIED}`);
     await expect(page.getByText("Not budgeted this quarter")).toBeVisible();
+    // The timeline renders after the summary; measure the finished page.
+    await expect(page.locator('[aria-busy="true"]')).toHaveCount(0);
     expect(await horizontalOverflow(page), "baseline before focusing").toEqual([]);
     const copy = page.getByRole("button", { name: `Copy request ID ${REQ_DENIED}` });
     await tabUntilFocused(page, copy);
@@ -1350,8 +1363,8 @@ test.describe("criteria axe does not cover", () => {
     await signIn(page);
     await go(page, "/purchases");
     const table = page.getByRole("table", { name: "Purchase requests, newest first" });
-    const statuses = await table.locator('td[data-label="Status"]').allInnerTexts();
-    expect(statuses.map((text) => text.trim())).toEqual([
+    // A web-first list assertion: it waits out "Loading …" and then needs exactly these cells.
+    await expect(table.locator('td[data-label="Status"]')).toHaveText([
       "Pending approval",
       "Approved",
       "Denied",

@@ -101,8 +101,10 @@
   border: 1px solid var(--colour-border);
 }
 
+/* The hover popup is suppressed while anything has keyboard focus-visible: a pointer left resting
+   over the button must not cover the element a keyboard user has just focused (2.4.11). */
 .copyButton:focus-visible:not([data-popup="dismissed"])::after,
-.copyButton:hover:not([data-popup="dismissed"])::after {
+:root:not(:has(:focus-visible)) .copyButton:hover:not([data-popup="dismissed"])::after {
   display: block;
 }
 

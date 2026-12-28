@@ -1,6 +1,8 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page, type Route } from "@playwright/test";
 
+import { expectRouteTitle } from "./page-title";
+
 /**
  * Agent status, policy history and audit timeline (CONSOLE §6.6–§6.8) in the production build,
  * with every `/v1/*` and `/dev-auth/*` call answered in the browser by route mocks: no API or
@@ -14,6 +16,7 @@ const REQUEST_ID = "019412a7-3c5e-7b20-9f41-6d8e2a0c4b13";
 const HUMAN_ID = "3c1e7f20-9d4b-4a6e-8f02-1b5c7d9e2a48";
 
 async function expectNoAxeViolations(page: Page) {
+  await expectRouteTitle(page);
   const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze();
   expect(results.violations).toEqual([]);
 }

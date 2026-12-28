@@ -1,6 +1,8 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page, type Request, type Route } from "@playwright/test";
 
+import { expectRouteTitle } from "./page-title";
+
 /**
  * Queue → detail → approve/deny against the production build, with every `/v1/*` and
  * `/dev-auth/*` call answered by route mocks in the browser (no live backend). Synthetic data
@@ -14,6 +16,7 @@ const APPROVER_ID = "3c1e7f20-9d4b-4a6e-8f02-1b5c7d9e2a48";
 const CORRELATION_ID = "b2f0c1d4-7e3a-4c95-8a61-0d9e2f4b7c38";
 
 async function expectNoAxeViolations(page: Page) {
+  await expectRouteTitle(page);
   const results = await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze();
   expect(results.violations).toEqual([]);
 }
