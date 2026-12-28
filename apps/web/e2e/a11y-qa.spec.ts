@@ -272,22 +272,27 @@ async function mockBackend(page: Page, options: MockOptions = {}): Promise<MockS
         if (mode === "error") {
           return route.fulfill({ status: 503, body: "down" });
         }
+        // ADR-172 shape: `{"data": [...]}`.
         return route.fulfill({
-          json:
-            mode === "empty"
-              ? []
-              : [
-                  { subject: "person-a", tenant_name: "Demo tenant", roles },
-                  { subject: "person-b", tenant_name: "Demo tenant", roles: ["approver"] },
-                ],
+          json: {
+            data:
+              mode === "empty"
+                ? []
+                : [
+                    { subject: "person-a", tenant_name: "Demo tenant", roles },
+                    { subject: "person-b", tenant_name: "Demo tenant", roles: ["approver"] },
+                  ],
+          },
         });
       }
       if ((options.token ?? "ok") === "unseeded") {
         return route.fulfill({ status: 404, json: { detail: "unknown subject" } });
       }
+      // ADR-172 shape: `{"access_token", "token_type": "Bearer", "expires_at"}`.
       return route.fulfill({
         json: {
-          token: "qa.dummy.token",
+          access_token: "qa.dummy.token",
+          token_type: "Bearer",
           expires_at: new Date(Date.now() + (options.expiresInMs ?? 15 * 60_000)).toISOString(),
         },
       });
@@ -1446,6 +1451,62 @@ test.describe("criteria axe does not cover", () => {
       const focused = await region.evaluate((element) => element === document.activeElement);
       expect(renderedBefore || focused, `${action} → "${expected}" announced`).toBe(true);
     }
+  });
+
+  test("1.4.13 in the dialog: Escape hides a copy popup first, then closes the dialog; hover popups dismiss too", async ({
+    page,
+  }) => {
+    await mockBackend(page);
+    await signIn(page);
+    await go(page, `/purchases/${REQ_PENDING}`);
+    const hovered = page.getByRole("button", { name: `Copy request ID ${REQ_PENDING}` });
+    const shownFor = (button: Locator) =>
+      button.evaluate((element) => getComputedStyle(element, "::after").display !== "none");
+    await hovered.hover();
+    expect(await shownFor(hovered)).toBe(true);
+    await page.keyboard.press("Escape");
+    expect(await shownFor(hovered), "hover popup hidden by Escape").toBe(false);
+
+    const deny = page.getByRole("button", { name: "Deny …" });
+    await deny.focus();
+    await page.keyboard.press("Enter");
+    const dialog = page.getByRole("dialog", { name: "Deny this purchase?" });
+    const copy = dialog.getByRole("button", { name: `Copy agent ID ${AGENT_ID}` });
+    await tabUntilFocused(page, copy);
+    expect(await shownFor(copy)).toBe(true);
+    await page.keyboard.press("Escape");
+    expect(await shownFor(copy)).toBe(false);
+    await expect(dialog, "first Escape is spent on the popup").toBeVisible();
+    await expect(copy).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(deny).toBeFocused();
+  });
+
+  test("2.2.1: 'Sign in again' from inside the dialog keeps the route and the note", async ({
+    page,
+  }) => {
+    await mockBackend(page, { expiresInMs: 100_000 });
+    await signIn(page);
+    await go(page, `/purchases/${REQ_PENDING}`);
+    await page.getByRole("button", { name: "Deny …" }).click();
+    const dialog = page.getByRole("dialog", { name: "Deny this purchase?" });
+    await dialog.getByLabel("Note for the record (optional)").fill("Half-written note");
+    const notice = dialog
+      .getByRole("status")
+      .filter({ hasText: "Your session ends in 2 minutes." });
+    await expect(notice).toBeVisible();
+    // The header's copy stands down, so the warning is not announced twice.
+    await expect(page.getByText("Your session ends in 2 minutes.")).toHaveCount(1);
+    await notice.getByRole("link", { name: "Sign in again" }).click();
+    await expect(page).toHaveURL(/\/sign-in$/);
+    await expect(page.getByRole("radio", { name: /^person-a:/ })).toBeChecked();
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page).toHaveURL(new RegExp(`/purchases/${REQ_PENDING}$`));
+    await page.getByRole("button", { name: "Deny …" }).click();
+    await expect(dialog.getByLabel("Note for the record (optional)")).toHaveValue(
+      "Half-written note",
+    );
   });
 
   test("structure: one h1, landmarks, lang and a unique title per screen", async ({ page }) => {

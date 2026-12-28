@@ -6,6 +6,7 @@ import { formatUtc, toRfc3339Utc } from "@/lib/format/time";
 import { navigationFor, rolesText } from "@/lib/navigation";
 
 import { ExpiryNotice } from "./ExpiryNotice";
+import { useModalOpen } from "./modal-presence";
 import { useSession } from "./SessionProvider";
 
 /**
@@ -15,6 +16,7 @@ import { useSession } from "./SessionProvider";
  */
 export function SessionHeader() {
   const { session, me, expiringSoon, signOut } = useSession();
+  const modalOpen = useModalOpen();
   const roles = me.status === "ready" ? me.me.roles : [];
   const items = navigationFor(roles);
   return (
@@ -58,7 +60,8 @@ export function SessionHeader() {
           </button>
         </div>
       ) : null}
-      {session !== null && expiringSoon ? <ExpiryNotice /> : null}
+      {/* While a modal is open the header is inert, so the dialog shows the warning instead. */}
+      {session !== null ? <ExpiryNotice active={expiringSoon && !modalOpen} /> : null}
     </header>
   );
 }

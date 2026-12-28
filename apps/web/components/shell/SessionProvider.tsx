@@ -17,6 +17,7 @@ import { fetchHumansMe, type HumanMe } from "@/lib/api/humans-me";
 import { ApiError } from "@/lib/api/problem";
 import {
   clearSession,
+  currentRoute,
   getSession,
   getToken,
   setSession,
@@ -58,11 +59,6 @@ export function useSession(): SessionContextValue {
 }
 
 const getServerSession = (): Session | null => null;
-
-/** The route to come back to after re-sign-in; read when the session ends, in the browser. */
-function currentRoute(): string {
-  return `${window.location.pathname}${window.location.search}`;
-}
 
 interface MeResult {
   readonly session: Session;

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 
 import { formatMoney, moneyAccessibleName } from "@/lib/format/money";
 import { formatUtc, toRfc3339Utc } from "@/lib/format/time";
@@ -97,17 +97,78 @@ export function useMinuteClock(): number {
   return now;
 }
 
+/** Gap kept between the full-ID popup and the viewport edges, in CSS px. */
+const POPUP_EDGE_GAP = 8;
+/** The popup's widest size, in rem; the CSS falls back to the same value. */
+const POPUP_MAX_REM = 24;
+
+/**
+ * Keeps the copy button's full-ID popup inside the viewport (WCAG 1.4.10): its width is capped
+ * at the viewport less a gap, and it is shifted left when it would pass the right edge. Measured
+ * when the popup is about to show, as the button can move with the layout.
+ */
+export function placeIdPopup(button: HTMLElement): void {
+  const viewport = document.documentElement.clientWidth;
+  const rootFontPx = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  const maxWidth = Math.max(0, Math.min(POPUP_MAX_REM * rootFontPx, viewport - 2 * POPUP_EDGE_GAP));
+  const left = button.getBoundingClientRect().left;
+  const overflow = left + maxWidth - (viewport - POPUP_EDGE_GAP);
+  const shift = overflow > 0 ? Math.max(POPUP_EDGE_GAP - left, -overflow) : 0;
+  button.style.setProperty("--id-popup-max-width", `${String(maxWidth)}px`);
+  button.style.setProperty("--id-popup-shift", `${String(shift)}px`);
+}
+
+function popupShowing(button: HTMLElement): boolean {
+  try {
+    return button.matches(":focus-visible") || button.matches(":hover");
+  } catch {
+    // A browser without :focus-visible support in `matches`: treat the popup as shown.
+    return true;
+  }
+}
+
 /**
  * A UUID shortened to its first 8 characters, with the full value as the accessible text and
- * a copy button that shows the full value on focus and hover (CONSOLE §9, OQ-M7-11).
+ * a copy button that shows the full value on focus and hover (CONSOLE §9, OQ-M7-11). The popup
+ * can be hovered, stays until focus or the pointer leaves, and Escape hides it without moving
+ * focus (WCAG 1.4.13); it wraps and stays inside the viewport (1.4.10).
  */
 export function ShortId({ value, label }: { readonly value: string; readonly label: string }) {
   const [copied, setCopied] = useState(false);
+  const [popupDismissed, setPopupDismissed] = useState(false);
   const copy = () => {
     navigator.clipboard.writeText(value).then(
       () => setCopied(true),
       () => setCopied(false),
     );
+  };
+  const [hovered, setHovered] = useState(false);
+  const show = (event: { readonly currentTarget: HTMLButtonElement }) => {
+    placeIdPopup(event.currentTarget);
+    setPopupDismissed(false);
+  };
+  // A popup shown by hover alone is dismissed by Escape wherever focus is.
+  useEffect(() => {
+    if (!hovered || popupDismissed) {
+      return;
+    }
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setPopupDismissed(true);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, { capture: true });
+    return () => document.removeEventListener("keydown", onKeyDown, { capture: true });
+  }, [hovered, popupDismissed]);
+  const dismissOnEscape = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key !== "Escape" || popupDismissed || !popupShowing(event.currentTarget)) {
+      return;
+    }
+    // This Escape is spent on the popup; a surrounding dialog must not also close on it.
+    event.stopPropagation();
+    event.nativeEvent.stopImmediatePropagation();
+    setPopupDismissed(true);
   };
   return (
     <span className={styles.shortId}>
@@ -119,8 +180,16 @@ export function ShortId({ value, label }: { readonly value: string; readonly lab
         type="button"
         className={styles.copyButton}
         data-full={value}
+        data-popup={popupDismissed ? "dismissed" : undefined}
         aria-label={`Copy ${label} ${value}`}
         onClick={copy}
+        onFocus={show}
+        onMouseEnter={(event) => {
+          show(event);
+          setHovered(true);
+        }}
+        onMouseLeave={() => setHovered(false)}
+        onKeyDown={dismissOnEscape}
       >
         Copy
       </button>

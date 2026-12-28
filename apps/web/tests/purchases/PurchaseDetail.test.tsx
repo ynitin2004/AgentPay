@@ -7,6 +7,7 @@ import {
   APPROVER_ID,
   callsTo,
   CORRELATION_ID,
+  harness,
   json,
   page,
   problem,
@@ -566,5 +567,38 @@ describe("Approve and deny (CONSOLE §6.5)", () => {
     expect(pageRoot).toHaveAttribute("inert");
     await user.keyboard("{Escape}");
     expect(pageRoot).not.toHaveAttribute("inert");
+  });
+
+  it("shows the expiry warning inside the dialog, outside the inert page (WCAG 4.1.3, 2.2.1)", async () => {
+    harness.expiringSoon = true;
+    route(DETAIL, () => json(purchase()));
+    const { dialog } = await openDialog("Deny …");
+    const warning = within(dialog)
+      .getAllByRole("status")
+      .find((element) => element.textContent?.includes("Your session ends in 2 minutes."));
+    expect(warning).toBeDefined();
+    expect(warning?.closest("[inert]")).toBeNull();
+    expect(within(dialog).getByRole("link", { name: "Sign in again" })).toBeInTheDocument();
+  });
+
+  it("keeps an empty status region in the dialog until the warning is due", async () => {
+    route(DETAIL, () => json(purchase()));
+    const { dialog } = await openDialog("Deny …");
+    expect(within(dialog).queryByText(/Your session ends/)).not.toBeInTheDocument();
+    expect(dialog.querySelector('div.notice[role="status"]')).toBeEmptyDOMElement();
+  });
+
+  it("spends the first Escape on a copy button's ID popup, not on closing the dialog", async () => {
+    route(DETAIL, () => json(purchase()));
+    const { user, dialog } = await openDialog("Approve …");
+    const copy = within(dialog).getByRole("button", { name: `Copy agent ID ${AGENT_ID}` });
+    copy.focus();
+    expect(copy).not.toHaveAttribute("data-popup");
+    await user.keyboard("{Escape}");
+    expect(copy).toHaveAttribute("data-popup", "dismissed");
+    expect(copy).toHaveFocus();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });

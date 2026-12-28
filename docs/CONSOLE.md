@@ -156,7 +156,11 @@ architect's and developer's (M7-03), recorded by ADR before code (AGENTS.md rule
 - **Expiry warning:** the console knows `expires_at` from the token service's response (it does not
   decode the token). Two minutes before it, a non-modal notice, announced politely: "Your session
   ends in 2 minutes." with a "Sign in again" action that opens the person picker with the same person
-  preselected.
+  preselected. "Sign in again" is one action: it ends the session the way an expiry does, so the
+  route and any unsent note are kept and sign-in returns to the same page. While the approve or
+  deny dialog is open the page behind it is inert, so the warning is shown inside the dialog
+  instead of the header (one copy, never inert). Its `role="status"` region is always rendered,
+  empty until the warning is due, so the text is announced when it appears.
 - **Expired:** on `401 credential_expired` from any call, or when `expires_at` passes, the console
   drops the token, returns to the sign-in page, remembers the route and any unsent approval note in
   memory, and after sign-in returns to the route and offers the note back (WCAG 3.3.7). It never
@@ -490,7 +494,11 @@ per milestone (M7-07).
   approval note survives a failed submit and a re-sign-in (3.3.7).
 - **Confirmation before approval** (STANDARDS §3; 3.3.4): §6.5's dialog, for deny too.
 - **Results announced:** approve and deny outcomes in a `role="status"` region; blocking errors in
-  `role="alert"` (4.1.3).
+  `role="alert"` (4.1.3). Live regions are rendered before their text arrives and are only visually
+  hidden while empty (never `display: none`), so assistive technology announces the change.
+- **Content on hover or focus:** a copy button's full-ID popup can be hovered, stays until hover or
+  focus leaves, and Escape hides it without moving focus (inside the dialog, that Escape does not
+  also close the dialog); it wraps and stays inside the viewport (1.4.13, 1.4.10).
 - **Contrast:** text at least 4.5:1 (1.4.3), large text 3:1; UI component boundaries and status
   badge borders 3:1 (1.4.11).
 - **Not colour alone:** every status (purchase, reservation, grant, execution, agent, credential,

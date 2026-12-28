@@ -34,6 +34,8 @@ interface Harness {
   routes: Map<string, Handler[]>;
   calls: Request[];
   errors: ApiError[];
+  /** The shell's two-minute expiry warning is showing. */
+  expiringSoon: boolean;
   api: ApiClient;
 }
 
@@ -62,6 +64,7 @@ const initial: Omit<Harness, "api"> = {
   routes: new Map(),
   calls: [],
   errors: [],
+  expiringSoon: false,
 };
 export const harness: Harness = { ...initial, api: makeApi(initial) };
 
@@ -78,6 +81,7 @@ export function resetHarness(roles: string[] = ["approver"], signedIn = true): v
   harness.routes = new Map();
   harness.calls = [];
   harness.errors = [];
+  harness.expiringSoon = false;
   harness.api = makeApi(harness);
   navigation.searchParams = new URLSearchParams();
   router.push.mockClear();
@@ -107,7 +111,7 @@ vi.mock("@/components/shell/SessionProvider", () => ({
               platformAdmin: false,
             },
           },
-    expiringSoon: false,
+    expiringSoon: harness.expiringSoon,
     api: harness.api,
     signIn: vi.fn(),
     signOut: vi.fn(),

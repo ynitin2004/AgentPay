@@ -133,8 +133,19 @@ button:disabled {
   border: 2px solid var(--colour-border);
 }
 
-.alert-region:empty {
-  display: none;
+/* An empty live region stays in the accessibility tree, only visually hidden, so that text put in
+   it later is announced: a region that appears together with its text is often not read (4.1.3). */
+.alert-region:empty,
+.notice:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .person-option {
