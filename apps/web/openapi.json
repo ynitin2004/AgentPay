@@ -56,6 +56,27 @@
         ],
         "summary": "Create a tenant (platform admin only).",
         "operationId": "create_tenant_v1_tenants_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "title": "Name"
+                  }
+                },
+                "additionalProperties": false,
+                "type": "object",
+                "required": [
+                  "name"
+                ],
+                "title": "CreateTenantRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "201": {
             "description": "Successful Response",
@@ -119,55 +140,6 @@
       }
     },
     "/v1/agents": {
-      "get": {
-        "tags": [
-          "agents"
-        ],
-        "summary": "List the tenant's agents, newest first, by keyset cursor.",
-        "operationId": "list_agents_v1_agents_get",
-        "responses": {
-          "200": {
-            "description": "Successful Response",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/AgentListResponse"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "Missing or unusable credential",
-            "content": {
-              "application/problem+json": {}
-            }
-          },
-          "403": {
-            "description": "Not a human with tenant_admin in its tenant",
-            "content": {
-              "application/problem+json": {}
-            }
-          },
-          "422": {
-            "description": "Server-owned field or invalid input",
-            "content": {
-              "application/problem+json": {}
-            }
-          },
-          "503": {
-            "description": "Authentication cannot complete",
-            "content": {
-              "application/problem+json": {}
-            }
-          },
-          "400": {
-            "description": "Invalid cursor",
-            "content": {
-              "application/problem+json": {}
-            }
-          }
-        }
-      },
       "post": {
         "tags": [
           "agents"
@@ -233,7 +205,127 @@
               "application/problem+json": {}
             }
           }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "title": "Name",
+                    "type": "string"
+                  },
+                  "scopes": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "title": "Scopes",
+                    "type": "array"
+                  },
+                  "credential_expires_in_days": {
+                    "default": 90,
+                    "title": "Credential Expires In Days",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name",
+                  "scopes"
+                ],
+                "title": "RegisterAgentRequest",
+                "type": "object"
+              }
+            }
+          }
         }
+      },
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "List the tenant's agents, newest first, by keyset cursor.",
+        "operationId": "list_agents_v1_agents_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Invalid cursor",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Only agents in this state.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "ACTIVE",
+                "SUSPENDED",
+                "REVOKED"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size. Digits only.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/v1/agents/me": {
@@ -412,6 +504,28 @@
               "application/problem+json": {}
             }
           }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "title": "Name"
+                  },
+                  "status": {
+                    "type": "string",
+                    "title": "Status"
+                  }
+                },
+                "title": "UpdateAgentRequest",
+                "type": "object"
+              }
+            }
+          }
         }
       }
     },
@@ -496,6 +610,39 @@
             "description": "Conflict",
             "content": {
               "application/problem+json": {}
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "replaces_credential_id": {
+                    "title": "Replaces Credential Id",
+                    "type": "string"
+                  },
+                  "scopes": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array",
+                    "title": "Scopes"
+                  },
+                  "credential_expires_in_days": {
+                    "default": 90,
+                    "title": "Credential Expires In Days",
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "replaces_credential_id"
+                ],
+                "title": "RotateCredentialRequest",
+                "type": "object"
+              }
             }
           }
         }
@@ -665,7 +812,103 @@
             }
           },
           "200": {
-            "description": "Identical document; nothing created"
+            "description": "Identical document; nothing created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyVersionResponse"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "limits": {
+                    "items": {
+                      "additionalProperties": false,
+                      "properties": {
+                        "currency": {
+                          "title": "Currency",
+                          "type": "string"
+                        },
+                        "per_transaction_max_minor": {
+                          "title": "Per Transaction Max Minor",
+                          "type": "integer"
+                        },
+                        "approval_threshold_minor": {
+                          "title": "Approval Threshold Minor",
+                          "type": "integer"
+                        },
+                        "daily_limit_minor": {
+                          "title": "Daily Limit Minor",
+                          "type": "integer"
+                        }
+                      },
+                      "required": [
+                        "currency",
+                        "per_transaction_max_minor",
+                        "approval_threshold_minor",
+                        "daily_limit_minor"
+                      ],
+                      "title": "PolicyLimitBody",
+                      "type": "object"
+                    },
+                    "title": "Limits",
+                    "type": "array"
+                  },
+                  "allowed_merchants": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "title": "Allowed Merchants",
+                    "type": "array"
+                  },
+                  "blocked_merchants": {
+                    "default": [],
+                    "items": {
+                      "type": "string"
+                    },
+                    "title": "Blocked Merchants",
+                    "type": "array"
+                  },
+                  "valid_until": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Valid Until"
+                  },
+                  "base_version": {
+                    "anyOf": [
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "title": "Base Version"
+                  }
+                },
+                "required": [
+                  "limits",
+                  "allowed_merchants",
+                  "base_version"
+                ],
+                "title": "PutPolicyRequest",
+                "type": "object"
+              }
+            }
           }
         }
       }
@@ -747,6 +990,27 @@
             "schema": {
               "type": "string",
               "title": "Agent Id"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size. Digits only.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`).",
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -848,7 +1112,40 @@
               "application/problem+json": {}
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "query",
+            "required": false,
+            "description": "Only this agent's requests (lowercase hyphenated).",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size. Digits only.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/v1/purchase-requests": {
@@ -899,7 +1196,74 @@
               "application/problem+json": {}
             }
           }
-        }
+        },
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Only requests in this state.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "PENDING_APPROVAL",
+                "APPROVED",
+                "DENIED",
+                "AUTHORIZED",
+                "EXECUTING",
+                "SUCCEEDED",
+                "FAILED",
+                "EXPIRED",
+                "CANCELLED"
+              ]
+            }
+          },
+          {
+            "name": "decision",
+            "in": "query",
+            "required": false,
+            "description": "Only requests with this policy decision.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "AUTHORIZE",
+                "REQUIRE_HUMAN_APPROVAL",
+                "DENY"
+              ]
+            }
+          },
+          {
+            "name": "agent_id",
+            "in": "query",
+            "required": false,
+            "description": "Only this agent's requests (lowercase hyphenated). Humans only: an agent caller sending it gets `422 forbidden_field`.",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size. Digits only.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       },
       "post": {
         "tags": [
@@ -964,6 +1328,58 @@
             "description": "Authentication cannot complete, or the budget is busy (Retry-After)",
             "content": {
               "application/problem+json": {}
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Sent exactly once; 1-128 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'; must not contain `agp_` or `grt_` in any letter case.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "merchant_id": {
+                    "title": "Merchant Id",
+                    "type": "string"
+                  },
+                  "amount_minor": {
+                    "title": "Amount Minor",
+                    "type": "integer"
+                  },
+                  "currency": {
+                    "title": "Currency",
+                    "type": "string"
+                  },
+                  "purpose": {
+                    "title": "Purpose",
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string",
+                    "title": "Description"
+                  }
+                },
+                "required": [
+                  "merchant_id",
+                  "amount_minor",
+                  "currency",
+                  "purpose"
+                ],
+                "title": "CreatePurchaseRequestBody",
+                "type": "object"
+              }
             }
           }
         }
@@ -1047,6 +1463,16 @@
               "type": "string",
               "title": "Request Id"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Sent exactly once; 1-128 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'; must not contain `agp_` or `grt_` in any letter case.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
           }
         ],
         "responses": {
@@ -1114,6 +1540,24 @@
               "application/problem+json": {}
             }
           }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "note": {
+                    "type": "string",
+                    "title": "Note"
+                  }
+                },
+                "title": "ApprovalActionBody",
+                "type": "object"
+              }
+            }
+          }
         }
       }
     },
@@ -1132,6 +1576,16 @@
             "schema": {
               "type": "string",
               "title": "Request Id"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Sent exactly once; 1-128 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'; must not contain `agp_` or `grt_` in any letter case.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
             }
           }
         ],
@@ -1198,6 +1652,24 @@
             "description": "Authentication cannot complete, or the request is busy (Retry-After)",
             "content": {
               "application/problem+json": {}
+            }
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "note": {
+                    "type": "string",
+                    "title": "Note"
+                  }
+                },
+                "title": "ApprovalActionBody",
+                "type": "object"
+              }
             }
           }
         }
@@ -1315,6 +1787,16 @@
               "type": "string",
               "title": "Grant Id"
             }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "description": "Sent exactly once; 1-128 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'; must not contain `agp_` or `grt_` in any letter case.",
+            "schema": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
           }
         ],
         "responses": {
@@ -1380,6 +1862,43 @@
             "description": "Authentication cannot complete, or the request is busy (Retry-After)",
             "content": {
               "application/problem+json": {}
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "API_SPEC §17.4: the token, and the binding the caller asserts.",
+                "properties": {
+                  "grant_token": {
+                    "title": "Grant Token",
+                    "type": "string"
+                  },
+                  "merchant_id": {
+                    "title": "Merchant Id",
+                    "type": "string"
+                  },
+                  "amount_minor": {
+                    "title": "Amount Minor",
+                    "type": "integer"
+                  },
+                  "currency": {
+                    "title": "Currency",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "grant_token",
+                  "merchant_id",
+                  "amount_minor",
+                  "currency"
+                ],
+                "title": "ExecuteGrantBody",
+                "type": "object"
+              }
             }
           }
         }
@@ -1520,6 +2039,185 @@
           },
           "422": {
             "description": "Unknown or forbidden query parameter",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/audit-events": {
+      "get": {
+        "tags": [
+          "audit-events"
+        ],
+        "summary": "The caller's tenant audit history, newest first (approvers: purchases and holds only).",
+        "operationId": "list_audit_events_v1_audit_events_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditEventListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid cursor",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin or approver, or an approver asking for a resource type it may not read",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid or forbidden query parameter",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "resource_type",
+            "in": "query",
+            "required": false,
+            "description": "Only events about this resource type (approvers: purchase requests and holds).",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "tenant",
+                "agent",
+                "agent_credential",
+                "tenant_membership",
+                "policy_version",
+                "purchase_request",
+                "spending_reservation",
+                "authorization_grant",
+                "execution_attempt"
+              ]
+            }
+          },
+          {
+            "name": "resource_id",
+            "in": "query",
+            "required": false,
+            "description": "Only events about this resource (any letter case).",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "description": "Only this action name, such as `approval.approved`.",
+            "schema": {
+              "type": "string",
+              "maxLength": 64
+            }
+          },
+          {
+            "name": "occurred_from",
+            "in": "query",
+            "required": false,
+            "description": "Inclusive lower bound. RFC 3339 with an explicit offset and at most microseconds.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "occurred_before",
+            "in": "query",
+            "required": false,
+            "description": "Exclusive upper bound. RFC 3339 with an explicit offset and at most microseconds.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size. Digits only.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/humans/me": {
+      "get": {
+        "tags": [
+          "humans"
+        ],
+        "summary": "The calling human: principal ID, subject, tenant and server-side roles.",
+        "operationId": "get_me_v1_humans_me_get",
+        "responses": {
+          "200": {
+            "description": "The caller",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CurrentHumanResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "An agent, or a person with no principal row",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "A query parameter was sent",
             "content": {
               "application/problem+json": {}
             }
@@ -1739,6 +2437,126 @@
         "title": "ApproverResponse",
         "description": "``approval.approver`` (API_SPEC §16.2): the deciding human, for human readers only."
       },
+      "AuditActorResponse": {
+        "properties": {
+          "actor_type": {
+            "type": "string",
+            "title": "Actor Type"
+          },
+          "actor_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Actor Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "actor_type",
+          "actor_id"
+        ],
+        "title": "AuditActorResponse",
+        "description": "``actor_id`` is ``null`` exactly for ``operator`` and ``system``. Clients tolerate actor\ntypes added later."
+      },
+      "AuditEventListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEventResponse"
+            },
+            "type": "array",
+            "title": "Data"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor"
+        ],
+        "title": "AuditEventListResponse",
+        "description": "API_SPEC §1.5 envelope of §19.1."
+      },
+      "AuditEventResponse": {
+        "properties": {
+          "audit_event_id": {
+            "type": "string",
+            "title": "Audit Event Id"
+          },
+          "occurred_at": {
+            "type": "string",
+            "title": "Occurred At"
+          },
+          "actor": {
+            "$ref": "#/components/schemas/AuditActorResponse"
+          },
+          "action": {
+            "type": "string",
+            "title": "Action"
+          },
+          "resource_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resource Type"
+          },
+          "resource_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resource Id"
+          },
+          "correlation_id": {
+            "type": "string",
+            "title": "Correlation Id"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Metadata"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "audit_event_id",
+          "occurred_at",
+          "actor",
+          "action",
+          "resource_type",
+          "resource_id",
+          "correlation_id",
+          "metadata"
+        ],
+        "title": "AuditEventResponse"
+      },
       "CreatedByResponse": {
         "properties": {
           "actor_type": {
@@ -1806,6 +2624,51 @@
           "last_used_at"
         ],
         "title": "CredentialResponse"
+      },
+      "CurrentHumanResponse": {
+        "properties": {
+          "human_principal_id": {
+            "type": "string",
+            "title": "Human Principal Id"
+          },
+          "subject": {
+            "type": "string",
+            "title": "Subject"
+          },
+          "tenant_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tenant Id"
+          },
+          "roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Roles"
+          },
+          "platform_admin": {
+            "type": "boolean",
+            "title": "Platform Admin"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "human_principal_id",
+          "subject",
+          "tenant_id",
+          "roles",
+          "platform_admin"
+        ],
+        "title": "CurrentHumanResponse",
+        "description": "API_SPEC §19.10. Not the issuer, any token claim, membership IDs or timestamps."
       },
       "ExecutionResponse": {
         "properties": {

@@ -33,6 +33,12 @@ from agentpay.application.list_agents import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, M
 from agentpay.application.record_rejection import canonical_uuid
 from agentpay.domain.problem_details import PROBLEM_MEDIA_TYPE, ProblemCode
 from apps.api.errors import ProblemError
+from apps.api.openapi_docs import (
+    cursor_parameter,
+    json_request_body,
+    limit_parameter,
+    openapi_input,
+)
 from apps.api.pagination import (
     InvalidCursorError,
     decode_policy_version_cursor,
@@ -72,6 +78,19 @@ _WRITE_ERRORS: dict[int | str, dict[str, Any]] = {
     415: {"description": "Body is not application/json", **_PROBLEM},
 }
 _LIST_QUERY = frozenset({"limit", "cursor"})
+_LIST_DOCS = openapi_input(
+    parameters=[
+        limit_parameter(minimum=MIN_PAGE_SIZE, maximum=MAX_PAGE_SIZE, default=DEFAULT_PAGE_SIZE),
+        cursor_parameter(),
+    ]
+)
+# The body members whose contract allows null (base_version: ADR-082).
+_NULLABLE_FIELDS = frozenset({"base_version", "valid_until"})
+_PUT_DOCS = openapi_input(
+    request_body=json_request_body(
+        PutPolicyRequest, required=True, nullable_fields=_NULLABLE_FIELDS
+    )
+)
 # RFC 3339 date-time with an explicit offset (API_SPEC §1.1); a naive time is ambiguous.
 _RFC3339 = re.compile(
     r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})", re.ASCII
@@ -105,9 +124,7 @@ def policies_router(
 
     put_input = admin_input(
         tenant_admin,
-        InputRules(
-            BodyRule.JSON_OBJECT, nullable_fields=frozenset({"base_version", "valid_until"})
-        ),
+        InputRules(BodyRule.JSON_OBJECT, nullable_fields=_NULLABLE_FIELDS),
         record,
     )
     read_input = admin_input(tenant_admin, InputRules(BodyRule.IGNORED), record)
@@ -119,7 +136,14 @@ def policies_router(
         "",
         status_code=201,
         summary="Create a new immutable policy version (200 if identical to the current one).",
-        responses={**_WRITE_ERRORS, 200: {"description": "Identical document; nothing created"}},
+        responses={
+            **_WRITE_ERRORS,
+            200: {
+                "model": PolicyVersionResponse,
+                "description": "Identical document; nothing created",
+            },
+        },
+        openapi_extra=_PUT_DOCS,
     )
     def put_policy(
         agent_id: str,
@@ -194,6 +218,7 @@ def policies_router(
         "/versions",
         summary="The agent's policy versions, newest first, by keyset cursor.",
         responses={**_READ_ERRORS, 400: {"description": "Invalid cursor", **_PROBLEM}},
+        openapi_extra=_LIST_DOCS,
     )
     def list_policy_versions(
         agent_id: str, given: Annotated[AdminRequest[AdminContext], Depends(list_input)]

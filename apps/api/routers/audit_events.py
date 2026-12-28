@@ -36,6 +36,14 @@ from agentpay.audit.actions import ResourceType, is_valid_action_filter
 from agentpay.domain.problem_details import PROBLEM_MEDIA_TYPE, ProblemCode
 from agentpay.identity.human_access import HumanAuthority
 from apps.api.audit_schemas import AuditEventListResponse, AuditEventResponse
+from apps.api.openapi_docs import (
+    cursor_parameter,
+    enum_query_parameter,
+    limit_parameter,
+    openapi_input,
+    query_parameter,
+    uuid_query_parameter,
+)
 from apps.api.pagination import InvalidCursorError, decode_audit_cursor, encode_audit_cursor
 from apps.api.request_input import (
     AdminRequest,
@@ -61,6 +69,34 @@ _QUERY = frozenset(
     }
 )
 _DEFAULT_LIMIT = 50
+_TIMESTAMP_DOC = "RFC 3339 with an explicit offset and at most microseconds."
+_QUERY_DOCS = openapi_input(
+    parameters=[
+        enum_query_parameter(
+            "resource_type",
+            ResourceType,
+            "Only events about this resource type (approvers: purchase requests and holds).",
+        ),
+        uuid_query_parameter("resource_id", "Only events about this resource (any letter case)."),
+        query_parameter(
+            "action",
+            {"type": "string", "maxLength": 64},
+            "Only this action name, such as `approval.approved`.",
+        ),
+        query_parameter(
+            "occurred_from",
+            {"type": "string", "format": "date-time"},
+            f"Inclusive lower bound. {_TIMESTAMP_DOC}",
+        ),
+        query_parameter(
+            "occurred_before",
+            {"type": "string", "format": "date-time"},
+            f"Exclusive upper bound. {_TIMESTAMP_DOC}",
+        ),
+        limit_parameter(minimum=MIN_PAGE_SIZE, maximum=MAX_PAGE_SIZE, default=_DEFAULT_LIMIT),
+        cursor_parameter(),
+    ]
+)
 _INSUFFICIENT_ROLE_DETAIL = "The caller lacks the role this endpoint requires."
 _UUID_ANY_CASE = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII | re.IGNORECASE
@@ -192,6 +228,7 @@ def audit_events_router(
             422: {"description": "Invalid or forbidden query parameter", **_PROBLEM},
             503: {"description": "Authentication cannot complete", **_PROBLEM},
         },
+        openapi_extra=_QUERY_DOCS,
     )
     def list_audit_events(
         given: Annotated[AdminRequest[AuditReaderContext], Depends(list_input)],

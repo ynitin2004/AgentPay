@@ -347,6 +347,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/audit-events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The caller's tenant audit history, newest first (approvers: purchases and holds only). */
+        get: operations["list_audit_events_v1_audit_events_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/humans/me": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The calling human: principal ID, subject, tenant and server-side roles. */
+        get: operations["get_me_v1_humans_me_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -425,6 +459,47 @@ export interface components {
             /** Actor Id */
             actor_id: string;
         };
+        /**
+         * AuditActorResponse
+         * @description ``actor_id`` is ``null`` exactly for ``operator`` and ``system``. Clients tolerate actor
+         *     types added later.
+         */
+        AuditActorResponse: {
+            /** Actor Type */
+            actor_type: string;
+            /** Actor Id */
+            actor_id: string | null;
+        };
+        /**
+         * AuditEventListResponse
+         * @description API_SPEC §1.5 envelope of §19.1.
+         */
+        AuditEventListResponse: {
+            /** Data */
+            data: components["schemas"]["AuditEventResponse"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /** AuditEventResponse */
+        AuditEventResponse: {
+            /** Audit Event Id */
+            audit_event_id: string;
+            /** Occurred At */
+            occurred_at: string;
+            actor: components["schemas"]["AuditActorResponse"];
+            /** Action */
+            action: string;
+            /** Resource Type */
+            resource_type: string | null;
+            /** Resource Id */
+            resource_id: string | null;
+            /** Correlation Id */
+            correlation_id: string;
+            /** Metadata */
+            metadata: {
+                [key: string]: unknown;
+            };
+        };
         /** CreatedByResponse */
         CreatedByResponse: {
             /** Actor Type */
@@ -446,6 +521,22 @@ export interface components {
             expires_at: string;
             /** Last Used At */
             last_used_at: string | null;
+        };
+        /**
+         * CurrentHumanResponse
+         * @description API_SPEC §19.10. Not the issuer, any token claim, membership IDs or timestamps.
+         */
+        CurrentHumanResponse: {
+            /** Human Principal Id */
+            human_principal_id: string;
+            /** Subject */
+            subject: string;
+            /** Tenant Id */
+            tenant_id: string | null;
+            /** Roles */
+            roles: string[];
+            /** Platform Admin */
+            platform_admin: boolean;
         };
         /**
          * ExecutionResponse
@@ -831,7 +922,14 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Name */
+                    name: string;
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             201: {
@@ -918,7 +1016,14 @@ export interface operations {
     };
     list_agents_v1_agents_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Only agents in this state. */
+                status?: "ACTIVE" | "SUSPENDED" | "REVOKED";
+                /** @description Page size. Digits only. */
+                limit?: number;
+                /** @description Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`). */
+                cursor?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -988,7 +1093,21 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Name */
+                    name: string;
+                    /** Scopes */
+                    scopes: string[];
+                    /**
+                     * Credential Expires In Days
+                     * @default 90
+                     */
+                    credential_expires_in_days?: number;
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             201: {
@@ -1187,7 +1306,16 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Name */
+                    name?: string;
+                    /** Status */
+                    status?: string;
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1290,7 +1418,21 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Replaces Credential Id */
+                    replaces_credential_id: string;
+                    /** Scopes */
+                    scopes?: string[];
+                    /**
+                     * Credential Expires In Days
+                     * @default 90
+                     */
+                    credential_expires_in_days?: number;
+                };
+            };
+        };
         responses: {
             /** @description Successful Response */
             201: {
@@ -1487,14 +1629,43 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Limits */
+                    limits: {
+                        /** Currency */
+                        currency: string;
+                        /** Per Transaction Max Minor */
+                        per_transaction_max_minor: number;
+                        /** Approval Threshold Minor */
+                        approval_threshold_minor: number;
+                        /** Daily Limit Minor */
+                        daily_limit_minor: number;
+                    }[];
+                    /** Allowed Merchants */
+                    allowed_merchants: string[];
+                    /**
+                     * Blocked Merchants
+                     * @default []
+                     */
+                    blocked_merchants?: string[];
+                    /** Valid Until */
+                    valid_until?: string | null;
+                    /** Base Version */
+                    base_version: number | null;
+                };
+            };
+        };
         responses: {
             /** @description Identical document; nothing created */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
-                content?: never;
+                content: {
+                    "application/json": components["schemas"]["PolicyVersionResponse"];
+                };
             };
             /** @description Successful Response */
             201: {
@@ -1657,7 +1828,12 @@ export interface operations {
     };
     list_policy_versions_v1_agents__agent_id__policies_versions_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Page size. Digits only. */
+                limit?: number;
+                /** @description Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`). */
+                cursor?: string;
+            };
             header?: never;
             path: {
                 agent_id: string;
@@ -1733,7 +1909,14 @@ export interface operations {
     };
     list_approval_queue_v1_approvals_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Only this agent's requests (lowercase hyphenated). */
+                agent_id?: string;
+                /** @description Page size. Digits only. */
+                limit?: number;
+                /** @description Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`). */
+                cursor?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1798,7 +1981,18 @@ export interface operations {
     };
     list_purchase_requests_v1_purchase_requests_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Only requests in this state. */
+                status?: "PENDING_APPROVAL" | "APPROVED" | "DENIED" | "AUTHORIZED" | "EXECUTING" | "SUCCEEDED" | "FAILED" | "EXPIRED" | "CANCELLED";
+                /** @description Only requests with this policy decision. */
+                decision?: "AUTHORIZE" | "REQUIRE_HUMAN_APPROVAL" | "DENY";
+                /** @description Only this agent's requests (lowercase hyphenated). Humans only: an agent caller sending it gets `422 forbidden_field`. */
+                agent_id?: string;
+                /** @description Page size. Digits only. */
+                limit?: number;
+                /** @description Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`). */
+                cursor?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1864,11 +2058,29 @@ export interface operations {
     create_purchase_request_v1_purchase_requests_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Sent exactly once; 1-128 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'; must not contain `agp_` or `grt_` in any letter case. */
+                "Idempotency-Key": string;
+            };
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Merchant Id */
+                    merchant_id: string;
+                    /** Amount Minor */
+                    amount_minor: number;
+                    /** Currency */
+                    currency: string;
+                    /** Purpose */
+                    purpose: string;
+                    /** Description */
+                    description?: string;
+                };
+            };
+        };
         responses: {
             /** @description Created and evaluated */
             201: {
@@ -2023,13 +2235,23 @@ export interface operations {
     approve_purchase_request_v1_purchase_requests__request_id__approve_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Sent exactly once; 1-128 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'; must not contain `agp_` or `grt_` in any letter case. */
+                "Idempotency-Key": string;
+            };
             path: {
                 request_id: string;
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** Note */
+                    note?: string;
+                };
+            };
+        };
         responses: {
             /** @description Approved, or denied by re-evaluation (status, approval.outcome) */
             200: {
@@ -2126,13 +2348,23 @@ export interface operations {
     deny_purchase_request_v1_purchase_requests__request_id__deny_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Sent exactly once; 1-128 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'; must not contain `agp_` or `grt_` in any letter case. */
+                "Idempotency-Key": string;
+            };
             path: {
                 request_id: string;
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** Note */
+                    note?: string;
+                };
+            };
+        };
         responses: {
             /** @description Denied */
             200: {
@@ -2341,13 +2573,29 @@ export interface operations {
     execute_grant_v1_authorizations__grant_id__execute_post: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /** @description Sent exactly once; 1-128 characters from A-Z, a-z, 0-9, '.', '_', ':' and '-'; must not contain `agp_` or `grt_` in any letter case. */
+                "Idempotency-Key": string;
+            };
             path: {
                 grant_id: string;
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Grant Token */
+                    grant_token: string;
+                    /** Merchant Id */
+                    merchant_id: string;
+                    /** Amount Minor */
+                    amount_minor: number;
+                    /** Currency */
+                    currency: string;
+                };
+            };
+        };
         responses: {
             /** @description Claimed; status PENDING */
             202: {
@@ -2592,6 +2840,142 @@ export interface operations {
                 };
             };
             /** @description Unknown or forbidden query parameter */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Authentication cannot complete */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
+    list_audit_events_v1_audit_events_get: {
+        parameters: {
+            query?: {
+                /** @description Only events about this resource type (approvers: purchase requests and holds). */
+                resource_type?: "tenant" | "agent" | "agent_credential" | "tenant_membership" | "policy_version" | "purchase_request" | "spending_reservation" | "authorization_grant" | "execution_attempt";
+                /** @description Only events about this resource (any letter case). */
+                resource_id?: string;
+                /** @description Only this action name, such as `approval.approved`. */
+                action?: string;
+                /** @description Inclusive lower bound. RFC 3339 with an explicit offset and at most microseconds. */
+                occurred_from?: string;
+                /** @description Exclusive upper bound. RFC 3339 with an explicit offset and at most microseconds. */
+                occurred_before?: string;
+                /** @description Page size. Digits only. */
+                limit?: number;
+                /** @description Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`). */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditEventListResponse"];
+                };
+            };
+            /** @description Invalid cursor */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Missing or unusable credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Not a human with tenant_admin or approver, or an approver asking for a resource type it may not read */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Invalid or forbidden query parameter */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Authentication cannot complete */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
+    get_me_v1_humans_me_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The caller */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CurrentHumanResponse"];
+                };
+            };
+            /** @description Missing or unusable credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description An agent, or a person with no principal row */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description A query parameter was sent */
             422: {
                 headers: {
                     [name: string]: unknown;

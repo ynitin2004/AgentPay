@@ -73,6 +73,15 @@ from apps.api.approval_schemas import ApprovalActionBody
 from apps.api.auth import WWW_AUTHENTICATE
 from apps.api.errors import ProblemError
 from apps.api.grant_schemas import GrantIssueResponse, render_grant
+from apps.api.openapi_docs import (
+    cursor_parameter,
+    enum_query_parameter,
+    idempotency_key_header,
+    json_request_body,
+    limit_parameter,
+    openapi_input,
+    uuid_query_parameter,
+)
 from apps.api.pagination import (
     InvalidCursorError,
     PurchaseListFilters,
@@ -159,6 +168,27 @@ _ISSUE_ERRORS: dict[int | str, dict[str, Any]] = {
 _AGENT_LIST_QUERY = frozenset({"status", "decision", "limit", "cursor"})
 _LIST_QUERY = _AGENT_LIST_QUERY | {"agent_id"}
 _DEFAULT_LIMIT = 50
+_LIST_DOCS = openapi_input(
+    parameters=[
+        enum_query_parameter("status", PurchaseStatus, "Only requests in this state."),
+        enum_query_parameter("decision", Decision, "Only requests with this policy decision."),
+        uuid_query_parameter(
+            "agent_id",
+            "Only this agent's requests (lowercase hyphenated). Humans only: an agent caller"
+            " sending it gets `422 forbidden_field`.",
+        ),
+        limit_parameter(minimum=MIN_PAGE_SIZE, maximum=MAX_PAGE_SIZE, default=_DEFAULT_LIMIT),
+        cursor_parameter(),
+    ]
+)
+_CREATE_DOCS = openapi_input(
+    parameters=[idempotency_key_header()],
+    request_body=json_request_body(CreatePurchaseRequestBody, required=True),
+)
+_DECISION_DOCS = openapi_input(
+    parameters=[idempotency_key_header()],
+    request_body=json_request_body(ApprovalActionBody, required=False),
+)
 
 
 def _list_filters(given: AdminRequest[PurchaseReader]) -> tuple[PurchaseListFilters, int]:
@@ -252,6 +282,7 @@ def purchase_requests_router(
             **_READ_ERRORS,
             400: {"description": "Invalid cursor", **_PROBLEM},
         },
+        openapi_extra=_LIST_DOCS,
     )
     def list_purchase_requests(
         given: Annotated[AdminRequest[PurchaseReader], Depends(list_input)],
@@ -334,6 +365,7 @@ def purchase_requests_router(
             201: {"model": PurchaseRequestResponse, "description": "Created and evaluated"},
             **_ERRORS,
         },
+        openapi_extra=_CREATE_DOCS,
     )
     def create_purchase_request(
         given: Annotated[AdminRequest[AgentContext], Depends(create_input)],
@@ -484,6 +516,7 @@ def purchase_requests_router(
             },
             **_DECISION_ERRORS,
         },
+        openapi_extra=_DECISION_DOCS,
     )
     def approve_purchase_request(
         request_id: str, given: Annotated[AdminRequest[ApproverContext], Depends(decision_input)]
@@ -497,6 +530,7 @@ def purchase_requests_router(
             200: {"model": PurchaseRequestResponse, "description": "Denied"},
             **_DECISION_ERRORS,
         },
+        openapi_extra=_DECISION_DOCS,
     )
     def deny_purchase_request(
         request_id: str, given: Annotated[AdminRequest[ApproverContext], Depends(decision_input)]
