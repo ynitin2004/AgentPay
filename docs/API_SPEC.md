@@ -3294,8 +3294,13 @@ import time
 TOLERANCE_SECONDS = 300
 
 
-def verify_delivery(secrets: list[str], headers: dict[str, str], raw_body: bytes,
-                    seen_ids: "DedupeStore", now: int | None = None) -> str:
+def verify_delivery(
+    secrets: list[str],
+    headers: dict[str, str],
+    raw_body: bytes,
+    seen_ids: "DedupeStore",
+    now: int | None = None,
+) -> str:
     """Return "accept", "duplicate" or "reject". `secrets` holds the receiver's current
     whsec_ secret(s); during a rotation it may hold both."""
     webhook_id = headers.get("AgentPay-Webhook-Id", "")
@@ -3305,18 +3310,22 @@ def verify_delivery(secrets: list[str], headers: dict[str, str], raw_body: bytes
         return "reject"
     now = int(time.time()) if now is None else now
     if abs(now - int(timestamp)) > TOLERANCE_SECONDS:
-        return "reject"                      # stale or future-dated: a replay outside the window
+        return "reject"  # stale or future-dated: a replay outside the window
     message = timestamp.encode("ascii") + b"." + raw_body
-    presented = [part.strip()[3:] for part in signature_header.split(",")
-                 if part.strip().startswith("v1=")]
+    presented = [
+        part.strip()[3:] for part in signature_header.split(",") if part.strip().startswith("v1=")
+    ]
     valid = any(
         hmac.compare_digest(
-            hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest(), candidate)
-        for secret in secrets for candidate in presented)
+            hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest(), candidate
+        )
+        for secret in secrets
+        for candidate in presented
+    )
     if not valid:
         return "reject"
     if not seen_ids.add_if_absent(webhook_id, ttl_seconds=86_400):
-        return "duplicate"                   # a replay inside the window, or an at-least-once resend
+        return "duplicate"  # a replay inside the window, or an at-least-once resend
     return "accept"
 ```
 
