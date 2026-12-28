@@ -253,7 +253,13 @@ def test_purchases_continue_while_the_broker_is_paused_and_the_backlog_drains(
     drained: None,
 ) -> None:
     own_settings = settings.model_copy(update={"postgres_db": database.name})
-    world_clock = SettableClock(datetime.now(UTC).replace(microsecond=0))
+    # The world's policy PUT runs on the API's SystemClock, so its outbox row is stamped with
+    # wall time, while purchases, approvals and the publisher run on the test clocks. Starting
+    # those at "now" left the policy row in the future of the publisher's clock whenever the
+    # setup took over a second (machine load), and the first batch claimed nothing (M8-00).
+    # Five minutes ahead, as test_approvals_api does, keeps every wall-clock row due and the
+    # policy in effect; the guard below fails loudly if the setup ever outran that margin.
+    world_clock = SettableClock(datetime.now(UTC).replace(microsecond=0) + timedelta(minutes=5))
     with (
         database.app() as conn,
         TestClient(
@@ -265,9 +271,19 @@ def test_purchases_continue_while_the_broker_is_paused_and_the_backlog_drains(
         registry = CollectorRegistry()
         metrics = OutboxPublisherMetrics(registry)
         clock = MovableClock(world_clock.current + timedelta(seconds=1))
+        with database.app() as check:
+            setup_rows = check.execute(
+                "SELECT count(*), max(created_at) FROM agentpay.outbox_events WHERE tenant_id = %s",
+                (world.tenant_id,),
+            ).fetchone()
+        assert setup_rows is not None
+        assert setup_rows[0] == 1, setup_rows  # the policy event
+        assert setup_rows[1] < clock.now(), (setup_rows, clock.now())
         publisher = _publisher(own_engine, clock, redpanda, metrics)
         # Before the outage the same producer delivers (the policy event of the world's setup).
-        assert publisher.publish_batch().failed == 0
+        # Counted exactly: a batch that claims nothing must not pass as "no failure".
+        before = publisher.publish_batch()
+        assert (before.claimed, before.published, before.failed) == (1, 1, 0), before
         assert _unpublished(database) == []
 
         broker = redpanda.container.get_wrapped_container()
