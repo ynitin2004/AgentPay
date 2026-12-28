@@ -6,6 +6,7 @@ without a safe grant hash key (ADR-124, F-92), or hosted without the redis rate 
 
 from __future__ import annotations
 
+import base64
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +27,12 @@ from agentpay.infrastructure.grant_keyring import (
 )
 from agentpay.infrastructure.jwt_verifier import HumanJwtConfigurationError
 from agentpay.infrastructure.rate_limit import RateLimitConfigurationError
-from agentpay.infrastructure.settings import MissingDatabaseCredentialError, Settings
+from agentpay.infrastructure.settings import (
+    LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY,
+    MissingDatabaseCredentialError,
+    Settings,
+)
+from agentpay.infrastructure.webhook_secret_box import WebhookKeyConfigurationError
 from apps.api import main as api_main
 
 ISSUER = "https://issuer.agentpay.test"
@@ -51,6 +57,8 @@ LOCAL: dict[str, Any] = {
     "postgres_app_password": "agentpay-local-only",
     "grant_hash_key": LOCAL_ONLY_GRANT_KEY,
     "grant_hash_key_id": "local",
+    "webhook_encryption_key": LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY,
+    "webhook_encryption_key_id": "local",
 }
 
 
@@ -70,6 +78,9 @@ def _no_identity_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         "AGENTPAY_GRANT_HASH_KEYS_PREVIOUS",
         "AGENTPAY_RATE_LIMIT_BACKEND",
         "AGENTPAY_RATE_LIMIT_REDIS_TIMEOUT_SECONDS",
+        "AGENTPAY_WEBHOOK_ENCRYPTION_KEY",
+        "AGENTPAY_WEBHOOK_ENCRYPTION_KEY_ID",
+        "AGENTPAY_WEBHOOK_LOCAL_HOSTS",
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -114,6 +125,9 @@ def test_a_missing_application_password_stops_startup() -> None:
 
 
 HOSTED_PEPPER = "hosted-startup-test-pepper-" + "q" * 24
+HOSTED_WEBHOOK_KEY = (
+    base64.urlsafe_b64encode(b"hosted-startup-webhook-key-32-by").decode().rstrip("=")
+)
 
 
 def test_a_hosted_process_without_a_human_key_refuses_to_start() -> None:
@@ -213,6 +227,7 @@ def test_a_hosted_process_starts_with_its_own_strong_grant_key(tmp_path: Path) -
             "credential_pepper": HOSTED_PEPPER,
             "human_jwt_public_key_file": _public_key_file(tmp_path),
             "grant_hash_key": "hosted-startup-test-grant-key-" + "z" * 24,
+            "webhook_encryption_key": HOSTED_WEBHOOK_KEY,
         }
     )
     app = api_main.build_app(_settings(**values))
@@ -229,6 +244,7 @@ def _hosted(tmp_path: Path) -> dict[str, Any]:
             "credential_pepper": HOSTED_PEPPER,
             "human_jwt_public_key_file": _public_key_file(tmp_path),
             "grant_hash_key": "hosted-startup-test-grant-key-" + "z" * 24,
+            "webhook_encryption_key": HOSTED_WEBHOOK_KEY,
         }
     )
 
@@ -284,3 +300,53 @@ def test_uvicorn_runs_without_proxy_header_trust(monkeypatch: pytest.MonkeyPatch
 
     (kwargs,) = calls
     assert kwargs["proxy_headers"] is False
+
+
+# ---- M8-06b: the webhook encryption key (ADR-179, DATA_MODEL §22.5, FAILURE_MATRIX F-129) -----
+
+
+@pytest.mark.parametrize("missing", ["webhook_encryption_key", "webhook_encryption_key_id"])
+def test_webhook_key_required(missing: str) -> None:
+    """F-129: the API refuses to start without the webhook encryption key or its ID."""
+    values = dict(LOCAL)
+    del values[missing]
+    with pytest.raises(WebhookKeyConfigurationError, match="AGENTPAY_WEBHOOK_ENCRYPTION_KEY"):
+        api_main.build_app(_settings(**values))
+
+
+@pytest.mark.parametrize(
+    "key", ["short", base64.b64encode(b"\xfb" * 32).decode()], ids=["short", "std-alphabet"]
+)
+def test_a_malformed_webhook_key_stops_startup_without_echo(key: str) -> None:
+    with pytest.raises(WebhookKeyConfigurationError) as refused:
+        api_main.build_app(_settings(**(LOCAL | {"webhook_encryption_key": key})))
+    assert key not in str(refused.value)
+
+
+def test_the_unpadded_local_webhook_literal_starts_a_local_api() -> None:
+    assert not LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY.endswith("=")
+    app = api_main.build_app(_settings(**LOCAL))
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("key", "rule"),
+    [
+        (LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY, "the local-only literal"),
+        (LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY + "=", "the local-only literal"),
+        (
+            base64.urlsafe_b64encode(b"hosted-startup-test-grant-key-zz").decode().rstrip("="),
+            "the grant hash key",
+        ),
+    ],
+    ids=["local-literal", "local-literal-padded", "equal-to-grant-key-bytes"],
+)
+def test_a_hosted_process_refuses_a_reused_webhook_key(tmp_path: Path, key: str, rule: str) -> None:
+    values = _hosted(tmp_path) | {"webhook_encryption_key": key}
+    if rule == "the grant hash key":
+        # A 32-byte grant key whose bytes are the decoded webhook key.
+        values["grant_hash_key"] = "hosted-startup-test-grant-key-zz"
+    with pytest.raises(WebhookKeyConfigurationError, match=f"differ from {rule}") as refused:
+        api_main.build_app(_settings(**values))
+    assert key not in str(refused.value)

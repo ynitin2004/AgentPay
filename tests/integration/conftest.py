@@ -29,7 +29,12 @@ import psycopg
 import pytest
 from psycopg import sql
 
-from agentpay.infrastructure.settings import APP_ROLE, MIGRATION_ROLE, Settings
+from agentpay.infrastructure.settings import (
+    APP_ROLE,
+    LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY,
+    MIGRATION_ROLE,
+    Settings,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BOOTSTRAP_SCRIPT = REPO_ROOT / "infra" / "postgres" / "bootstrap-roles.sh"
@@ -83,6 +88,10 @@ class PostgresInstance:
             "postgres_db": DATABASE,
             "postgres_app_password": self.app_password,
             "postgres_migration_password": self.migration_password,
+            # M8-06b (ADR-179, F-129): the API refuses to start without a webhook encryption
+            # key; the local-only literal is accepted outside hosted, as in Compose and CI.
+            "webhook_encryption_key": LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY,
+            "webhook_encryption_key_id": "local",
         }
         values.update(overrides or {})
         return Settings(_env_file=None, **values)  # type: ignore[arg-type,call-arg]

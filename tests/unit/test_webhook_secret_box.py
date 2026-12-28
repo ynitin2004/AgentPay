@@ -281,3 +281,28 @@ def test_hosted_refuses_listed_values_as_text_or_bytes() -> None:
 def test_refused_values_apply_only_when_hosted() -> None:
     assert load(hosted=False, refused={"the local-only literal": KEY_TEXT.encode()}).key_id
     assert load(hosted=True, refused={"the grant hash key": b"something else"}).key_id
+
+
+# ---- M8-06b: the settings literal is unpadded base64url (M8-06a) --------------------------
+
+
+def test_the_unpadded_local_literal_builds_a_box_outside_hosted() -> None:
+    from agentpay.infrastructure.settings import LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY
+
+    assert not LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY.endswith("=")
+    b = load(LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY)
+    assert open_(b, sealed(b)).reveal() == PLAINTEXT
+
+
+@pytest.mark.parametrize("padding", ["", "="])
+def test_hosted_refuses_the_local_literal_even_when_the_caller_does_not_list_it(
+    padding: str,
+) -> None:
+    from agentpay.infrastructure.settings import LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY
+
+    key = LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY + padding
+    with pytest.raises(
+        WebhookKeyConfigurationError, match="differ from the local-only literal"
+    ) as caught:
+        load(key, hosted=True)
+    assert LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY not in str(caught.value)

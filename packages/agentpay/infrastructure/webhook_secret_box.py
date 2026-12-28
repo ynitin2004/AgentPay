@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from agentpay.domain.secret import Secret
 from agentpay.events.webhooks import SIGNING_SECRET_PREFIX, is_signing_secret
+from agentpay.infrastructure.settings import LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY
 
 KEY_SETTING: Final = "AGENTPAY_WEBHOOK_ENCRYPTION_KEY"
 KEY_ID_SETTING: Final = "AGENTPAY_WEBHOOK_ENCRYPTION_KEY_ID"
@@ -73,6 +74,13 @@ def new_signing_secret() -> Secret:
     """``whsec_`` and 43 base64url characters: 32 bytes from the OS CSPRNG, unpadded
     (API_SPEC §21.9.1)."""
     return Secret(SIGNING_SECRET_PREFIX + secrets.token_urlsafe(SIGNING_SECRET_RANDOM_BYTES))
+
+
+class SigningSecrets:
+    """Implements ``agentpay.application.ports.SigningSecretGenerator``."""
+
+    def new_signing_secret(self) -> Secret:
+        return new_signing_secret()
 
 
 def associated_data(tenant_id: UUID, endpoint_id: UUID, secret_id: UUID) -> bytes:
@@ -192,7 +200,9 @@ def webhook_secret_box_from_values(
     closed). ``key`` is the setting's text as a ``Secret``. ``refused_when_hosted`` maps a
     description (for example ``"the local-only literal"``, ``"the credential pepper"``, ``"the
     grant hash key"``) to raw bytes the key must not equal when ``hosted``; it is compared both
-    with the setting's text and with the decoded key."""
+    with the setting's text and with the decoded key. The local-only literal
+    (``LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY``, unpadded base64url) is always refused when
+    ``hosted``, whether or not the caller lists it."""
     if key is None:
         raise WebhookKeyConfigurationError(f"{KEY_SETTING} is not set")
     if key_id is None:
@@ -214,7 +224,11 @@ def webhook_secret_box_from_values(
     raw = _decode_key(text)
     if hosted:
         encoded = text.encode("ascii")
-        for description, value in refused_when_hosted.items():
+        refused = {
+            "the local-only literal": _decode_key(LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY),
+            **refused_when_hosted,
+        }
+        for description, value in refused.items():
             if not isinstance(value, bytes):
                 raise TypeError("refused values are bytes")
             if hmac.compare_digest(encoded, value) or hmac.compare_digest(raw, value):

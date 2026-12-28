@@ -50,6 +50,10 @@ class AuditAction(StrEnum):
     EXECUTION_RECONCILIATION_REQUIRED = "execution.reconciliation_required"
     # M6-00b: the platform operator's resolve-execution, actor operator (DATA_MODEL §20.15).
     EXECUTION_RECONCILIATION_RESOLVED = "execution.reconciliation_resolved"
+    # M8 webhook endpoints, actor the tenant admin (DATA_MODEL §22.11, API_SPEC §21.11.2).
+    WEBHOOK_ENDPOINT_CREATED = "webhook_endpoint.created"
+    WEBHOOK_ENDPOINT_SECRET_ROTATED = "webhook_endpoint.secret_rotated"  # noqa: S105 - an action name
+    WEBHOOK_ENDPOINT_DISABLED = "webhook_endpoint.disabled"
 
 
 class ResourceType(StrEnum):
@@ -65,6 +69,8 @@ class ResourceType(StrEnum):
     # ADR-137: only R17 names these; every other M5 row is about the purchase request.
     AUTHORIZATION_GRANT = "authorization_grant"
     EXECUTION_ATTEMPT = "execution_attempt"
+    # DATA_MODEL §22.10 step 4 (054dda388d6a).
+    WEBHOOK_ENDPOINT = "webhook_endpoint"
 
 
 _APPROVE_KEYS = frozenset(
@@ -220,6 +226,13 @@ METADATA_KEYS: dict[AuditAction, frozenset[str]] = {
             "reservation_status",
         }
     ),
+    # M8 (DATA_MODEL §22.11): never the secret, a ciphertext or the full URL, whose query
+    # string may carry a receiver-side token; url_host only.
+    AuditAction.WEBHOOK_ENDPOINT_CREATED: frozenset({"url_host", "event_types", "secret_id"}),
+    AuditAction.WEBHOOK_ENDPOINT_SECRET_ROTATED: frozenset(
+        {"secret_id", "previous_secret_id", "previous_secret_expires_at"}
+    ),
+    AuditAction.WEBHOOK_ENDPOINT_DISABLED: frozenset({"cancelled_delivery_count"}),
 }
 
 AUTH_REJECTED_REASONS = frozenset({"credential_expired", "credential_rotated", "agent_revoked"})
@@ -295,6 +308,20 @@ SERVER_OWNED_FIELDS = frozenset(
         "claimed_at",
         "consumed_at",
         "completed_at",
+        # M8 additions (API_SPEC §21.11.4). `current_secret_id` is accepted only in the rotate
+        # body and is not server-owned.
+        "webhook_endpoint_id",
+        "secret_id",
+        "secret_created_at",
+        "previous_secret_id",
+        "previous_secret_expires_at",
+        "disabled_at",
+        "delivery_id",
+        "last_attempt_at",
+        "next_attempt_at",
+        "last_response_status",
+        "last_failure",
+        "signature",
     }
 )
 """API_SPEC §1.4: names a caller can never set, except where an endpoint allows one. The API

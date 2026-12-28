@@ -7,6 +7,7 @@ import logging
 import uvicorn
 from fastapi import FastAPI
 
+from agentpay.domain.secret import Secret
 from agentpay.infrastructure.clock import SystemClock
 from agentpay.infrastructure.credential_keyring import credential_keyring_from_settings
 from agentpay.infrastructure.db.engine import create_app_engine
@@ -21,6 +22,10 @@ from agentpay.infrastructure.jwt_verifier import (
     human_token_verifier_from_settings,
 )
 from agentpay.infrastructure.settings import Settings
+from agentpay.infrastructure.webhook_secret_box import (
+    WebhookSecretBox,
+    webhook_secret_box_from_values,
+)
 from agentpay.observability.logging import configure_logging
 from agentpay.observability.metrics import BusinessMetrics, HttpMetrics
 from agentpay.observability.tracing import configure_tracing, shutdown_tracing
@@ -34,6 +39,7 @@ from apps.api.app import (
     policy_services,
     purchase_services,
     rate_limiter,
+    webhook_services,
 )
 
 logger = logging.getLogger("agentpay.api.startup")
@@ -49,9 +55,11 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     ``MissingDatabaseCredentialError``; and missing or unsafe grant hash keys raise
     ``GrantKeyConfigurationError`` (ADR-124, F-92); and a ``hosted`` environment with a
     rate-limit backend other than ``redis`` is refused by ``Settings`` and again by
-    ``RateLimitConfigurationError`` (ADR-145 (5), F-110). Without a human-token key in ``local`` or
-    ``test`` the process starts, logs a WARNING, and answers every JWT ``503`` (DATA_MODEL §6,
-    "Key missing").
+    ``RateLimitConfigurationError`` (ADR-145 (5), F-110); and a missing or malformed webhook
+    encryption key or key ID, or in ``hosted`` one equal to the local-only literal, the pepper
+    or the grant key, raises ``WebhookKeyConfigurationError`` (ADR-179, F-129). Without a
+    human-token key in ``local`` or ``test`` the process starts, logs a WARNING, and answers
+    every JWT ``503`` (DATA_MODEL §6, "Key missing").
     """
     settings = settings or Settings()
     configure_logging(settings.log_level)
@@ -70,6 +78,9 @@ def build_app(settings: Settings | None = None) -> FastAPI:
     business = BusinessMetrics(metrics.registry, business_metric_catalogue())
     # Counts committed audit records by action (ADR-152); otherwise the plain unit of work.
     uow_factory = observed_unit_of_work_factory(engine, business)
+    # ADR-179, F-129: a missing, malformed or (hosted) reused webhook encryption key refuses to
+    # start. Checked after the grant keys so their refusals keep their order.
+    webhook_box = webhook_secret_box(settings)
     # ADR-145: always built; the disabled backend skips step 3a. Redis is not contacted here,
     # so the API starts while it is down and each class then fails open or closed.
     limiter = rate_limiter(settings, metrics)
@@ -112,6 +123,31 @@ def build_app(settings: Settings | None = None) -> FastAPI:
             metrics.rejection_record_failures,
             metrics.security_events,
         ),
+        webhooks=webhook_services(
+            uow_factory,
+            webhook_box,
+            metrics.rejection_record_failures,
+            metrics.security_events,
+            local_hosts=settings.webhook_local_host_names,
+        ),
+    )
+
+
+def webhook_secret_box(settings: Settings) -> WebhookSecretBox:
+    """The sealing box, or ``WebhookKeyConfigurationError`` (ADR-179, DATA_MODEL §22.5). When
+    hosted, the key must differ from the local-only literal (always refused by the box), the
+    credential pepper and the grant hash key; the message names the setting, never a value."""
+    refused: dict[str, bytes] = {}
+    if settings.credential_pepper is not None:
+        refused["the credential pepper"] = settings.credential_pepper.get_secret_value().encode()
+    if settings.grant_hash_key is not None:
+        refused["the grant hash key"] = settings.grant_hash_key.get_secret_value().encode()
+    key = settings.webhook_encryption_key
+    return webhook_secret_box_from_values(
+        None if key is None else Secret(key.get_secret_value()),
+        settings.webhook_encryption_key_id,
+        hosted=settings.environment == "hosted",
+        refused_when_hosted=refused,
     )
 
 

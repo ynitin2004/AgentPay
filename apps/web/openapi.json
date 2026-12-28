@@ -2163,7 +2163,8 @@
                 "purchase_request",
                 "spending_reservation",
                 "authorization_grant",
-                "execution_attempt"
+                "execution_attempt",
+                "webhook_endpoint"
               ]
             }
           },
@@ -2229,6 +2230,563 @@
             }
           }
         ]
+      }
+    },
+    "/v1/webhook-endpoints": {
+      "post": {
+        "tags": [
+          "webhook-endpoints"
+        ],
+        "summary": "Register a webhook endpoint; its signing secret is shown once.",
+        "operationId": "register_webhook_endpoint_v1_webhook_endpoints_post",
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedWebhookEndpointResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key is not accepted",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "url": {
+                    "title": "Url",
+                    "type": "string"
+                  },
+                  "event_types": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "title": "Event Types",
+                    "type": "array"
+                  }
+                },
+                "required": [
+                  "url",
+                  "event_types"
+                ],
+                "title": "RegisterWebhookEndpointRequest",
+                "type": "object"
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "webhook-endpoints"
+        ],
+        "summary": "List the tenant's webhook endpoints, newest first, by keyset cursor.",
+        "operationId": "list_webhook_endpoints_v1_webhook_endpoints_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookEndpointListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Invalid cursor",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Only endpoints in this state.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "ACTIVE",
+                "DISABLED"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size. Digits only.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/webhook-endpoints/{webhook_endpoint_id}": {
+      "get": {
+        "tags": [
+          "webhook-endpoints"
+        ],
+        "summary": "One webhook endpoint of the caller's tenant (never its secret).",
+        "operationId": "get_webhook_endpoint_v1_webhook_endpoints__webhook_endpoint_id__get",
+        "parameters": [
+          {
+            "name": "webhook_endpoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Webhook Endpoint Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookEndpointResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such webhook endpoint in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/webhook-endpoints/{webhook_endpoint_id}/deliveries": {
+      "get": {
+        "tags": [
+          "webhook-endpoints"
+        ],
+        "summary": "Delivery attempts of one webhook endpoint, newest first.",
+        "operationId": "list_webhook_deliveries_v1_webhook_endpoints__webhook_endpoint_id__deliveries_get",
+        "parameters": [
+          {
+            "name": "webhook_endpoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Webhook Endpoint Id"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Only deliveries in this state.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "PENDING",
+                "SUCCEEDED",
+                "DEAD",
+                "CANCELLED"
+              ]
+            }
+          },
+          {
+            "name": "event_type",
+            "in": "query",
+            "required": false,
+            "description": "Only deliveries of this event type.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "purchase_request.created",
+                "purchase_request.approved",
+                "purchase_request.denied",
+                "purchase_request.cancelled",
+                "purchase_request.expired",
+                "grant.issued",
+                "execution.requested",
+                "execution.succeeded",
+                "execution.failed",
+                "execution.reconciliation_required"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Page size. Digits only.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`).",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookDeliveryListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such webhook endpoint in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Invalid cursor",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/webhook-endpoints/{webhook_endpoint_id}/disable": {
+      "post": {
+        "tags": [
+          "webhook-endpoints"
+        ],
+        "summary": "Disable a webhook endpoint (terminal); pending deliveries are cancelled.",
+        "operationId": "disable_webhook_endpoint_v1_webhook_endpoints__webhook_endpoint_id__disable_post",
+        "parameters": [
+          {
+            "name": "webhook_endpoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Webhook Endpoint Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookEndpointResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key is not accepted",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such webhook endpoint in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/webhook-endpoints/{webhook_endpoint_id}/rotate-secret": {
+      "post": {
+        "tags": [
+          "webhook-endpoints"
+        ],
+        "summary": "Issue a new signing secret (shown once); the old one signs for one more hour.",
+        "operationId": "rotate_webhook_secret_v1_webhook_endpoints__webhook_endpoint_id__rotate_secret_post",
+        "parameters": [
+          {
+            "name": "webhook_endpoint_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Webhook Endpoint Id"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedWebhookEndpointResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key is not accepted",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such webhook endpoint in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "current_secret_id": {
+                    "title": "Current Secret Id",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "current_secret_id"
+                ],
+                "title": "RotateWebhookSecretRequest",
+                "type": "object"
+              }
+            }
+          }
+        }
       }
     },
     "/v1/humans/me": {
@@ -3078,6 +3636,83 @@
         "title": "IssuedCredentialResponse",
         "description": "The credential of a ``201`` from register or rotate: the only place ``secret`` appears\n(API_SPEC §3.2). Built only after the transaction committed; never logged."
       },
+      "IssuedWebhookEndpointResponse": {
+        "properties": {
+          "webhook_endpoint_id": {
+            "type": "string",
+            "title": "Webhook Endpoint Id"
+          },
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "event_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Event Types"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "secret_id": {
+            "type": "string",
+            "title": "Secret Id"
+          },
+          "secret_created_at": {
+            "type": "string",
+            "title": "Secret Created At"
+          },
+          "previous_secret_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Secret Expires At"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "disabled_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disabled At"
+          },
+          "secret": {
+            "type": "string",
+            "title": "Secret"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "webhook_endpoint_id",
+          "url",
+          "event_types",
+          "status",
+          "secret_id",
+          "secret_created_at",
+          "previous_secret_expires_at",
+          "created_at",
+          "disabled_at",
+          "secret"
+        ],
+        "title": "IssuedWebhookEndpointResponse",
+        "description": "The ``201`` of create (§21.3) and rotate (§21.5.2): the only place ``secret`` appears.\nBuilt only after the transaction committed; never logged or stored."
+      },
       "PolicyLimitResponse": {
         "properties": {
           "currency": {
@@ -3647,6 +4282,236 @@
           "created_at"
         ],
         "title": "TenantResponse"
+      },
+      "WebhookDeliveryListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookDeliveryResponse"
+            },
+            "type": "array",
+            "title": "Data"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor"
+        ],
+        "title": "WebhookDeliveryListResponse"
+      },
+      "WebhookDeliveryResponse": {
+        "properties": {
+          "delivery_id": {
+            "type": "string",
+            "title": "Delivery Id"
+          },
+          "event_id": {
+            "type": "string",
+            "title": "Event Id"
+          },
+          "event_type": {
+            "type": "string",
+            "title": "Event Type"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "attempt_count": {
+            "type": "integer",
+            "title": "Attempt Count"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "last_attempt_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Attempt At"
+          },
+          "next_attempt_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Attempt At"
+          },
+          "last_response_status": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Response Status"
+          },
+          "last_failure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Failure"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "delivery_id",
+          "event_id",
+          "event_type",
+          "status",
+          "attempt_count",
+          "created_at",
+          "last_attempt_at",
+          "next_attempt_at",
+          "last_response_status",
+          "last_failure",
+          "completed_at"
+        ],
+        "title": "WebhookDeliveryResponse",
+        "description": "One delivery (API_SPEC §21.4.3): never a body, header, signature, timestamp sent,\nsecret, resolved address or receiver text."
+      },
+      "WebhookEndpointListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/WebhookEndpointResponse"
+            },
+            "type": "array",
+            "title": "Data"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor"
+        ],
+        "title": "WebhookEndpointListResponse"
+      },
+      "WebhookEndpointResponse": {
+        "properties": {
+          "webhook_endpoint_id": {
+            "type": "string",
+            "title": "Webhook Endpoint Id"
+          },
+          "url": {
+            "type": "string",
+            "title": "Url"
+          },
+          "event_types": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Event Types"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "secret_id": {
+            "type": "string",
+            "title": "Secret Id"
+          },
+          "secret_created_at": {
+            "type": "string",
+            "title": "Secret Created At"
+          },
+          "previous_secret_expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Previous Secret Expires At"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "disabled_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Disabled At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "webhook_endpoint_id",
+          "url",
+          "event_types",
+          "status",
+          "secret_id",
+          "secret_created_at",
+          "previous_secret_expires_at",
+          "created_at",
+          "disabled_at"
+        ],
+        "title": "WebhookEndpointResponse",
+        "description": "The endpoint representation without ``secret`` (API_SPEC §21.2)."
       }
     }
   }

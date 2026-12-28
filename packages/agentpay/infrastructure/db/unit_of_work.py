@@ -32,6 +32,7 @@ from agentpay.infrastructure.db.repositories import (
     SqlSpendingReservationRepository,
     SqlTenantMembershipRepository,
     SqlTenantRepository,
+    SqlWebhookEndpointRepository,
 )
 
 # PostgreSQL lock_not_available: SET LOCAL lock_timeout expired while waiting on a row.
@@ -65,6 +66,7 @@ class SqlUnitOfWork:
         self._authorization_grants: SqlAuthorizationGrantRepository | None = None
         self._execution_attempts: SqlExecutionAttemptRepository | None = None
         self._outbox_events: SqlOutboxEventRepository | None = None
+        self._webhook_endpoints: SqlWebhookEndpointRepository | None = None
         self._lock_timeout_error: type[ApplicationError] | None = None
         self._committed = False
 
@@ -96,6 +98,7 @@ class SqlUnitOfWork:
         self._authorization_grants = SqlAuthorizationGrantRepository(connection)
         self._execution_attempts = SqlExecutionAttemptRepository(connection)
         self._outbox_events = SqlOutboxEventRepository(connection)
+        self._webhook_endpoints = SqlWebhookEndpointRepository(connection)
         return self
 
     def __exit__(
@@ -244,6 +247,12 @@ class SqlUnitOfWork:
         if self._outbox_events is None:
             raise RuntimeError("the unit of work has not been entered")
         return self._outbox_events
+
+    @property
+    def webhook_endpoints(self) -> SqlWebhookEndpointRepository:
+        if self._webhook_endpoints is None:
+            raise RuntimeError("the unit of work has not been entered")
+        return self._webhook_endpoints
 
 
 def sql_unit_of_work_factory(engine: sa.Engine) -> UnitOfWorkFactory:

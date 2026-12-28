@@ -30,6 +30,7 @@ from agentpay.application.repositories import (
     SpendingReservationRepository,
     TenantMembershipRepository,
     TenantRepository,
+    WebhookEndpointRepository,
 )
 
 
@@ -112,6 +113,11 @@ class UnitOfWork(Protocol):
     def outbox_events(self) -> OutboxEventRepository:
         """Written only through ``agentpay.application.outbox.record_event``."""
         ...
+
+    # ---- M8 (DATA_MODEL §22.6) ----
+
+    @property
+    def webhook_endpoints(self) -> WebhookEndpointRepository: ...
 
 
 UnitOfWorkFactory = Callable[[], UnitOfWork]

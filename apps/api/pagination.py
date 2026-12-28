@@ -343,3 +343,69 @@ def _agent_id(value: object) -> uuid.UUID:
     if str(parsed) != value:
         _refuse("bad position")
     return parsed
+
+
+# ---- M8 webhook endpoints and deliveries (API_SPEC §21.4.1, §21.4.3) -------------------------
+
+_WEBHOOK_ENDPOINT_KEYS = frozenset({"v", "c", "i", "ws"})
+_WEBHOOK_DELIVERY_KEYS = frozenset({"v", "c", "i", "ds", "de"})
+
+
+def _encode(payload: dict[str, Any]) -> str:
+    text = json.dumps(payload, separators=(",", ":"))
+    return base64.urlsafe_b64encode(text.encode("ascii")).decode("ascii").rstrip("=")
+
+
+def encode_webhook_endpoint_cursor(
+    created_at: datetime, endpoint_id: uuid.UUID, status: str | None
+) -> str:
+    """The endpoint-list cursor: base64url of ``{"v":1,"c":"<created_at>","i":"<id>",
+    "ws":<status|null>}``. Key names differ from every other list's, so no cursor is accepted
+    by another list."""
+    return _encode(
+        {"v": CURSOR_VERSION, "c": audit_timestamp(created_at), "i": str(endpoint_id), "ws": status}
+    )
+
+
+def decode_webhook_endpoint_cursor(cursor: str, status: str | None) -> tuple[datetime, uuid.UUID]:
+    """The ``(created_at, endpoint_id)`` position, or ``InvalidCursorError`` when the cursor is
+    malformed or was issued for another ``status`` filter."""
+    return _decode_bound(cursor, _WEBHOOK_ENDPOINT_KEYS, {"ws": status})
+
+
+def encode_webhook_delivery_cursor(
+    created_at: datetime, delivery_id: uuid.UUID, status: str | None, event_type: str | None
+) -> str:
+    """The delivery-list cursor: base64url of ``{"v":1,"c":"<created_at>","i":"<id>",
+    "ds":<status|null>,"de":<event_type|null>}``."""
+    return _encode(
+        {
+            "v": CURSOR_VERSION,
+            "c": audit_timestamp(created_at),
+            "i": str(delivery_id),
+            "ds": status,
+            "de": event_type,
+        }
+    )
+
+
+def decode_webhook_delivery_cursor(
+    cursor: str, status: str | None, event_type: str | None
+) -> tuple[datetime, uuid.UUID]:
+    return _decode_bound(cursor, _WEBHOOK_DELIVERY_KEYS, {"ds": status, "de": event_type})
+
+
+def _decode_bound(
+    cursor: str, keys: frozenset[str], filters: dict[str, str | None]
+) -> tuple[datetime, uuid.UUID]:
+    payload = _payload(cursor)
+    if set(payload) != keys:
+        _refuse("unexpected keys")
+    version = payload["v"]
+    if type(version) is not int or version != CURSOR_VERSION:
+        _refuse("unsupported version")
+    created_at = _timestamp(payload["c"])
+    row_id = _agent_id(payload["i"])
+    if {name: payload[name] for name in filters} != filters:
+        _refuse("issued for a different filter")
+    return created_at, row_id

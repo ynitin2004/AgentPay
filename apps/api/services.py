@@ -1,6 +1,6 @@
 """The use cases the routers call; built by the composition root (``apps.api.app``:
 ``identity_admin_services``, ``policy_services``, ``purchase_services``, ``grant_services``,
-``audit_services``)."""
+``audit_services``, ``webhook_services``)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from agentpay.application.create_policy_version import CreatePolicyVersion
 from agentpay.application.create_purchase_request import CreatePurchaseRequest
 from agentpay.application.create_tenant import CreateTenant
 from agentpay.application.deny_purchase_request import DenyPurchaseRequest
+from agentpay.application.disable_webhook_endpoint import DisableWebhookEndpoint
 from agentpay.application.execute_grant import ExecuteGrant
 from agentpay.application.get_agent import GetAgent
 from agentpay.application.get_current_policy import GetCurrentPolicy
@@ -23,11 +24,15 @@ from agentpay.application.list_approval_queue import ListApprovalQueue
 from agentpay.application.list_audit_events import ListAuditEvents
 from agentpay.application.list_policy_versions import ListPolicyVersions
 from agentpay.application.list_purchase_requests import ListPurchaseRequests
+from agentpay.application.list_webhook_deliveries import ListWebhookDeliveries
+from agentpay.application.list_webhook_endpoints import GetWebhookEndpoint, ListWebhookEndpoints
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.application.register_agent import RegisterAgent
+from agentpay.application.register_webhook_endpoint import RegisterWebhookEndpoint
 from agentpay.application.revoke_agent import RevokeAgent
 from agentpay.application.revoke_grant import RevokeGrant
 from agentpay.application.rotate_credential import RotateCredential
+from agentpay.application.rotate_webhook_secret import RotateWebhookSecret
 from agentpay.application.update_agent import UpdateAgent
 
 
@@ -86,4 +91,18 @@ class AuditServices:
     """What the audit-history route calls (API_SPEC §19, ADR-169)."""
 
     list_audit_events: ListAuditEvents
+    record_rejection: RecordRejection
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookServices:
+    """What the webhook-endpoint routes call (API_SPEC §21.2-§21.5, DATA_MODEL §22.6). Built
+    only with a loaded ``WebhookSecretBox`` (ADR-179); the API only seals."""
+
+    register_webhook_endpoint: RegisterWebhookEndpoint
+    list_webhook_endpoints: ListWebhookEndpoints
+    get_webhook_endpoint: GetWebhookEndpoint
+    disable_webhook_endpoint: DisableWebhookEndpoint
+    rotate_webhook_secret: RotateWebhookSecret
+    list_webhook_deliveries: ListWebhookDeliveries
     record_rejection: RecordRejection
