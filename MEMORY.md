@@ -26,11 +26,17 @@ Date every environment fact. Delete entries that stop being true; do not append 
   M4 (human approvals) merged to `main` (PR #5, `1c09ebc`). Report: `docs/reports/M4.md`.
   M5 (grants and execution, merchant simulator, execution worker) merged to `main` (PR #6, `e444ccf`).
   Report: `docs/reports/M5.md`.
-  M6 (events, observability, recovery) complete on branch `m6/events` (2026-12-24); not merged
-  until the user merges the PR; tag `v0.1.0` (M6-11) waits for the user. Report: `docs/reports/M6.md`.
+  M6 (events, observability, recovery) merged (PR #7, 2026-12-28); `main` tagged `v0.1.0`. Report: `docs/reports/M6.md`.
   Observability profile: `make obs-up`; Grafana 3300, Prometheus 9390, Jaeger 16686, OTLP 4318.
-  Benchmarks: `make bench-m6` (`scripts/bench_m6.py`). Next: M7 (approval console), first task `GET /v1/audit-events`.
-  Migrations head: `083e20abea67` (M6: outbox_events, consumer_inbox, reconciliation exit). M5 was `3ce4f2d51d45` (grants, executions, nine-state requests,
+  Benchmarks: `make bench-m6` (`scripts/bench_m6.py`).
+  M7 (approval console) on branch `m7/console` (2026-12-28); not merged until the user merges the PR.
+  Report: `docs/reports/M7.md`. Console in `apps/web` (Next.js, npm, runs on the host): `make web-install`,
+  `web-lint`, `web-test`, `web-e2e`, `web-api` (re-export OpenAPI + regenerate types); dev server on
+  127.0.0.1:3000, Playwright e2e on 3100; live suite `apps/web/e2e-live/` (see TESTING.md). Local sign-in:
+  `make dev-auth-up` starts the `local`-profile dev token service on 127.0.0.1:8095 (ADR-164/172).
+  **An existing local Postgres volume needs `make bootstrap-roles` once before the M7 migration**
+  (role `agentpay_token_service`, ADR-166); otherwise `make up` stops at `migrate`.
+  Migrations head: `7d3e5a91c2b4` (M7: audit resource index, token-service column grants). M6 was `083e20abea67` (outbox_events, consumer_inbox, reconciliation exit). M5 was `3ce4f2d51d45` (grants, executions, nine-state requests,
   scope backfill, `grt_` backstops, audit resource types `authorization_grant`/`execution_attempt`).
   M4 was `69a91957fb9a` (approvals, request
   `expires_at`, human idempotency records), M3 `f86fd9327d90`, M2 `f4472ce48603`. A worker process
