@@ -34,13 +34,17 @@ the outbox write in every state-changing transaction, the publisher and consumer
 event-path dispatch, the operator resolution of `RECONCILIATION_REQUIRED`, retention, and
 reconciliation (g). It follows ADR-138 to ADR-148 (all accepted 2026-12-24). §20.12 extends §19.17.
 
+**M7 (2026-12-28)** adds §21: the audit-events read and its one new index, the `GET
+/v1/humans/me` read, and the dev token service's database role. No table, column or constraint
+changes. It follows ADR-164 to ADR-171 (accepted 2026-12-28).
+
 Contents: 1 Conventions · 2 Identity invariants · 3 Tables · 4 Privileges · 5 Agent credential
 hashing · 6 Human token verification · 7 Authentication-path writes · 8 State machines ·
 9 Transaction boundaries · 10 Lock order · 11 Audit and security-event catalogue ·
 12 Constraint-to-error mapping · 13 Settings · 14 Layer placement · 15 Open items ·
 16 M2: policies, purchase requests, idempotency · 17 M3: budget buckets and reservations ·
 18 M4: approvals and request expiry · 19 M5: grants, execution, simulator store ·
-20 M6: outbox, inbox, events, recovery
+20 M6: outbox, inbox, events, recovery · 21 M7: audit read, humans/me, token-service role
 
 ---
 
@@ -4425,3 +4429,213 @@ Resource: the purchase request (§19.16 rule). No schema change (`operator` exis
 | DM-25 | Unauthenticated floods are not rate limited (each writes a `security_events` row) | ADR-145 residual risk; proxy limit by client address in M9 |
 | DM-26 | `--send-if-unknown` may complete a purchase long after its claim (the request stays `EXECUTING`, which never expires, A19) | ADR-144: operator's explicit choice; needs the user's answer |
 | DM-27 | Outbox rows of a tenant are not tenant-filtered when read by the publisher | Platform worker job (§20.1); no API path reads the table |
+
+---
+
+## 21. M7: audit read, humans/me, token-service role (2026-12-28)
+
+Sources: API_SPEC §19 (`GET /v1/audit-events`, §19.1a approver restriction, §19.10 `GET
+/v1/humans/me`); CONSOLE §4 (dev sign-in); ADR-164 to ADR-171. M7 adds **no table, column,
+constraint, trigger, state, transition, lock or outbox event**. It adds one index, one role's
+privileges, and three read paths.
+
+### 21.1 Invariants touched
+
+| # | Invariant | Enforced by |
+| --- | --- | --- |
+| INV-6 | No cross-tenant audit read | Repository method takes `tenant_id` from the principal as a required argument; the statement's first predicate is `tenant_id = :t`; the cursor carries no tenant (ADR-065) |
+| INV-7 | Audit rows stay append-only | Unchanged (§4: `agentpay_app` has no UPDATE/DELETE on `audit_events`); the read path is SELECT only |
+| AR-1 | An approver-only caller never receives a row outside `{purchase_request, spending_reservation}` | Use case passes the visible set as a SQL predicate (ADR-167); a foreign explicit `resource_type` is refused before the query (§19.1a) |
+| AR-2 | No `idempotency_key_sha256`, and no key outside the write allow-list, is returned | `visible_metadata` in `agentpay.audit` (ADR-169 (3)); unit test on the lists |
+| AR-3 | The token service can read only principal subjects, memberships' role flags and tenant names, and write nothing | Column-level grants (§21.4); `scripts/verify_db_roles.py` |
+
+### 21.2 `GET /v1/audit-events` read (M7-00b; ADR-169)
+
+One statement per page, as `agentpay_app`, in a read-only transaction (or autocommit); no lock, no
+network call, nothing written. Repository method `AuditEventReader.list_for_tenant` in
+`infrastructure/db/repositories.py`:
+
+```sql
+SELECT id, created_at, actor_type, actor_id, action, resource_type, resource_id,
+       correlation_id, metadata
+FROM agentpay.audit_events
+WHERE tenant_id = :tenant_id
+  [AND resource_type = ANY(:visible_resource_types)]  -- approver-only callers, no resource_type filter (ADR-167)
+  [AND resource_type = :resource_type]
+  [AND resource_id = :resource_id]                    -- only with resource_type (API_SPEC §19.2)
+  [AND action = :action]
+  [AND created_at >= :occurred_from]
+  [AND created_at <  :occurred_before]
+  [AND (created_at, id) < (:after_created_at, :after_id)]   -- cursor position
+ORDER BY created_at DESC, id DESC
+LIMIT :limit + 1;
+```
+
+- `tenant_id` is never selected into the result; `security_events` is never read.
+- Bracketed predicates are added only when the filter is present (no `:x IS NULL OR ...` forms,
+  which defeat the index choice).
+- The approver predicate is applied only when the caller lacks `tenant_admin` and sent no
+  `resource_type`; with a `resource_type` in the set it is redundant, and with one outside the set
+  the use case has already refused (`403`, R14) and runs no query.
+- The extra row decides `next_cursor`. Cursor: base64url compact JSON as §9.9, carrying `c`
+  (`created_at`, microseconds, `Z`), `i` (`id`) and the five filters (`rt`, `ri`, `a`, `f`, `b`);
+  strict decode; filters that differ from the request's → `400 invalid_cursor`.
+- `metadata` passes through `agentpay.audit.visible_metadata(action, metadata)` in the use case:
+  keys outside `READ_METADATA_KEYS[action]` are dropped, an unknown action gives `{}`, the row is
+  still returned.
+
+**Indexes.**
+
+| Read | Index used | Note |
+| --- | --- | --- |
+| No filter; time bounds; approver narrowing; `action` | `audit_events_tenant_created_idx (tenant_id, created_at DESC, id DESC)` (M1) | Ordered scan with a filter; the two approver types are most rows, `action` is a rare filter |
+| `resource_type` + `resource_id` (purchase and agent timelines on every detail screen) | **New** `audit_events_tenant_resource_idx (tenant_id, resource_type, resource_id, created_at DESC, id DESC)` | Equality prefix, then the page order: reads exactly the page. Without it, an older resource's timeline walks the tenant's whole history |
+| `resource_type` alone | Prefix of the new index plus a sort, or the M1 index with a filter (planner's choice) | Rare admin filter; DM-28 |
+
+```sql
+CREATE INDEX audit_events_tenant_resource_idx
+    ON agentpay.audit_events (tenant_id, resource_type, resource_id, created_at DESC, id DESC);
+```
+
+Not partial: the spec allows `resource_type` without `resource_id`, and null-resource rows
+(`access.denied`, `request.rejected`) are few. Write cost: one more B-tree entry per audit insert,
+on every state-changing transaction. The M6 benchmark numbers (`docs/BENCHMARK.md`) were taken
+without it; they are not re-claimed for M7 unless re-run.
+
+**Consistency.** `created_at` is set before the writer commits, so a row may become visible behind
+a newer row already read (API_SPEC §19.2). The read does not wait for or order writers.
+
+### 21.3 `GET /v1/humans/me` read (M7-00b; ADR-168)
+
+No new statement. The response is built from the `HumanPrincipal` that human authentication
+already resolves on this request (§6, §9.7: `human_principals` by `(issuer, subject)` through
+`human_principals_issuer_subject_key`, joined to `tenant_memberships` through
+`tenant_memberships_one_tenant_per_human`):
+
+| Field | From |
+| --- | --- |
+| `human_principal_id` | `human_principals.id` |
+| `subject` | `human_principals.subject` (as stored, equal to the verified `sub`) |
+| `tenant_id` | `tenant_memberships.tenant_id`, or `null` with no membership |
+| `roles` | `tenant_admin`, `approver` flags, in that order |
+| `platform_admin` | `human_principals.platform_admin` |
+
+`human_principal_id IS NULL` (no principal row) → `403 insufficient_role` before the use case, with
+the tenantless `security_events` row (ADR-156 (1)). Nothing is written on success. No new
+repository method, no new privilege.
+
+### 21.4 Dev token service role (M7-00a, M7-03b; ADR-166)
+
+**Bootstrap** (`infra/postgres/bootstrap-roles.sh`, idempotent, every environment):
+
+```sql
+CREATE ROLE agentpay_token_service;   -- if missing
+ALTER ROLE agentpay_token_service WITH NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
+    NOREPLICATION NOBYPASSRLS
+    LOGIN PASSWORD :'token_service_password';   -- only when AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD is set
+--  NOLOGIN PASSWORD NULL                        -- otherwise
+GRANT CONNECT ON DATABASE <agentpay database> TO agentpay_token_service;
+```
+
+**Grants** (M7 revision, ADR-170, after the index):
+
+```sql
+GRANT USAGE ON SCHEMA agentpay TO agentpay_token_service;
+GRANT SELECT (id, issuer, subject)                                ON agentpay.human_principals   TO agentpay_token_service;
+GRANT SELECT (human_principal_id, tenant_id, tenant_admin, approver) ON agentpay.tenant_memberships TO agentpay_token_service;
+GRANT SELECT (id, name)                                           ON agentpay.tenants            TO agentpay_token_service;
+```
+
+Resulting privileges of `agentpay_token_service`:
+
+| Object | Privilege |
+| --- | --- |
+| Database | CONNECT; no CREATE, no TEMPORARY |
+| Schema `agentpay` | USAGE; no CREATE |
+| `human_principals` | SELECT on `id`, `issuer`, `subject` only (not `platform_admin`, not timestamps) |
+| `tenant_memberships` | SELECT on `human_principal_id`, `tenant_id`, `tenant_admin`, `approver` only |
+| `tenants` | SELECT on `id`, `name` only |
+| Every other table, sequence, function; `public.alembic_version` | nothing |
+
+The ADR-054 default privileges are `FOR ROLE agentpay_migrator … TO agentpay_app`, so a table added
+later gives this role nothing. The role locks nothing (no UPDATE privilege, so `FOR UPDATE` would
+fail by construction).
+
+**The service's statements** (each one autocommit read; no transaction is held across an HTTP
+response or the signing step):
+
+```sql
+-- GET /people (CONSOLE §4.3); local issuer only; cross-tenant by design (ADR-166 (3))
+SELECT hp.subject, t.name AS tenant_name, tm.tenant_admin, tm.approver
+FROM agentpay.human_principals hp
+LEFT JOIN agentpay.tenant_memberships tm ON tm.human_principal_id = hp.id
+LEFT JOIN agentpay.tenants t ON t.id = tm.tenant_id
+WHERE hp.issuer = :issuer
+ORDER BY t.name NULLS LAST, hp.subject
+LIMIT 500;
+
+-- POST /tokens: the subject must be seeded for this issuer
+SELECT 1 FROM agentpay.human_principals WHERE issuer = :issuer AND subject = :subject;
+```
+
+The second statement uses `human_principals_issuer_subject_key`. The service never runs `SELECT *`
+(the column grants would refuse it). A mint after the check is not tied to the row: a principal
+removed a moment later still gets a token, which then holds nothing at the API (ADR-061). There is
+no use case that deletes principals.
+
+### 21.5 Migration (ADR-170)
+
+One revision on `083e20abea67`, owned by M7-00a: (1) `DO` block that raises unless
+`agentpay_token_service` exists in `pg_roles`, naming `infra/postgres/bootstrap-roles.sh`; (2) the
+§21.2 index; (3) the §21.4 grants. Downgrade: `REVOKE` the column grants and `USAGE`, `DROP INDEX`;
+it refuses nothing. `KNOWN_SCHEMA_REVISIONS` (`infrastructure/db/schema_revision.py`) gains the
+revision in the same task. Plain `CREATE INDEX` holds a SHARE lock on `audit_events` while it
+builds (audit inserts wait; `lock_timeout = 5s` applies to acquiring it).
+
+### 21.6 Transactions, lock order, failure
+
+No M7 path takes a row lock or writes business state; §19.17/§20.12 lock order is unchanged.
+Approve and deny from the console are the M4 transactions (§18.8) unchanged. Failure rows:
+
+| Step | Dies before | Dies after | Recovery |
+| --- | --- | --- | --- |
+| Audit page read | No effect | Response lost; nothing written | Client re-reads with the same cursor |
+| `humans/me` | No effect | No effect | Re-read |
+| Token service minting | No token | Token issued, response lost; token valid until `exp` (≤ 3,600 s, default 900) and unused | Sign in again; the lost token is never logged |
+| Token service or console down | — | — | API unaffected; only console sign-in or use stops |
+
+### 21.7 Settings added in M7
+
+| Setting | Type, default, range | Used by |
+| --- | --- | --- |
+| `AGENTPAY_POSTGRES_TOKEN_SERVICE_PASSWORD` | secret; unset → role NOLOGIN | `bootstrap-roles.sh`, token service |
+| `DEV_TOKEN_TTL_SECONDS` | `int`, 900, 60–3,600 | token service |
+| `DEV_TOKEN_PRIVATE_KEY_FILE` | path, `/run/secrets/dev-jwt-private.pem` (Compose mount of `.local/dev-jwt/private.pem`) | token service |
+| `DEV_TOKEN_SERVICE_ALLOWED_HOSTS` | comma list, `127.0.0.1:8095,localhost:8095,dev-token-service:8095` | token service |
+| `DEV_TOKEN_SERVICE_PUBLISHED_PORT` | `int`, 8095 (host, `127.0.0.1` only) | Compose |
+| `AGENTPAY_API_BASE_URL` | URL, `http://127.0.0.1:8080` | console server (ADR-165) |
+| `DEV_TOKEN_SERVICE_URL` | URL, `http://127.0.0.1:8095` | console server, local only |
+| `AGENTPAY_CONSOLE_ENVIRONMENT` | `local` or anything else; unset → not local | console server |
+
+The token service also reads `AGENTPAY_ENVIRONMENT`, `AGENTPAY_HUMAN_JWT_ISSUER`,
+`AGENTPAY_HUMAN_JWT_AUDIENCE` and the `AGENTPAY_POSTGRES_HOST`/`PORT`/`DB` values the API uses.
+
+### 21.8 Layer placement (M7; adds to §20.16)
+
+| Layer | M7 content |
+| --- | --- |
+| `agentpay.audit` (pure) | `READ_METADATA_KEYS`, `visible_metadata()`, `APPROVER_AUDIT_RESOURCE_TYPES` in `actions.py` |
+| `agentpay.application` | `list_audit_events.py` (role → visible set, the §19.1a refusal, metadata filter); `get_current_human.py`; `AuditEventReader` protocol in `repositories.py` |
+| `agentpay.infrastructure` | `db/repositories.py` (`list_for_tenant`); `db/schema_revision.py` |
+| `apps/api` | `routers/audit_events.py`, `routers/humans.py`, `audit_schemas.py`, registration in `app.py`, both routes in the `read` class in `rate_limits.py` |
+| `scripts` | `dev_token_service.py` (ADR-164); `verify_db_roles.py` (token role checks) |
+| `apps/web` | Console (ADR-165, ADR-171); no database access |
+
+### 21.9 Open items (M7)
+
+| # | Item | Handling |
+| --- | --- | --- |
+| DM-28 | `resource_type`-only and `action` filters have no dedicated index | Rare admin filters at portfolio scale; add an index by ADR if a screen makes them frequent |
+| DM-29 | `security_events.client_address` for console traffic is the console server's address | ADR-165 (5); the proxy (M9) decides forwarded-address handling |
+| DM-30 | Existing local Postgres volumes lack `agentpay_token_service`; the M7 migration then fails by design | `make bootstrap-roles` once (idempotent), recorded in `MEMORY.md` by M7-00a |
+| DM-31 | A dev token cannot be revoked before `exp` | Local only; 900 s default, 3,600 s cap (ADR-164) |

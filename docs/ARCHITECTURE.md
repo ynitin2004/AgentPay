@@ -14,7 +14,8 @@ that depends on them is provisional.
 Contents: 1 Principles · 2 Topology · 3 Module map · 4 Layer contracts · 5 Trust boundaries ·
 6 Request path · 7 Approval path · 8 Grant and execution path · 9 Event path ·
 10 Lock order · 11 Cross-cutting rules · 12 HLD vs plan differences · 13 Plan gaps · 14 Build map ·
-15 Identity (M1) · 16 Events (M6) · 17 Rate limiting (M6) · 18 Recovery and reconciliation (M6)
+15 Identity (M1) · 16 Events (M6) · 17 Rate limiting (M6) · 18 Recovery and reconciliation (M6) ·
+19 Approval console (M7)
 
 ---
 
@@ -57,8 +58,12 @@ flowchart LR
   end
 
   subgraph HZ["Human zone"]
-    APPROVER["Human approver / tenant admin"]
-    WEB["apps/web console (M7)"]
+    APPROVER["Human approver / tenant admin (browser)"]
+    WEB["apps/web console server (M7): pages + same-origin /v1 forwarder"]
+  end
+
+  subgraph LZ["Local profile only (never deployed, ADR-164)"]
+    DTS["scripts/dev_token_service.py: mints ES256 human tokens for seeded people"]
   end
 
   subgraph CORE["AgentPay core: authoritative"]
@@ -79,8 +84,10 @@ flowchart LR
   AGENT <-->|"prompt / typed fields only"| LLM
   AGENT -->|"typed purchase fields"| TTA
   TTA -->|"HTTPS + agent credential"| API
-  APPROVER --> WEB
-  WEB -->|"human token"| API
+  APPROVER -->|"same origin: pages, /v1/*, /dev-auth/* (local)"| WEB
+  WEB -->|"forwards /v1/* unchanged, human token (ADR-165)"| API
+  WEB -.->|"/dev-auth/* (local only)"| DTS
+  DTS -.->|"SELECT subjects, memberships, tenant names (agentpay_token_service)"| PG
   APPROVER -.->|"human token, direct API (M1, ADR-056)"| API
   API --> PG
   API --> RD
@@ -104,7 +111,8 @@ flowchart LR
 | Webhook sender | `apps/worker`, role `webhook-sender` | Signed customer webhooks | PostgreSQL | M8, only if M8-05 says yes |
 | Merchant simulator | `apps/merchant_simulator` (G3) | Simulated purchase; one durable result per `execution_id`; admin-only scenario config | Its own database and role in the same PostgreSQL (ADR-116, ADR-131) | M5 |
 | Agent demo | `apps/agent-demo` | Deterministic scripted agent; optional LLM extraction; trusted tool adapter | API over HTTP only | M8 |
-| Web console | `apps/web` | Approval queue, purchase detail, policy history, agent status, audit timeline | API over HTTP only | M7 |
+| Web console | `apps/web` (Next.js; host-run `npm` in M7, `127.0.0.1:3000`) | Approval queue, purchase detail, approve/deny, policy history, agent status, audit timeline; forwards `/v1/*` unchanged to the API (ADR-165). Decides no authorization (§19) | API over HTTP only; dev token service in the local profile | M7 |
+| Dev token service | `scripts/dev_token_service.py`, Compose service `dev-token-service`, profile `local` only (ADR-164) | Lists seeded people for the local issuer; mints short-lived ES256 tokens with no role or tenant claim. Refuses to start outside `AGENTPAY_ENVIRONMENT=local`; not in the API image | PostgreSQL as `agentpay_token_service`, column SELECT only (ADR-166) | M7 (local only; replaced by Supabase in M9) |
 
 Infrastructure: PostgreSQL 16, Redis, Redpanda (memory capped in Compose; see `MEMORY.md`),
 and from M6 an OTel collector, Prometheus, and Grafana. Hosted: one EC2 host with Compose and
@@ -280,6 +288,8 @@ flowchart TB
 | LLM → trusted tool adapter | Tool-call arguments | Nothing; arguments are parsed into a strict schema, unknown fields rejected | Only `create_purchase_request`, `get_purchase_status`, `list_agent_allowed_merchants` exist. The LLM never sees credentials, grants, DB access, approval, policy, or rotation functions (ADR-036) | M8 |
 | Tool adapter → API | HTTPS request + agent credential | The credential's identity and scopes; nothing in the body about identity | Tenant and agent from the credential (ADR-014); body re-validated server-side (amount, currency, merchant, lengths); scopes per endpoint | M1, M2 |
 | Human → API | Human token | Token issuer and subject only, as verified by the backend; tenant, roles, and `platform_admin` are read from PostgreSQL, never from claims (ADR-056) | Separate verifier (ADR-009, ADR-061); agent credentials are rejected on every human endpoint (ADR-035); token role claims are ignored | M1, M7 |
+| Browser → console server → API (M7) | Pages; `/v1/*` calls with the human token | Console server: nothing; it forwards an allow-list of headers unchanged and decides nothing. API: as "Human → API" | Same origin, no CORS change; token in page memory only; CSP `connect-src 'self'`; the console's role-based hiding is cosmetic (ADR-165, ADR-171) | M7 |
+| Console → dev token service (local) | Subject chosen on the sign-in page | Token service: only that the subject is seeded for the local issuer | Local profile only; refuses to start outside `local`; `Host` allow-list; tokens carry no role or tenant claim; the API still reads roles from PostgreSQL (ADR-164) | M7 |
 | Worker → simulator | `execution_id`, merchant, amount, currency | Simulator response after schema validation | Simulator gets no grant and no credential of the agent; the API alone validates grants; responses are untrusted input (OWASP API10) | M5 |
 | Broker → consumer | Event envelope | `event_id`, schema version, tenant ID after validation | Consumers dedupe by `event_id`; effects guarded by state transitions; broker is on the internal network only | M6 |
 
@@ -644,7 +654,7 @@ an ADR is proposed.
 | M4 | `approvals`, approver role checks on the M1 human authentication, approval path, request expiry |
 | M5 | `authorization`, `execution`, grant issuance, execute claim, execution worker, merchant simulator, stale-execution sweep |
 | M6 | `events`, outbox writes in every state-changing transaction, outbox publisher, consumer base, inbox, DLQ and replay, event-woken execution dispatch, operator resolution of `RECONCILIATION_REQUIRED`, reconciliation command, Redis rate limiting, OpenTelemetry and metrics (§16–§18) |
-| M7 | `apps/web` |
+| M7 | `GET /v1/audit-events` and `GET /v1/humans/me` (one index, ADR-169, ADR-170); `apps/web` with the same-origin forwarder; local dev token service and its DB role (§19) |
 | M8 | `agent_runtime`, `apps/agent-demo`, trust boundary for the LLM; webhooks only if M8-05 says yes |
 | M9 | Hosted topology (EC2, Compose, Caddy TLS, SSM secrets) |
 
@@ -920,3 +930,86 @@ The janitor runs the invariant queries every 15 min and exports
 | Redis | Safe (no business state) | `authority_grant` calls (`503`) | Purchases, reads, revocations (unlimited while down) |
 | Simulator | Safe (holds kept) | Settlement; refused connections end `FAILED MERCHANT_UNAVAILABLE` at the bound, ambiguous answers `RECONCILIATION_REQUIRED` | API |
 | PostgreSQL | Source of truth | Everything (fail closed) | Nothing that needs a decision |
+
+---
+
+## 19. Approval console (M7)
+
+**Built in:** M7. Contracts: `docs/CONSOLE.md`, `docs/API_SPEC.md` §19. Decisions: ADR-164 to
+ADR-171. Storage: `docs/DATA_MODEL.md` §21.
+
+### 19.1 The rule
+
+**The console never decides authorization.** Every read and every approve or deny is decided by
+the API on that request, from the verified token and the roles in PostgreSQL. The console:
+
+- holds no role, tenant or permission state that the API trusts, and sends nothing that names
+  identity except the bearer token;
+- uses `GET /v1/humans/me` only to choose which screens and controls to show; hiding is cosmetic,
+  and a hidden control reached anyway gets the API's `403`, which the console shows and never
+  works around;
+- never reads authority from the token (the dev tokens carry none, ADR-164 (4));
+- performs only approve and deny (ADR-171), each with a confirmation and an `Idempotency-Key`,
+  and never re-sends one on its own after a `401`.
+
+The console server (Next.js) is a forwarder, not a policy point: it forwards an allow-list of
+headers unchanged, parses no body, adds no identity, and keeps no session (ADR-165). It is outside
+the AgentPay core, like the agent host: compromise of it is bounded by what the signed-in human's
+token may already do.
+
+### 19.2 Components and paths
+
+```mermaid
+sequenceDiagram
+  participant B as Browser (token in page memory)
+  participant W as Console server (Next.js)
+  participant T as Dev token service (local profile only)
+  participant A as API
+  participant P as PostgreSQL
+  B->>W: GET /dev-auth/people (local only)
+  W->>T: GET /people
+  T->>P: SELECT subject, tenant name, role flags (agentpay_token_service)
+  B->>W: POST /dev-auth/tokens {"subject"}
+  W->>T: POST /tokens
+  T-->>W: {token, expires_at} (no role or tenant claim)
+  W-->>B: same response
+  B->>W: GET /v1/humans/me (Bearer)
+  W->>A: same request, allow-listed headers
+  A->>P: principal and membership (every request)
+  A-->>W: tenant, roles
+  W-->>B: same response (screen choice only)
+  B->>W: POST /v1/purchase-requests/{id}/approve (Bearer, Idempotency-Key)
+  W->>A: same request
+  A->>P: M4 approve transaction (DATA_MODEL §18.8), roles re-checked
+```
+
+| Path | Where | Decides |
+| --- | --- | --- |
+| `/v1/*` | `apps/web/app/v1/[...path]/route.ts` → `AGENTPAY_API_BASE_URL` | Nothing (API decides) |
+| `/dev-auth/*` | `apps/web/app/dev-auth/[...path]/route.ts` → `DEV_TOKEN_SERVICE_URL`, only with `AGENTPAY_CONSOLE_ENVIRONMENT=local`, else `404` | Nothing |
+| Token mint | `scripts/dev_token_service.py`, Compose profile `local`, `127.0.0.1:8095` | Only whether a subject is seeded for the local issuer |
+
+### 19.3 What keeps the token service local
+
+Five independent guards (ADR-164, CONSOLE §4.5): Compose profile `local` only; the process refuses
+any `AGENTPAY_ENVIRONMENT` but `local`; not in the API image (mounted script); the console's
+`/dev-auth` path and sign-in page are `404` unless the console server is `local`; its database role
+is NOLOGIN wherever its password is not set (ADR-166). Hosted (M9) replaces it with Supabase Auth and
+routes nothing to it.
+
+### 19.4 New API reads
+
+| Route | Use case | Storage |
+| --- | --- | --- |
+| `GET /v1/audit-events` | `list_audit_events`: role → visible resource types (ADR-167), one keyset statement, metadata read allow-list (ADR-169) | `audit_events`, new index `audit_events_tenant_resource_idx` (ADR-170) |
+| `GET /v1/humans/me` | `get_current_human`: the authenticated principal, no extra read (ADR-168) | none new |
+
+Both are human-only, class `read` (ADR-145), and follow the §4 layer contracts: routers validate
+and call one use case; the approver restriction and metadata filter are in `application` and
+`audit`, not in the router.
+
+### 19.5 Failure
+
+The console and the token service hold no business state. Either one down stops only console use;
+the API, workers and every other client are unaffected. A lost approve/deny response is resolved by
+the M4 idempotency record (`Idempotency-Key` reused on the user's confirmed retry).
