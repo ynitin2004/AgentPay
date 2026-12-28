@@ -1,5 +1,5 @@
-"""The agent-list, policy-history, purchase-list and approval-queue keyset cursors
-(DATA_MODEL §9.9, API_SPEC §1.5, §6.13, §6.15, §16.1, ADR-065).
+"""The agent-list, policy-history, purchase-list, approval-queue and audit-history keyset
+cursors (DATA_MODEL §9.9, §21.2, API_SPEC §1.5, §6.13, §6.15, §16.1, §19.2, ADR-065).
 
 base64url without padding of the compact JSON
 ``{"v":1,"c":"<created_at, RFC 3339 UTC, microseconds, Z>","i":"<agent_id>","s":<status|null>}``.
@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, NoReturn
 
+from agentpay.application.list_audit_events import AuditEventFilters
+from agentpay.audit.actions import ResourceType, is_valid_action_filter
 from agentpay.audit.records import audit_timestamp
 from agentpay.domain.purchase import Decision, PurchaseStatus
 from agentpay.identity.agents import AgentStatus
@@ -200,6 +202,77 @@ def decode_queue_cursor(cursor: str, agent_id: uuid.UUID | None) -> tuple[dateti
     return expires_at, request_id
 
 
+_AUDIT_KEYS = frozenset({"v", "c", "i", "rt", "ri", "a", "f", "b"})
+_RESOURCE_TYPES = frozenset(kind.value for kind in ResourceType)
+MAX_AUDIT_CURSOR_LENGTH = 512
+"""The audit cursor binds five filters (an ``action`` of up to 64 characters among them), so it
+is longer than the others: at most about 400 characters as written; refused before decoding."""
+
+
+def encode_audit_cursor(
+    occurred_at: datetime, audit_event_id: uuid.UUID, filters: AuditEventFilters
+) -> str:
+    """The audit-history cursor (API_SPEC §19.2, DATA_MODEL §21.2) that resumes strictly after
+    ``(occurred_at, audit_event_id)``: base64url of ``{"v":1,"c":"<occurred_at>","i":"<id>",
+    "rt":<resource_type|null>,"ri":<resource_id|null>,"a":<action|null>,"f":<occurred_from|
+    null>,"b":<occurred_before|null>}``, bounds in UTC microseconds. No tenant and no role."""
+    payload = {
+        "v": CURSOR_VERSION,
+        "c": audit_timestamp(occurred_at),
+        "i": str(audit_event_id),
+        **_audit_filter_values(filters),
+    }
+    text = json.dumps(payload, separators=(",", ":"))
+    return base64.urlsafe_b64encode(text.encode("ascii")).decode("ascii").rstrip("=")
+
+
+def decode_audit_cursor(cursor: str, filters: AuditEventFilters) -> tuple[datetime, uuid.UUID]:
+    """The ``(occurred_at, audit_event_id)`` position, or ``InvalidCursorError`` when the
+    cursor is malformed or was issued for different filters. Every other list's cursor has
+    other keys and is refused."""
+    payload = _payload(cursor, MAX_AUDIT_CURSOR_LENGTH)
+    if set(payload) != _AUDIT_KEYS:
+        _refuse("unexpected keys")
+    version = payload["v"]
+    if type(version) is not int or version != CURSOR_VERSION:
+        _refuse("unsupported version")
+    occurred_at = _timestamp(payload["c"])
+    audit_event_id = _agent_id(payload["i"])
+    resource_type, resource_id, action = payload["rt"], payload["ri"], payload["a"]
+    if resource_type is not None and (
+        not isinstance(resource_type, str) or resource_type not in _RESOURCE_TYPES
+    ):
+        _refuse("unknown resource type filter")
+    if resource_id is not None:
+        resource_id = str(_agent_id(resource_id))
+    if action is not None and (not isinstance(action, str) or not is_valid_action_filter(action)):
+        _refuse("bad action filter")
+    for bound in (payload["f"], payload["b"]):
+        if bound is not None:
+            # Refuses anything but the one canonical spelling, so equal instants compare equal.
+            _timestamp(bound)
+    issued_for = {
+        "rt": resource_type,
+        "ri": resource_id,
+        "a": action,
+        "f": payload["f"],
+        "b": payload["b"],
+    }
+    if issued_for != _audit_filter_values(filters):
+        _refuse("issued for a different filter")
+    return occurred_at, audit_event_id
+
+
+def _audit_filter_values(filters: AuditEventFilters) -> dict[str, str | None]:
+    return {
+        "rt": None if filters.resource_type is None else filters.resource_type.value,
+        "ri": None if filters.resource_id is None else str(filters.resource_id),
+        "a": filters.action,
+        "f": None if filters.occurred_from is None else audit_timestamp(filters.occurred_from),
+        "b": None if filters.occurred_before is None else audit_timestamp(filters.occurred_before),
+    }
+
+
 def _refuse(why: str) -> NoReturn:
     raise InvalidCursorError(f"the cursor is not valid: {why}")
 
@@ -221,8 +294,8 @@ def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _payload(cursor: object) -> dict[str, Any]:
-    if not isinstance(cursor, str) or not 0 < len(cursor) <= MAX_CURSOR_LENGTH:
+def _payload(cursor: object, max_length: int = MAX_CURSOR_LENGTH) -> dict[str, Any]:
+    if not isinstance(cursor, str) or not 0 < len(cursor) <= max_length:
         _refuse("wrong length")
     if _ALPHABET.fullmatch(cursor) is None:
         _refuse("not base64url")

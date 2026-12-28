@@ -29,6 +29,7 @@ from agentpay.application.get_purchase_request import GetPurchaseRequest
 from agentpay.application.issue_grant import IssueGrant
 from agentpay.application.list_agents import ListAgents
 from agentpay.application.list_approval_queue import ListApprovalQueue
+from agentpay.application.list_audit_events import ListAuditEvents
 from agentpay.application.list_policy_versions import ListPolicyVersions
 from agentpay.application.list_purchase_requests import ListPurchaseRequests
 from agentpay.application.ports import (
@@ -44,6 +45,7 @@ from agentpay.application.ports import (
 )
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.application.register_agent import RegisterAgent
+from agentpay.application.repositories import AuditEventReader
 from agentpay.application.revoke_agent import RevokeAgent
 from agentpay.application.revoke_grant import RevokeGrant
 from agentpay.application.rotate_credential import RotateCredential
@@ -86,12 +88,15 @@ from apps.api.rate_limits import (
 from apps.api.request_size import RequestBodyLimitMiddleware
 from apps.api.routers.agents import agents_router
 from apps.api.routers.approvals import approvals_router
+from apps.api.routers.audit_events import audit_events_router
 from apps.api.routers.authorizations import authorizations_router
 from apps.api.routers.executions import executions_router
+from apps.api.routers.humans import humans_router
 from apps.api.routers.policies import policies_router
 from apps.api.routers.purchase_requests import purchase_requests_router
 from apps.api.routers.tenants import tenants_router
 from apps.api.services import (
+    AuditServices,
     GrantServices,
     IdentityAdminServices,
     PolicyServices,
@@ -250,6 +255,22 @@ def grant_services(
     )
 
 
+def audit_services(
+    uow_factory: UnitOfWorkFactory,
+    reader: AuditEventReader,
+    record_failures: RejectionRecordFailureCounter,
+    counter: SecurityEventCounter,
+) -> AuditServices:
+    """Wire the audit-history read (API_SPEC §19, ADR-169). ``reader`` is the process
+    entrypoint's ``SqlAuditEventReader``; ``uow_factory`` writes the rejections."""
+    return AuditServices(
+        list_audit_events=ListAuditEvents(reader),
+        record_rejection=RecordRejection(
+            uow_factory, SystemClock(), UuidV7Generator(), record_failures, counter
+        ),
+    )
+
+
 def rate_limit_metrics(metrics: AuthenticationMetrics) -> RateLimitMetrics:
     """The two ADR-145 counters on the process registry, with the closed label sets."""
     return RateLimitMetrics(
@@ -274,6 +295,7 @@ def create_app(
     grants: GrantServices | None = None,
     http_metrics: HttpMetrics | None = None,
     limiter: RateLimiter | None = None,
+    audits: AuditServices | None = None,
 ) -> FastAPI:
     """Build the API. ``readiness_checks`` defaults to ``dependency_readiness_checks``.
 
@@ -288,9 +310,10 @@ def create_app(
     ``agent_auth`` is what every endpoint authenticates with; without it they answer
     ``503 authentication_unavailable`` (fail closed). The human-only endpoints also need
     ``identity_admin`` (tenants and agents) or ``policies`` (policy endpoints), and the
-    purchase-request endpoint ``purchases``, and the grant and execution endpoints ``grants``;
-    each fails closed the same way without it. The process entrypoint always supplies all of
-    them.
+    purchase-request endpoint ``purchases``, the grant and execution endpoints ``grants``, and
+    the audit-history endpoint ``audits``; each fails closed the same way without it.
+    ``GET /v1/humans/me`` needs only ``agent_auth``. The process entrypoint always supplies all
+    of them.
 
     Raises ``ValueError`` if ``readiness_checks`` is empty: ``/readyz`` must check at least one
     dependency, or it would report ready with nothing verified.
@@ -375,6 +398,16 @@ def create_app(
                 reported=HumanAuthority.APPROVER,
             ),
             grants,
+        )
+    )
+    # ADR-167: tenant admins read every row, approvers purchase and hold rows only.
+    audit_access = HumanAccess(agent_auth if audits is not None else None)
+    app.include_router(audit_events_router(audit_access.audit_reader, audits))
+    # ADR-168: any seeded human; built from the principal authentication already resolved.
+    app.include_router(
+        humans_router(
+            HumanAccess(agent_auth).current_human,
+            None if agent_auth is None else agent_auth.record_rejection,
         )
     )
     check_route_classes(app.routes)

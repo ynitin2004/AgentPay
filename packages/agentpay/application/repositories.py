@@ -17,9 +17,10 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from agentpay.application.purchase_views import PurchaseRequestView
+from agentpay.audit.actions import ResourceType
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
 from agentpay.domain.approval import ApprovalAction, ApprovalOutcome
 from agentpay.domain.execution import AttemptErrorCode, ExecutionStatus, FailureCode
@@ -1107,6 +1108,46 @@ class OutboxEventRepository(Protocol):
 
 class AuditEventRepository(Protocol):
     def add(self, record: AuditRecord) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class AuditEventRow:
+    """One ``audit_events`` row as the read path selects it (DATA_MODEL §21.2): never
+    ``tenant_id``. ``metadata`` is the stored object, before the read allow-list."""
+
+    id: uuid.UUID
+    created_at: datetime
+    actor_type: str
+    actor_id: uuid.UUID | None
+    action: str
+    resource_type: str | None
+    resource_id: uuid.UUID | None
+    correlation_id: str
+    metadata: Mapping[str, Any]
+
+
+class AuditEventReader(Protocol):
+    """``GET /v1/audit-events`` (API_SPEC §19, ADR-169 (1)): one read-only statement per page,
+    no lock, never ``security_events``."""
+
+    def list_for_tenant(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        visible_resource_types: frozenset[ResourceType] | None,
+        resource_type: ResourceType | None,
+        resource_id: uuid.UUID | None,
+        action: str | None,
+        occurred_from: datetime | None,
+        occurred_before: datetime | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[AuditEventRow]:
+        """At most ``limit`` rows of ``tenant_id``, ``created_at`` then ``id`` descending,
+        strictly after ``after``. ``visible_resource_types`` (approver-only callers, ADR-167)
+        is a predicate of the statement, never applied to the rows afterwards; ``None`` means
+        every type, null included. Each other filter is applied only when given."""
+        ...
 
 
 class SecurityEventRepository(Protocol):

@@ -1041,6 +1041,9 @@ def test_the_route_inventory_matches_api_spec_section_10() -> None:
         ("POST", "/v1/authorizations/{grant_id}/execute"),
         ("POST", "/v1/authorizations/{grant_id}/revoke"),
         ("GET", "/v1/executions/{execution_id}"),
+        # M7-00b (API_SPEC §19.6).
+        ("GET", "/v1/audit-events"),
+        ("GET", "/v1/humans/me"),
     }
 
 
