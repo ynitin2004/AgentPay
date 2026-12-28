@@ -18,7 +18,11 @@ from urllib.parse import urlsplit
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from agentpay.agent_runtime.llm_provider import ENV_API_KEY, LLM_ENVIRONMENT_VARIABLES
+from agentpay.agent_runtime.llm_provider import (
+    ENV_API_KEY,
+    LLM_ENVIRONMENT_VARIABLES,
+    is_loopback_host,
+)
 from agentpay.domain.credential_marker import CREDENTIAL_PREFIX
 from agentpay.domain.secret import Secret
 
@@ -56,6 +60,13 @@ class AgentDemoSettings:
         parts = urlsplit(base_url)
         if parts.scheme not in {"http", "https"} or not parts.netloc:
             raise AgentDemoConfigurationError(f"{API_BASE_URL_VARIABLE} must be an http(s) URL")
+        # The credential goes on every request: plain http only to loopback, as for the LLM URL.
+        if parts.scheme == "http" and (
+            parts.hostname is None or not is_loopback_host(parts.hostname)
+        ):
+            raise AgentDemoConfigurationError(
+                f"{API_BASE_URL_VARIABLE} must use https unless it is loopback"
+            )
         raw = environ[CREDENTIAL_VARIABLE].strip()
         if not raw.startswith(CREDENTIAL_PREFIX):
             raise AgentDemoConfigurationError(

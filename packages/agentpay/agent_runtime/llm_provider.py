@@ -100,7 +100,9 @@ RETRYABLE_FAILURES: Final = frozenset(
 same way again; ``call_budget`` must not make another call."""
 
 
-def _is_loopback_host(host: str) -> bool:
+def is_loopback_host(host: str) -> bool:
+    """``localhost`` or a loopback IP literal. Shared by every runtime URL that carries a secret
+    (the LLM key here, the agent credential in ``api_client`` and the CLI settings)."""
     if host in _LOOPBACK_NAMES:
         return True
     try:
@@ -134,7 +136,7 @@ class LlmConfig:
         parts = urlsplit(self.base_url)
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise LlmConfigurationError(f"{ENV_BASE_URL} must be an http or https URL")
-        if parts.scheme == "http" and not _is_loopback_host(parts.hostname):
+        if parts.scheme == "http" and not is_loopback_host(parts.hostname):
             raise LlmConfigurationError(f"{ENV_BASE_URL} must use https unless it is loopback")
         if parts.username or parts.password or parts.query or parts.fragment:
             raise LlmConfigurationError(

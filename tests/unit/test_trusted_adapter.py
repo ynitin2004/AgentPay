@@ -256,6 +256,33 @@ def test_client_refuses_a_non_http_base_url() -> None:
         AgentApiClient("file:///etc/passwd", Secret(CREDENTIAL))
 
 
+@pytest.mark.parametrize(
+    "url", ["http://agentpay.example", "http://10.0.0.5:8080", "http://api:8080", "http://"]
+)
+def test_client_refuses_plain_http_to_a_non_loopback_host(url: str) -> None:
+    """L3: the credential goes on every request; plain http only to loopback."""
+    with pytest.raises(AgentClientConfigurationError) as refused:
+        AgentApiClient(url, Secret(CREDENTIAL))
+    assert CREDENTIAL not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://agentpay.example", "http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]"],
+)
+def test_client_accepts_https_or_loopback_http(url: str) -> None:
+    AgentApiClient(url, Secret(CREDENTIAL)).close()
+
+
+def test_an_injected_transport_decides_where_requests_go() -> None:
+    """A test transport never opens a connection, so the scheme rule protects nothing there."""
+    AgentApiClient(
+        "http://agentpay.test",
+        Secret(CREDENTIAL),
+        transport=httpx2.MockTransport(FakeApi().handler),
+    ).close()
+
+
 def test_client_does_not_follow_redirects(harness: Harness) -> None:
     harness.api.on(
         "GET",

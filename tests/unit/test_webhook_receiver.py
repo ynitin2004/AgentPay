@@ -181,6 +181,102 @@ def test_replay_after_the_window_is_rejected(server: ReceiverServer, clock: Cloc
     )
 
 
+def test_replay_with_only_the_id_header_changed_is_rejected(server: ReceiverServer) -> None:
+    """M1: the ID header is unsigned. A captured delivery replayed inside the window under a
+    fresh header ID must not pass dedupe; the signed body's event_id is what counts."""
+    install(server, CURRENT)
+    event_id = uuid4()
+    body = body_for(event_id)
+    signature = webhooks.signature_header([Secret(CURRENT)], NOW, body)
+    headers = webhooks.delivery_headers(event_id=event_id, timestamp=NOW, signature=signature)
+    assert request(server, "POST", "/webhooks", body, headers) == (200, {"result": "accept"})
+    replayed = {**headers, "AgentPay-Webhook-Id": str(uuid4())}
+    assert request(server, "POST", "/webhooks", body, replayed) == (400, {"result": "reject"})
+    # The same header and body again is a resend, answered 2xx and processed once.
+    assert request(server, "POST", "/webhooks", body, headers) == (200, {"result": "duplicate"})
+    listing = request(server, "GET", "/deliveries", headers=admin())[1]
+    assert listing["accepted"] == [{"event_id": str(event_id), "event_type": "grant.issued"}]
+    assert (listing["duplicate_count"], listing["rejected_count"]) == (1, 1)
+
+
+def test_signed_body_without_a_matching_event_id_is_rejected(server: ReceiverServer) -> None:
+    install(server, CURRENT)
+    event_id = uuid4()
+    for body in (
+        body_for(uuid4()),
+        json.dumps({"event_type": "grant.issued"}).encode(),
+        json.dumps([str(event_id)]).encode(),
+        b"not json",
+        json.dumps({"event_id": str(event_id).upper()}).encode(),
+    ):
+        assert deliver(server, body, secrets=[CURRENT], event_id=event_id) == (
+            400,
+            {"result": "reject"},
+        )
+    # None of those reached the dedupe store.
+    assert deliver(server, body_for(event_id), secrets=[CURRENT], event_id=event_id)[0] == 200
+
+
+def _signature_with_decoys(decoys: int, valid: str) -> str:
+    return ", ".join([f"v1={index:064x}" for index in range(decoys)] + [valid])
+
+
+def test_up_to_four_v1_candidates_are_checked(server: ReceiverServer) -> None:
+    install(server, CURRENT, PREVIOUS)
+    event_id = uuid4()
+    body = body_for(event_id)
+    valid = webhooks.signature_header([Secret(CURRENT)], NOW, body)
+    signature = _signature_with_decoys(3, valid)
+    headers = webhooks.delivery_headers(event_id=event_id, timestamp=NOW, signature=signature)
+    assert request(server, "POST", "/webhooks", body, headers) == (200, {"result": "accept"})
+
+
+def test_more_than_four_v1_candidates_are_rejected(server: ReceiverServer) -> None:
+    """L1: a header with many v1= entries is refused before any comparison work, even when
+    one of them is the valid signature."""
+    install(server, CURRENT, PREVIOUS)
+    event_id = uuid4()
+    body = body_for(event_id)
+    valid = webhooks.signature_header([Secret(CURRENT)], NOW, body)
+    for decoys in (4, 500):
+        signature = _signature_with_decoys(decoys, valid)
+        headers = webhooks.delivery_headers(event_id=event_id, timestamp=NOW, signature=signature)
+        assert request(server, "POST", "/webhooks", body, headers) == (400, {"result": "reject"})
+    # Unknown schemes are ignored, not counted.
+    headers["AgentPay-Signature"] = ", ".join(["v2=" + "0" * 64] * 10 + [valid])
+    assert request(server, "POST", "/webhooks", body, headers) == (200, {"result": "accept"})
+
+
+def test_many_v1_candidates_cost_no_hmac_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    from apps.webhook_receiver import app
+
+    calls = 0
+    real_new = app.hmac.new
+
+    def counting_new(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return real_new(*args, **kwargs)
+
+    monkeypatch.setattr(app.hmac, "new", counting_new)
+    event_id = uuid4()
+    body = body_for(event_id)
+    headers = {
+        "AgentPay-Webhook-Id": str(event_id),
+        "AgentPay-Webhook-Timestamp": str(NOW),
+        "AgentPay-Signature": _signature_with_decoys(2_000, "v1=" + "0" * 64),
+    }
+    outcome = app.verify_delivery([CURRENT, PREVIOUS], headers, body, MemoryDedupeStore(), NOW)
+    assert outcome == "reject"
+    assert calls == 0
+    # Within the cap, one digest per secret, however many candidates are presented.
+    headers["AgentPay-Signature"] = ", ".join(f"v1={index:064x}" for index in range(4))
+    assert app.verify_delivery([CURRENT, PREVIOUS], headers, body, MemoryDedupeStore(), NOW) == (
+        "reject"
+    )
+    assert calls == 2
+
+
 def test_rotation_receiver_holding_either_secret_accepts(server: ReceiverServer) -> None:
     install(server, PREVIOUS)
     first = uuid4()
@@ -301,9 +397,16 @@ def test_put_secrets_replaces_the_set(server: ReceiverServer) -> None:
 
 def test_deliveries_never_echo_arbitrary_text(server: ReceiverServer) -> None:
     install(server, CURRENT)
-    event_id = uuid4()
     body = json.dumps({"event_id": "<script>", "event_type": "x" * 200}).encode()
-    assert deliver(server, body, secrets=[CURRENT], event_id=event_id)[0] == 200
+    # The ID header must equal the signed event_id, so both carry the same arbitrary text.
+    status = deliver(
+        server,
+        body,
+        secrets=[CURRENT],
+        event_id=uuid4(),
+        extra={"AgentPay-Webhook-Id": "<script>"},
+    )[0]
+    assert status == 200
     listing = request(server, "GET", "/deliveries", headers=admin())[1]
     assert listing["accepted"] == [{"event_id": "unknown", "event_type": "unknown"}]
 

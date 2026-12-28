@@ -182,11 +182,10 @@ forbidden_modules = ["agentpay.agent_runtime", "apps.agent_demo"]
 
 [[tool.importlinter.contracts]]
 # docs/ARCHITECTURE.md §20.1, ADR-183: the CLI composes the runtime; it never reaches the database
-# or another server's code. apps.webhook_receiver joins forbidden_modules when the task that
-# creates it lands (import-linter rejects a forbidden apps module that does not exist yet).
+# or another server's code.
 name = "Agent demo is a client composition root"
 type = "forbidden"
 source_modules = ["apps.agent_demo"]
 forbidden_modules = ["agentpay.application", "agentpay.infrastructure", "apps.api", "apps.worker",
-                     "apps.merchant_simulator", "sqlalchemy", "psycopg", "redis",
+                     "apps.merchant_simulator", "apps.webhook_receiver", "sqlalchemy", "psycopg", "redis",
                      "confluent_kafka", "openai"]

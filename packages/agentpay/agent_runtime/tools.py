@@ -45,6 +45,10 @@ TOOL_CURRENCIES: Final = ("INR", "USD")
 _MERCHANT_ID: Final = re.compile(MERCHANT_ID_PATTERN[1:-1], re.ASCII)
 _UUID: Final = re.compile(REQUEST_ID_PATTERN[1:-1], re.ASCII)
 _EDGE_CATEGORIES: Final = frozenset({"Zs", "Zl", "Zp", "Cf"})
+# Format characters (Cf) are invisible and include the bidirectional overrides (U+202E) that can
+# make text read differently from what is sent (AGENT_RUNTIME §5 P14). The two joiners are kept:
+# Indic scripts and emoji sequences need them. The user-text rule uses the same set.
+ALLOWED_FORMAT_CHARACTERS: Final = frozenset("\u200c\u200d")
 
 CREATE_FIELDS: Final = ("merchant_id", "amount_minor", "currency", "purpose", "description")
 
@@ -236,6 +240,11 @@ def _text(value: object, *, minimum: int, maximum: int) -> str:
     if not minimum <= len(text) <= maximum:
         raise ValueError
     refuse_control_characters(text)
+    if any(
+        unicodedata.category(character) == "Cf" and character not in ALLOWED_FORMAT_CHARACTERS
+        for character in text
+    ):
+        raise ValueError
     if text and (_blank(text[0]) or _blank(text[-1])):
         raise ValueError
     if contains_secret_prefix(text):

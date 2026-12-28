@@ -25,7 +25,7 @@ HUMAN_TOKEN = "human.jwt.token-never-given-to-the-runtime"  # noqa: S105 - synth
 REQUEST_ID = "019412a7-3c5e-7b20-9f41-6d8e2a0c4b13"
 GRANT_ID = "01941320-4d7e-7a1b-9c05-2e8f6b3a1d90"
 EXECUTION_ID = "01941330-1111-7a1b-9c05-2e8f6b3a1d90"
-BASE_URL = "http://agentpay.test"
+BASE_URL = "https://agentpay.test"
 SCOPES = ("purchase:create", "purchase:read", "execution:create", "execution:read")
 
 

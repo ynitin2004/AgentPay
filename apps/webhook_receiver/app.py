@@ -36,6 +36,7 @@ DEDUPE_TTL_SECONDS: Final = 86_400
 MAX_REQUEST_BODY_BYTES: Final = 65_536
 MAX_RECORDED_DELIVERIES: Final = 10_000
 MAX_SECRETS: Final = 2
+MAX_SIGNATURE_CANDIDATES: Final = 4
 MIN_ADMIN_TOKEN_LENGTH: Final = 16
 
 WEBHOOK_HEADERS: Final = ("AgentPay-Webhook-Id", "AgentPay-Webhook-Timestamp", "AgentPay-Signature")
@@ -65,20 +66,28 @@ def verify_delivery(
     now = int(time.time()) if now is None else now
     if abs(now - int(timestamp)) > TOLERANCE_SECONDS:
         return "reject"  # stale or future-dated: a replay outside the window
-    message = timestamp.encode("ascii") + b"." + raw_body
     presented = [
         part.strip()[3:] for part in signature_header.split(",") if part.strip().startswith("v1=")
     ]
-    valid = any(
-        hmac.compare_digest(
-            hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest(),
-            # compare_digest raises TypeError on non-ASCII str; a non-ASCII value never matches.
-            candidate if candidate.isascii() else "",
-        )
-        for secret in secrets
-        for candidate in presented
-    )
-    if not valid:
+    if not presented or len(presented) > MAX_SIGNATURE_CANDIDATES:
+        return "reject"  # AgentPay sends one or two; more only multiplies the comparison work
+    # compare_digest raises TypeError on non-ASCII str; such a value can never match.
+    presented = [candidate if candidate.isascii() else "" for candidate in presented]
+    message = timestamp.encode("ascii") + b"." + raw_body
+    expected = [
+        hmac.new(secret.encode("utf-8"), message, hashlib.sha256).hexdigest() for secret in secrets
+    ]
+    if not any(
+        hmac.compare_digest(digest, candidate) for digest in expected for candidate in presented
+    ):
+        return "reject"
+    # The ID header is not signed; the body's event_id is. Dedupe on the signed value, so a
+    # captured delivery replayed under a fresh header ID is refused, not accepted again.
+    try:
+        document = json.loads(raw_body)
+    except (ValueError, RecursionError):
+        return "reject"
+    if not isinstance(document, dict) or document.get("event_id") != webhook_id:
         return "reject"
     if not seen_ids.add_if_absent(webhook_id, ttl_seconds=DEDUPE_TTL_SECONDS):
         return "duplicate"  # a replay inside the window, or an at-least-once resend
