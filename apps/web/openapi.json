@@ -1,0 +1,2727 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AgentPay Gateway API",
+    "version": "0.0.0"
+  },
+  "paths": {
+    "/healthz": {
+      "get": {
+        "tags": [
+          "operational"
+        ],
+        "summary": "Liveness: the process is up. Checks no dependency.",
+        "operationId": "healthz_healthz_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          }
+        }
+      }
+    },
+    "/readyz": {
+      "get": {
+        "tags": [
+          "operational"
+        ],
+        "summary": "Readiness: PostgreSQL, Redis, and Redpanda are all reachable.",
+        "operationId": "readyz_readyz_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "503": {
+            "description": "A dependency is unreachable",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/tenants": {
+      "post": {
+        "tags": [
+          "tenants"
+        ],
+        "summary": "Create a tenant (platform admin only).",
+        "operationId": "create_tenant_v1_tenants_post",
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key is not accepted",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with the platform_admin flag",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Tenant name already in use",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/agents": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "List the tenant's agents, newest first, by keyset cursor.",
+        "operationId": "list_agents_v1_agents_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Invalid cursor",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Register an agent and issue its first credential (shown once).",
+        "operationId": "register_agent_v1_agents_post",
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedAgentResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key is not accepted",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/agents/me": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "The calling agent's identity and the presented credential's scopes.",
+        "operationId": "get_me_v1_agents_me_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentIdentity"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/agents/{agent_id}": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "One agent of the caller's tenant with its current credential.",
+        "operationId": "get_agent_v1_agents__agent_id__get",
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Agent Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such agent in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Change an agent's name or status (ACTIVE or SUSPENDED).",
+        "operationId": "update_agent_v1_agents__agent_id__patch",
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Agent Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key is not accepted",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such agent in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/agents/{agent_id}/credentials/rotate": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Retire the current credential and issue a new one (shown once).",
+        "operationId": "rotate_credential_v1_agents__agent_id__credentials_rotate_post",
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Agent Id"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RotatedAgentResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key is not accepted",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such agent in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Conflict",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/agents/{agent_id}/revoke": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Revoke the agent and every credential it has (terminal).",
+        "operationId": "revoke_agent_v1_agents__agent_id__revoke_post",
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Agent Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Server-owned field or invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key is not accepted",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such agent in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/agents/{agent_id}/policies": {
+      "put": {
+        "tags": [
+          "policies"
+        ],
+        "summary": "Create a new immutable policy version (200 if identical to the current one).",
+        "operationId": "put_policy_v1_agents__agent_id__policies_put",
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Agent Id"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyVersionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such agent (or policy) in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key is not accepted",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Agent revoked, or base_version is stale",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "200": {
+            "description": "Identical document; nothing created"
+          }
+        }
+      }
+    },
+    "/v1/agents/{agent_id}/policies/current": {
+      "get": {
+        "tags": [
+          "policies"
+        ],
+        "summary": "The agent's current policy version (expired ones included).",
+        "operationId": "get_current_policy_v1_agents__agent_id__policies_current_get",
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Agent Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyVersionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such agent (or policy) in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/agents/{agent_id}/policies/versions": {
+      "get": {
+        "tags": [
+          "policies"
+        ],
+        "summary": "The agent's policy versions, newest first, by keyset cursor.",
+        "operationId": "list_policy_versions_v1_agents__agent_id__policies_versions_get",
+        "parameters": [
+          {
+            "name": "agent_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Agent Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyVersionListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with tenant_admin in its tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such agent (or policy) in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Invalid cursor",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/approvals": {
+      "get": {
+        "tags": [
+          "approvals"
+        ],
+        "summary": "The approver's queue: pending, unexpired requests, the soonest to lapse first.",
+        "operationId": "list_approval_queue_v1_approvals_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurchaseRequestListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid cursor",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with the approver role",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid or forbidden query parameter",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/purchase-requests": {
+      "get": {
+        "tags": [
+          "purchase-requests"
+        ],
+        "summary": "List purchase requests, newest first: an agent's own, or a human's tenant's.",
+        "operationId": "list_purchase_requests_v1_purchase_requests_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurchaseRequestListResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Agent without purchase:read, or human without a role",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid or forbidden query parameter",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "400": {
+            "description": "Invalid cursor",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "purchase-requests"
+        ],
+        "summary": "Propose a purchase; the backend evaluates it against the agent's policy.",
+        "operationId": "create_purchase_request_v1_purchase_requests_post",
+        "responses": {
+          "201": {
+            "description": "Created and evaluated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurchaseRequestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key missing or invalid",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not an agent with purchase:create",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Key reused with another payload, or still in progress",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete, or the budget is busy (Retry-After)",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/purchase-requests/{request_id}": {
+      "get": {
+        "tags": [
+          "purchase-requests"
+        ],
+        "summary": "One purchase request visible to the caller, in its current state.",
+        "operationId": "get_purchase_request_v1_purchase_requests__request_id__get",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Request Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurchaseRequestResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Agent without purchase:read, or human without a role",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid or forbidden query parameter",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such request visible to the caller",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/purchase-requests/{request_id}/approve": {
+      "post": {
+        "tags": [
+          "purchase-requests"
+        ],
+        "summary": "Approve a pending request; the backend re-evaluates it against current policy.",
+        "operationId": "approve_purchase_request_v1_purchase_requests__request_id__approve_post",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Request Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Approved, or denied by re-evaluation (status, approval.outcome)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurchaseRequestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key missing or invalid",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with the approver role",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such request in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Not pending approval (possibly just expired), key reused with another request or note, or key still in progress (Retry-After)",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete, or the request is busy (Retry-After)",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/purchase-requests/{request_id}/deny": {
+      "post": {
+        "tags": [
+          "purchase-requests"
+        ],
+        "summary": "Deny a pending request and release its budget hold.",
+        "operationId": "deny_purchase_request_v1_purchase_requests__request_id__deny_post",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Request Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Denied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurchaseRequestResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key missing or invalid",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not a human with the approver role",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such request in the caller's tenant",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Not pending approval (possibly just expired), key reused with another request or note, or key still in progress (Retry-After)",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete, or the request is busy (Retry-After)",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/purchase-requests/{request_id}/authorization": {
+      "post": {
+        "tags": [
+          "purchase-requests"
+        ],
+        "summary": "Request a one-time grant for an approved purchase; the backend decides.",
+        "operationId": "issue_grant_v1_purchase_requests__request_id__authorization_post",
+        "parameters": [
+          {
+            "name": "request_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Request Id"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Issued; grant_token shown once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrantIssueResponse"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "Re-issued after a lost response: same grant, new grant_token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrantIssueResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key sent (not accepted here)",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not an agent with execution:create",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such request of this agent",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Not approved (possibly just expired), grant not usable, or denied or cancelled by re-evaluation (request_status, grant_status, reason_codes)",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "A body was sent (this endpoint takes none)",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete, or the request is busy (Retry-After)",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/authorizations/{grant_id}/execute": {
+      "post": {
+        "tags": [
+          "authorizations"
+        ],
+        "summary": "Claim execution with a grant; the worker calls the merchant later.",
+        "operationId": "execute_grant_v1_authorizations__grant_id__execute_post",
+        "parameters": [
+          {
+            "name": "grant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Grant Id"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Claimed; status PENDING",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key missing or invalid",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Not an agent with execution:create, or the grant token does not match",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such grant of this agent",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Key reused or in progress, binding mismatch, grant not usable (grant_status), or denied or cancelled by re-evaluation",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete, or the request is busy (Retry-After)",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/authorizations/{grant_id}/revoke": {
+      "post": {
+        "tags": [
+          "authorizations"
+        ],
+        "summary": "Revoke an unused grant: the purchase is cancelled and its budget hold released.",
+        "operationId": "revoke_grant_v1_authorizations__grant_id__revoke_post",
+        "parameters": [
+          {
+            "name": "grant_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Grant Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Revoked (or already revoked)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GrantResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Idempotency-Key sent (not accepted here)",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Agent without execution:create, or human without tenant_admin or approver",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such grant visible to the caller",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "409": {
+            "description": "Claimed, consumed or expired (grant_status, request_status)",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "413": {
+            "description": "Body too large",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "415": {
+            "description": "Body is not application/json",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "A body was sent (this endpoint takes none)",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete, or the request is busy (Retry-After)",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    },
+    "/v1/executions/{execution_id}": {
+      "get": {
+        "tags": [
+          "executions"
+        ],
+        "summary": "One execution visible to the caller, in its current state.",
+        "operationId": "get_execution_v1_executions__execution_id__get",
+        "parameters": [
+          {
+            "name": "execution_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Execution Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or unusable credential",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "403": {
+            "description": "Agent without execution:read, or human without a role",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "404": {
+            "description": "No such execution visible to the caller",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "422": {
+            "description": "Unknown or forbidden query parameter",
+            "content": {
+              "application/problem+json": {}
+            }
+          },
+          "503": {
+            "description": "Authentication cannot complete",
+            "content": {
+              "application/problem+json": {}
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AgentIdentity": {
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "title": "Agent Id"
+          },
+          "tenant_id": {
+            "type": "string",
+            "title": "Tenant Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "credential": {
+            "$ref": "#/components/schemas/PresentedCredential"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "agent_id",
+          "tenant_id",
+          "name",
+          "status",
+          "credential"
+        ],
+        "title": "AgentIdentity",
+        "description": "What the credential holder already knows, plus its scopes. No ``last_used_at``, no\nsecret, nothing about other credentials or agents."
+      },
+      "AgentListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/AgentResponse"
+            },
+            "type": "array",
+            "title": "Data"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor"
+        ],
+        "title": "AgentListResponse"
+      },
+      "AgentResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "title": "Agent Id"
+          },
+          "tenant_id": {
+            "type": "string",
+            "title": "Tenant Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "credential": {
+            "$ref": "#/components/schemas/CredentialResponse"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "agent_id",
+          "tenant_id",
+          "name",
+          "status",
+          "created_at",
+          "updated_at",
+          "revoked_at",
+          "credential"
+        ],
+        "title": "AgentResponse",
+        "description": "The Agent representation (API_SPEC §6.7)."
+      },
+      "ApprovalResponse": {
+        "properties": {
+          "approval_id": {
+            "type": "string",
+            "title": "Approval Id"
+          },
+          "action": {
+            "type": "string",
+            "title": "Action"
+          },
+          "outcome": {
+            "type": "string",
+            "title": "Outcome"
+          },
+          "approver": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApproverResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "revalidation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RevalidationResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decided_at": {
+            "type": "string",
+            "title": "Decided At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "approval_id",
+          "action",
+          "outcome",
+          "approver",
+          "note",
+          "revalidation",
+          "decided_at"
+        ],
+        "title": "ApprovalResponse",
+        "description": "API_SPEC §16.2 ``approval``. ``approver`` and ``note`` are ``null`` in a view prepared\nfor an agent reader (``as_seen_by_agent``, ADR-099); the renderer shows what the view\nholds and decides nothing."
+      },
+      "ApproverResponse": {
+        "properties": {
+          "actor_type": {
+            "type": "string",
+            "title": "Actor Type"
+          },
+          "actor_id": {
+            "type": "string",
+            "title": "Actor Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "actor_type",
+          "actor_id"
+        ],
+        "title": "ApproverResponse",
+        "description": "``approval.approver`` (API_SPEC §16.2): the deciding human, for human readers only."
+      },
+      "CreatedByResponse": {
+        "properties": {
+          "actor_type": {
+            "type": "string",
+            "title": "Actor Type"
+          },
+          "actor_id": {
+            "type": "string",
+            "title": "Actor Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "actor_type",
+          "actor_id"
+        ],
+        "title": "CreatedByResponse"
+      },
+      "CredentialResponse": {
+        "properties": {
+          "credential_id": {
+            "type": "string",
+            "title": "Credential Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Scopes"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "expires_at": {
+            "type": "string",
+            "title": "Expires At"
+          },
+          "last_used_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "credential_id",
+          "status",
+          "scopes",
+          "created_at",
+          "expires_at",
+          "last_used_at"
+        ],
+        "title": "CredentialResponse"
+      },
+      "ExecutionResponse": {
+        "properties": {
+          "execution_id": {
+            "type": "string",
+            "title": "Execution Id"
+          },
+          "request_id": {
+            "type": "string",
+            "title": "Request Id"
+          },
+          "grant_id": {
+            "type": "string",
+            "title": "Grant Id"
+          },
+          "agent_id": {
+            "type": "string",
+            "title": "Agent Id"
+          },
+          "merchant_id": {
+            "type": "string",
+            "title": "Merchant Id"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "title": "Amount Minor"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "attempt_count": {
+            "type": "integer",
+            "title": "Attempt Count"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExecutionResultResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "failure_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Code"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "completed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Completed At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "execution_id",
+          "request_id",
+          "grant_id",
+          "agent_id",
+          "merchant_id",
+          "amount_minor",
+          "currency",
+          "status",
+          "attempt_count",
+          "result",
+          "failure_code",
+          "created_at",
+          "updated_at",
+          "completed_at"
+        ],
+        "title": "ExecutionResponse",
+        "description": "The Execution representation (API_SPEC §17.5)."
+      },
+      "ExecutionResultResponse": {
+        "properties": {
+          "simulator_reference": {
+            "type": "string",
+            "title": "Simulator Reference"
+          },
+          "recorded_at": {
+            "type": "string",
+            "title": "Recorded At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "simulator_reference",
+          "recorded_at"
+        ],
+        "title": "ExecutionResultResponse"
+      },
+      "GrantIssueResponse": {
+        "properties": {
+          "grant_id": {
+            "type": "string",
+            "title": "Grant Id"
+          },
+          "request_id": {
+            "type": "string",
+            "title": "Request Id"
+          },
+          "agent_id": {
+            "type": "string",
+            "title": "Agent Id"
+          },
+          "merchant_id": {
+            "type": "string",
+            "title": "Merchant Id"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "title": "Amount Minor"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "expires_at": {
+            "type": "string",
+            "title": "Expires At"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "grant_token": {
+            "type": "string",
+            "title": "Grant Token"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "grant_id",
+          "request_id",
+          "agent_id",
+          "merchant_id",
+          "amount_minor",
+          "currency",
+          "status",
+          "expires_at",
+          "created_at",
+          "grant_token"
+        ],
+        "title": "GrantIssueResponse",
+        "description": "OpenAPI description of the issue and re-issue body only; ``render_grant`` writes it\nwithout ever putting the token into a model."
+      },
+      "GrantResponse": {
+        "properties": {
+          "grant_id": {
+            "type": "string",
+            "title": "Grant Id"
+          },
+          "request_id": {
+            "type": "string",
+            "title": "Request Id"
+          },
+          "agent_id": {
+            "type": "string",
+            "title": "Agent Id"
+          },
+          "merchant_id": {
+            "type": "string",
+            "title": "Merchant Id"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "title": "Amount Minor"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "expires_at": {
+            "type": "string",
+            "title": "Expires At"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "grant_id",
+          "request_id",
+          "agent_id",
+          "merchant_id",
+          "amount_minor",
+          "currency",
+          "status",
+          "expires_at",
+          "created_at"
+        ],
+        "title": "GrantResponse",
+        "description": "The Grant representation without ``grant_token`` (revoke, API_SPEC §17.3)."
+      },
+      "IssuedAgentResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "title": "Agent Id"
+          },
+          "tenant_id": {
+            "type": "string",
+            "title": "Tenant Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "credential": {
+            "$ref": "#/components/schemas/IssuedCredentialResponse"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "agent_id",
+          "tenant_id",
+          "name",
+          "status",
+          "created_at",
+          "updated_at",
+          "revoked_at",
+          "credential"
+        ],
+        "title": "IssuedAgentResponse",
+        "description": "``201`` of register (API_SPEC §6.4): the Agent representation whose credential carries\n``secret``."
+      },
+      "IssuedCredentialResponse": {
+        "properties": {
+          "credential_id": {
+            "type": "string",
+            "title": "Credential Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Scopes"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "expires_at": {
+            "type": "string",
+            "title": "Expires At"
+          },
+          "last_used_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Used At"
+          },
+          "secret": {
+            "type": "string",
+            "title": "Secret"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "credential_id",
+          "status",
+          "scopes",
+          "created_at",
+          "expires_at",
+          "last_used_at",
+          "secret"
+        ],
+        "title": "IssuedCredentialResponse",
+        "description": "The credential of a ``201`` from register or rotate: the only place ``secret`` appears\n(API_SPEC §3.2). Built only after the transaction committed; never logged."
+      },
+      "PolicyLimitResponse": {
+        "properties": {
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "per_transaction_max_minor": {
+            "type": "integer",
+            "title": "Per Transaction Max Minor"
+          },
+          "approval_threshold_minor": {
+            "type": "integer",
+            "title": "Approval Threshold Minor"
+          },
+          "daily_limit_minor": {
+            "type": "integer",
+            "title": "Daily Limit Minor"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "currency",
+          "per_transaction_max_minor",
+          "approval_threshold_minor",
+          "daily_limit_minor"
+        ],
+        "title": "PolicyLimitResponse"
+      },
+      "PolicyVersionListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyVersionResponse"
+            },
+            "type": "array",
+            "title": "Data"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor"
+        ],
+        "title": "PolicyVersionListResponse"
+      },
+      "PolicyVersionResponse": {
+        "properties": {
+          "policy_id": {
+            "type": "string",
+            "title": "Policy Id"
+          },
+          "policy_version_id": {
+            "type": "string",
+            "title": "Policy Version Id"
+          },
+          "agent_id": {
+            "type": "string",
+            "title": "Agent Id"
+          },
+          "version": {
+            "type": "integer",
+            "title": "Version"
+          },
+          "limits": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyLimitResponse"
+            },
+            "type": "array",
+            "title": "Limits"
+          },
+          "allowed_merchants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Allowed Merchants"
+          },
+          "blocked_merchants": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Blocked Merchants"
+          },
+          "valid_until": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Valid Until"
+          },
+          "effective_at": {
+            "type": "string",
+            "title": "Effective At"
+          },
+          "is_expired": {
+            "type": "boolean",
+            "title": "Is Expired"
+          },
+          "created_by": {
+            "$ref": "#/components/schemas/CreatedByResponse"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "policy_id",
+          "policy_version_id",
+          "agent_id",
+          "version",
+          "limits",
+          "allowed_merchants",
+          "blocked_merchants",
+          "valid_until",
+          "effective_at",
+          "is_expired",
+          "created_by",
+          "created_at"
+        ],
+        "title": "PolicyVersionResponse"
+      },
+      "PresentedCredential": {
+        "properties": {
+          "credential_id": {
+            "type": "string",
+            "title": "Credential Id"
+          },
+          "scopes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Scopes"
+          },
+          "expires_at": {
+            "type": "string",
+            "title": "Expires At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "credential_id",
+          "scopes",
+          "expires_at"
+        ],
+        "title": "PresentedCredential"
+      },
+      "PurchaseExecutionResponse": {
+        "properties": {
+          "execution_id": {
+            "type": "string",
+            "title": "Execution Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "execution_id",
+          "status"
+        ],
+        "title": "PurchaseExecutionResponse",
+        "description": "``execution`` on the purchase representation (API_SPEC §17.11)."
+      },
+      "PurchaseGrantResponse": {
+        "properties": {
+          "grant_id": {
+            "type": "string",
+            "title": "Grant Id"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "expires_at": {
+            "type": "string",
+            "title": "Expires At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "grant_id",
+          "status",
+          "expires_at"
+        ],
+        "title": "PurchaseGrantResponse",
+        "description": "``grant`` on the purchase representation (API_SPEC §17.11): never the token or hash."
+      },
+      "PurchaseRequestListResponse": {
+        "properties": {
+          "data": {
+            "items": {
+              "$ref": "#/components/schemas/PurchaseRequestResponse"
+            },
+            "type": "array",
+            "title": "Data"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "data",
+          "next_cursor"
+        ],
+        "title": "PurchaseRequestListResponse",
+        "description": "API_SPEC §1.5 envelope of §6.15."
+      },
+      "PurchaseRequestResponse": {
+        "properties": {
+          "request_id": {
+            "type": "string",
+            "title": "Request Id"
+          },
+          "tenant_id": {
+            "type": "string",
+            "title": "Tenant Id"
+          },
+          "agent_id": {
+            "type": "string",
+            "title": "Agent Id"
+          },
+          "merchant_id": {
+            "type": "string",
+            "title": "Merchant Id"
+          },
+          "amount_minor": {
+            "type": "integer",
+            "title": "Amount Minor"
+          },
+          "currency": {
+            "type": "string",
+            "title": "Currency"
+          },
+          "purpose": {
+            "type": "string",
+            "title": "Purpose"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "decision": {
+            "type": "string",
+            "title": "Decision"
+          },
+          "reason_codes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reason Codes"
+          },
+          "policy_version_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Version Id"
+          },
+          "policy_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Version"
+          },
+          "reservation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReservationResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "approval": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApprovalResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "grant": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PurchaseGrantResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "execution": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PurchaseExecutionResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "request_id",
+          "tenant_id",
+          "agent_id",
+          "merchant_id",
+          "amount_minor",
+          "currency",
+          "purpose",
+          "description",
+          "status",
+          "decision",
+          "reason_codes",
+          "policy_version_id",
+          "policy_version",
+          "reservation",
+          "created_at",
+          "updated_at",
+          "expires_at",
+          "approval",
+          "grant",
+          "execution"
+        ],
+        "title": "PurchaseRequestResponse"
+      },
+      "ReservationResponse": {
+        "properties": {
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "budget_period": {
+            "type": "string",
+            "title": "Budget Period"
+          },
+          "expires_at": {
+            "type": "string",
+            "title": "Expires At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "status",
+          "budget_period",
+          "expires_at"
+        ],
+        "title": "ReservationResponse",
+        "description": "API_SPEC §6.14 ``reservation``: status, UTC day and expiry only; no amount, limit,\ncounter or ID (M3-01b)."
+      },
+      "RevalidationResponse": {
+        "properties": {
+          "decision": {
+            "type": "string",
+            "title": "Decision"
+          },
+          "reason_codes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Reason Codes"
+          },
+          "policy_version_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Version Id"
+          },
+          "policy_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy Version"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "decision",
+          "reason_codes",
+          "policy_version_id",
+          "policy_version"
+        ],
+        "title": "RevalidationResponse",
+        "description": "``approval.revalidation``: the approve-time evaluation, the creation one's value sets."
+      },
+      "RotatedAgentResponse": {
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "title": "Agent Id"
+          },
+          "tenant_id": {
+            "type": "string",
+            "title": "Tenant Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          },
+          "updated_at": {
+            "type": "string",
+            "title": "Updated At"
+          },
+          "revoked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revoked At"
+          },
+          "credential": {
+            "$ref": "#/components/schemas/IssuedCredentialResponse"
+          },
+          "replaced_credential_id": {
+            "type": "string",
+            "title": "Replaced Credential Id"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "agent_id",
+          "tenant_id",
+          "name",
+          "status",
+          "created_at",
+          "updated_at",
+          "revoked_at",
+          "credential",
+          "replaced_credential_id"
+        ],
+        "title": "RotatedAgentResponse",
+        "description": "``201`` of rotate (API_SPEC §6.6): as register, plus ``replaced_credential_id``."
+      },
+      "TenantResponse": {
+        "properties": {
+          "tenant_id": {
+            "type": "string",
+            "title": "Tenant Id"
+          },
+          "name": {
+            "type": "string",
+            "title": "Name"
+          },
+          "status": {
+            "type": "string",
+            "title": "Status"
+          },
+          "created_at": {
+            "type": "string",
+            "title": "Created At"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "tenant_id",
+          "name",
+          "status",
+          "created_at"
+        ],
+        "title": "TenantResponse"
+      }
+    }
+  }
+}

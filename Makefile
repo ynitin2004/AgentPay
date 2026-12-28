@@ -18,7 +18,7 @@ export SIMULATOR_ADMIN_TOKEN ?= agentpay-local-only-simulator-admin
 export AGENTPAY_GRANT_HASH_KEY ?= agentpay-local-only
 export AGENTPAY_GRANT_HASH_KEY_ID ?= local
 
-.PHONY: up obs-up obs-down down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench bench-m6 demo
+.PHONY: up obs-up obs-down down ps logs migrate migrate-check verify-db-roles bootstrap-simulator test test-integration test-concurrency check ci-local bench bench-m6 demo web-install web-lint web-test web-e2e web-api
 
 # Migrates first: the one-shot `migrate` service must exit 0 before the API and workers start
 # (ADR-148).
@@ -133,3 +133,25 @@ demo:
 	$(DEMO_COMPOSE) up -d --wait api
 	uv run alembic upgrade head
 	uv run python scripts/demo.py --api http://127.0.0.1:8080 --simulator http://127.0.0.1:8090 --private-key .local/demo-jwt/private.pem
+
+# Approval console (apps/web, M7). npm, not pnpm. Each recipe line also works without make:
+# run it from the repository root. web-e2e builds the app and serves it on 127.0.0.1:3100.
+web-install:
+	npm --prefix apps/web ci
+	npm --prefix apps/web exec -- playwright install chromium
+
+web-lint:
+	npm --prefix apps/web run lint
+	npm --prefix apps/web run typecheck
+
+web-test:
+	npm --prefix apps/web test
+
+web-e2e:
+	npm --prefix apps/web run e2e
+
+# Regenerates apps/web/openapi.json from the API and the TypeScript types from it. Commit both;
+# CI fails when either differs from a fresh export.
+web-api:
+	uv run python -m scripts.export_openapi
+	npm --prefix apps/web run api:types

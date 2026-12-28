@@ -1,0 +1,10 @@
+# Generated: openapi.json by scripts/export_openapi.py, schema.d.ts by openapi-typescript.
+# Both are checked byte for byte against a fresh export (npm run api:check), so never reformat.
+openapi.json
+lib/api/schema.d.ts
+package-lock.json
+.next/
+next-env.d.ts
+node_modules/
+playwright-report/
+test-results/
