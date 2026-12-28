@@ -101,7 +101,8 @@ AMOUNTS = st.one_of(
     st.sampled_from([APPROVAL_THRESHOLD, APPROVAL_THRESHOLD + 1, PER_TRANSACTION_MAX,
                      PER_TRANSACTION_MAX + 1]),
 )  # fmt: skip
-LIMITS = st.sampled_from([1_000, 4_000, 6_000, 9_999, 10_000, 15_000, 30_000])
+LIMIT_VALUES = (1_000, 4_000, 6_000, 9_999, 10_000, 15_000, 30_000)
+LIMITS = st.sampled_from(LIMIT_VALUES)
 STEPS = st.sampled_from([1, 59, 299, 300, 301, 900, 3_600, 6 * 3_600])
 
 PROPERTY_SETTINGS = hypothesis_settings(
@@ -242,6 +243,10 @@ class BudgetMachine(RuleBasedStateMachine):
     def now(self) -> datetime:
         return self.clock.now()
 
+    def usage_today(self) -> int:
+        today = self.buckets.get(self.now().date())
+        return 0 if today is None else today.reserved + today.committed
+
     # ---- rules ----------------------------------------------------------------------------
 
     @initialize(limit=LIMITS)
@@ -274,6 +279,9 @@ class BudgetMachine(RuleBasedStateMachine):
             self.seen["second_utc_day"] += 1
         if bucket.reserved + bucket.committed + amount > self.policy_limit:
             self.seen["daily_limit_exceeded"] += 1
+            if bucket.reserved + bucket.committed + amount <= bucket.limit:
+                # F-59: it fits the bucket's stored limit; only the lowered policy denies it.
+                self.seen["denied_by_lowered_policy_limit"] += 1
             assert (body["decision"], body["status"], body["reason_codes"]) == (
                 "DENY",
                 "DENIED",
@@ -409,6 +417,16 @@ class BudgetMachine(RuleBasedStateMachine):
             self.seen["limit_lowered_below_usage"] += 1
         self.put_policy(limit)
 
+    @precondition(lambda self: self.usage_today() > min(LIMIT_VALUES))
+    @rule(data=st.data())
+    def lower_limit_below_usage(self, data: st.DataObject) -> None:
+        # F-59, targeted. Reaching "below today's usage" through change_limit alone is luck, and
+        # the luck moves with unrelated code: Hypothesis seeds draws with literals it mines from
+        # the project's modules, so a derandomized run shifted when M8 added settings and
+        # tables. This rule makes the path part of the machine rather than of the seed.
+        usage = self.usage_today()
+        self.change_limit(data.draw(st.sampled_from([v for v in LIMIT_VALUES if v < usage])))
+
     # ---- invariants -----------------------------------------------------------------------
 
     @invariant()
@@ -491,7 +509,7 @@ def test_m3_08_random_reserve_settle_expire_and_limit_changes_keep_the_budget_in
         "AUTHORIZE", "REQUIRE_HUMAN_APPROVAL", "policy_deny", "daily_limit_exceeded",
         "second_utc_day", "replay", "not_found", "COMMITTED", "RELEASED", "EXPIRED",
         "settled_after_expires_at", "not_held_after_COMMITTED", "not_held_after_RELEASED",
-        "not_held_after_EXPIRED", "limit_lowered_below_usage",
+        "not_held_after_EXPIRED", "limit_lowered_below_usage", "denied_by_lowered_policy_limit",
         "request_expired_over_COMMITTED", "request_expired_over_RELEASED",
     }  # fmt: skip
     missing = {name for name in required if BudgetMachine.seen[name] == 0}

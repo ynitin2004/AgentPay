@@ -22,3 +22,10 @@ regexes = ['''^agentpay-local-only$''']
 description = "Local-only webhook encryption key literal (ADR-179); not a secret"
 regexTarget = "secret"
 regexes = ['''^YWdlbnRwYXktbG9jYWwtb25seS13ZWJob29rLWtleS0$''']
+
+# The example webhook secret ID in docs/API_SPEC.md §21 (a sample UUIDv7, not a secret).
+# The generic-api-key rule matches it because the JSON key is named `secret_id`.
+[[allowlists]]
+description = "Example webhook secret_id UUID in API_SPEC §21; not a secret"
+regexTarget = "secret"
+regexes = ['''^0194f2a0-1c2d-7e3f-8a4b-5c6d7e8f9a0c$''']

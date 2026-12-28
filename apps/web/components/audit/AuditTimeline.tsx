@@ -61,6 +61,7 @@ const RESOURCE_TYPE_LABELS: Readonly<Record<string, string>> = {
   spending_reservation: "Budget hold",
   authorization_grant: "Grant",
   execution_attempt: "Execution",
+  webhook_endpoint: "Webhook endpoint",
 };
 
 function Actor({ event }: { readonly event: AuditEvent }) {

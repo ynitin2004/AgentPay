@@ -29,7 +29,12 @@ Date every environment fact. Delete entries that stop being true; do not append 
   M6 (events, observability, recovery) merged (PR #7, 2026-12-28); `main` tagged `v0.1.0`. Report: `docs/reports/M6.md`.
   Observability profile: `make obs-up`; Grafana 3300, Prometheus 9390, Jaeger 16686, OTLP 4318.
   Benchmarks: `make bench-m6` (`scripts/bench_m6.py`).
-  M7 (approval console) on branch `m7/console` (2026-12-28); not merged until the user merges the PR.
+  M7 (approval console) merged (PR #8, `ee6910e`). Report: `docs/reports/M7.md`.
+  M8 (demo agent, LLM extraction, signed webhooks) on branch `m8/agent-runtime` (2026-12-28); not merged
+  until the user merges the PR. Report: `docs/reports/M8.md`. `make demo` (scripted, no key) ends with
+  verified signed webhooks; `make demo-llm` needs `AGENTPAY_LLM_API_KEY` in `.env` (user's OpenAI key,
+  `gpt-4o-mini`, small budget: tests never call it; the live check used 1 call). The API and the
+  webhook sender refuse to start without `AGENTPAY_WEBHOOK_ENCRYPTION_KEY`.
   Report: `docs/reports/M7.md`. Console in `apps/web` (Next.js, npm, runs on the host): `make web-install`,
   `web-lint`, `web-test`, `web-e2e`, `web-api` (re-export OpenAPI + regenerate types); dev server on
   127.0.0.1:3000, Playwright e2e on 3100; live suite `apps/web/e2e-live/` (see TESTING.md). Local sign-in:
