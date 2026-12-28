@@ -205,18 +205,47 @@ def test_the_revision_stops_when_the_role_is_missing(
     assert _state(postgres, fresh_database) == (False, 0)
 
 
-def test_the_resource_filtered_audit_read_uses_the_new_index(app: psycopg.Connection) -> None:
+AUDIT_RESOURCES = 400
+AUDIT_ROWS_PER_RESOURCE = 50
+
+
+def test_the_resource_filtered_audit_read_uses_the_new_index(
+    postgres: PostgresInstance, fresh_database: str
+) -> None:
+    # Its own database, rows and statistics, so the plan does not depend on what other tests
+    # left in the session database. One tenant holds 20,000 rows over 400 resources: reading
+    # one resource through audit_events_tenant_created_idx would filter most of the tenant's
+    # rows, while the resource index returns that resource's rows already in order.
+    result = postgres.alembic("upgrade", "head", database=fresh_database)
+    assert result.returncode == 0, result.stdout + result.stderr
     tenant = uuid.uuid4()
-    with app.transaction():
-        app.execute("SET LOCAL enable_seqscan = off")
+    with postgres.connect_superuser(fresh_database) as connection:
+        with connection.transaction():
+            connection.execute(
+                "INSERT INTO agentpay.tenants (id, name, status, created_at)"
+                " VALUES (%s, 'Plan check', 'ACTIVE', now())",
+                (tenant,),
+            )
+            connection.execute(
+                "INSERT INTO agentpay.audit_events (id, tenant_id, created_at, actor_type,"
+                " action, resource_type, resource_id, correlation_id)"
+                " SELECT gen_random_uuid(), %s, now() - make_interval(secs => r * %s + e),"
+                " 'operator', 'purchase_request.created', 'purchase_request',"
+                " md5('resource' || r)::uuid, 'plan-check'"
+                " FROM generate_series(1, %s) AS r, generate_series(1, %s) AS e",
+                (tenant, AUDIT_ROWS_PER_RESOURCE, AUDIT_RESOURCES, AUDIT_ROWS_PER_RESOURCE),
+            )
+        connection.execute("ANALYZE agentpay.audit_events")
+        resource = connection.execute("SELECT md5('resource' || 7)::uuid").fetchone()
+        assert resource is not None
         plan = "\n".join(
             str(row[0])
-            for row in app.execute(
+            for row in connection.execute(
                 "EXPLAIN SELECT id, created_at, actor_type, actor_id, action, resource_type,"
                 " resource_id, correlation_id, metadata FROM agentpay.audit_events"
                 " WHERE tenant_id = %s AND resource_type = %s AND resource_id = %s"
                 " ORDER BY created_at DESC, id DESC LIMIT 51",
-                (tenant, "purchase_request", uuid.uuid4()),
+                (tenant, "purchase_request", resource[0]),
             )
         )
     assert INDEX in plan, plan

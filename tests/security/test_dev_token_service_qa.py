@@ -363,11 +363,6 @@ def test_a_request_without_any_host_header_is_403(service: Service) -> None:
     assert b"access_token" not in payload
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-M7-06-1 (low): with the allowed Host first and a foreign Host second the "
-    "service answers 200; it reads only the first Host header and does not refuse duplicates",
-)
 def test_a_duplicated_host_header_with_a_foreign_value_is_not_served(service: Service) -> None:
     # A request with two Host headers is malformed (RFC 9112 §3.2: respond 400). Either order
     # must be refused; serving it lets a proxy that reads the other copy route a foreign host.

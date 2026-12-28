@@ -437,6 +437,41 @@ def test_a_foreign_host_is_403_before_anything_else(running: _Running, host: str
     assert running.directory.calls == 0
 
 
+@pytest.mark.parametrize("order", ["allowed_first", "foreign_first", "both_allowed"])
+def test_more_than_one_host_header_is_400_before_anything_else(
+    running: _Running, order: str
+) -> None:
+    hosts = {
+        "allowed_first": [running.host, "evil.example.test"],
+        "foreign_first": ["evil.example.test", running.host],
+        "both_allowed": [running.host, running.host],
+    }[order]
+    body = b'{"subject": "dev-admin"}'
+    for method, path, payload in (("GET", "/people", None), ("POST", "/tokens", body)):
+        connection = http.client.HTTPConnection("127.0.0.1", running.port, timeout=5)
+        try:
+            connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            for host in hosts:
+                connection.putheader("Host", host)
+            if payload is not None:
+                connection.putheader("Content-Type", "application/json")
+                connection.putheader("Content-Length", str(len(payload)))
+            connection.endheaders(payload)
+            response = connection.getresponse()
+            status, media_type, content = (
+                response.status,
+                response.getheader("Content-Type"),
+                response.read(),
+            )
+        finally:
+            connection.close()
+        assert status == 400, (method, path, hosts, content)
+        assert media_type == "application/problem+json"
+        assert json.loads(content)["code"] == "duplicate_host"
+        assert b"access_token" not in content
+    assert running.directory.calls == 0
+
+
 @pytest.mark.parametrize(
     "content_type",
     [
