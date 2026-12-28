@@ -1012,11 +1012,6 @@ def test_unknown_but_well_formed_action_and_oversized_values(env: Env) -> None:
     assert response.status_code == 200
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="QA-M7-00c-1: an offset that moves the instant outside datetime's range raises"
-    " OverflowError in _timestamp (astimezone), giving 500 instead of 422 validation_error",
-)
 @pytest.mark.parametrize("raw", ["9999-12-31T23:59:59-01:00", "0001-01-01T00:00:00+01:00"])
 def test_a_bound_outside_the_utc_range_is_422_not_500(env: Env, raw: str) -> None:
     for name in ("occurred_from", "occurred_before"):
