@@ -29,7 +29,10 @@ from psycopg import errors, sql
 from agentpay.audit.actions import ResourceType
 from agentpay.infrastructure.db.engine import create_app_engine
 from agentpay.infrastructure.db.repositories import SqlAuditEventReader
-from agentpay.infrastructure.db.schema_revision import KNOWN_SCHEMA_REVISIONS
+from agentpay.infrastructure.db.schema_revision import (
+    EXPECTED_SCHEMA_REVISION,
+    KNOWN_SCHEMA_REVISIONS,
+)
 from agentpay.infrastructure.settings import MIGRATION_ROLE
 
 from .conftest import DATABASE, PostgresInstance
@@ -273,10 +276,17 @@ def test_the_resource_index_is_exactly_the_documented_one(superuser: psycopg.Con
     assert (unique, valid, ready, predicate) == (False, True, True, None)
 
 
-def test_head_is_the_m7_revision_and_readiness_knows_it(superuser: psycopg.Connection) -> None:
+def test_the_m7_revision_follows_m6_in_the_chain_and_readiness_knows_it(
+    superuser: psycopg.Connection,
+) -> None:
+    # Since M8 the head is a later revision: the session database is at the expected head, and
+    # the M7 revision sits directly after the M6 one in the chain readiness accepts.
     version = superuser.execute("SELECT version_num FROM public.alembic_version").fetchall()
-    assert version == [(REVISION,)]
+    assert version == [(EXPECTED_SCHEMA_REVISION,)]
     assert REVISION in KNOWN_SCHEMA_REVISIONS
+    position = KNOWN_SCHEMA_REVISIONS.index(REVISION)
+    assert KNOWN_SCHEMA_REVISIONS[position - 1] == PREVIOUS
+    assert KNOWN_SCHEMA_REVISIONS.index(EXPECTED_SCHEMA_REVISION) >= position
 
 
 def _plan_nodes(plan: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -435,7 +445,7 @@ def test_upgrade_downgrade_upgrade_restores_every_privilege_of_every_role(
     # Downgrade removes exactly what upgrade added and touches nobody else's privileges.
     assert _privilege_snapshot(postgres, fresh_database) == before
 
-    alembic("upgrade", "head")
+    alembic("upgrade", REVISION)
     assert _privilege_snapshot(postgres, fresh_database) == after
 
 
@@ -464,7 +474,7 @@ def test_a_missing_role_stops_the_revision_and_leaves_the_schema_at_the_previous
     state = _privilege_snapshot(postgres, fresh_database)
     assert state["version"] == [(PREVIOUS,)]
     assert state["index"] == (0,)
-    # With the role back, the same command succeeds: the refusal left nothing half-done.
-    result = postgres.alembic("upgrade", "head", database=fresh_database)
+    # With the role back, the M7 revision applies: the refusal left nothing half-done.
+    result = postgres.alembic("upgrade", REVISION, database=fresh_database)
     assert result.returncode == 0, result.stdout + result.stderr
     assert _privilege_snapshot(postgres, fresh_database)["version"] == [(REVISION,)]

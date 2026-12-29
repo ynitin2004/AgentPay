@@ -111,7 +111,7 @@ forbidden_modules = ["fastapi", "starlette", "pydantic", "pydantic_settings", "s
                      "alembic", "psycopg", "redis", "confluent_kafka", "httpx", "httpx2",
                      "httpcore", "httpcore2", "uvicorn", "anyio", "opentelemetry",
                      "jwt", "cryptography", "prometheus_client",
-                     "agentpay.observability"]
+                     "agentpay.observability", "agentpay.agent_runtime"]
 
 [[tool.importlinter.contracts]]
 # docs/ARCHITECTURE.md §4 rule 3: use cases depend on domain, the feature modules, and the
@@ -122,7 +122,7 @@ source_modules = ["agentpay.application"]
 forbidden_modules = ["fastapi", "starlette", "sqlalchemy", "alembic", "psycopg", "redis",
                      "confluent_kafka", "httpx", "httpx2", "httpcore", "httpcore2", "uvicorn",
                      "anyio", "pydantic_settings", "jwt", "cryptography", "prometheus_client",
-                     "opentelemetry", "agentpay.observability"]
+                     "opentelemetry", "agentpay.observability", "agentpay.agent_runtime"]
 
 [[tool.importlinter.contracts]]
 # docs/ARCHITECTURE.md §4 rules 4 and 7: routers and middleware depend on injected callables
@@ -154,3 +154,48 @@ name = "Merchant simulator imports nothing from agentpay"
 type = "forbidden"
 source_modules = ["apps.merchant_simulator"]
 forbidden_modules = ["agentpay", "apps.api", "apps.worker"]
+
+[[tool.importlinter.contracts]]
+# docs/ARCHITECTURE.md §20.1, ADR-183: the agent runtime is an HTTP client of the API. It may
+# import agentpay.domain, agentpay.observability, httpx2 and pydantic only. "openai" is listed so
+# the SDK cannot arrive by accident (ADR-184).
+name = "Agent runtime is an HTTP client, not part of the core"
+type = "forbidden"
+source_modules = ["agentpay.agent_runtime"]
+forbidden_modules = ["agentpay.application", "agentpay.infrastructure", "agentpay.identity",
+                     "agentpay.policy", "agentpay.spending", "agentpay.approvals",
+                     "agentpay.authorization", "agentpay.execution", "agentpay.audit",
+                     "agentpay.events", "apps", "sqlalchemy", "alembic", "psycopg", "redis",
+                     "confluent_kafka", "fastapi", "starlette", "uvicorn", "jwt",
+                     "pydantic_settings", "openai"]
+
+[[tool.importlinter.contracts]]
+# docs/ARCHITECTURE.md §20.1: nothing in the core or in a server imports the agent runtime or
+# the agent CLI.
+name = "Core and servers do not import the agent runtime"
+type = "forbidden"
+source_modules = ["agentpay.domain", "agentpay.identity", "agentpay.policy", "agentpay.spending",
+                  "agentpay.approvals", "agentpay.authorization", "agentpay.execution",
+                  "agentpay.audit", "agentpay.events", "agentpay.application",
+                  "agentpay.infrastructure", "agentpay.observability", "apps.api", "apps.worker"]
+forbidden_modules = ["agentpay.agent_runtime", "apps.agent_demo"]
+
+[[tool.importlinter.contracts]]
+# docs/ARCHITECTURE.md §20.1, ADR-183: the CLI composes the runtime; it never reaches the database
+# or another server's code.
+name = "Agent demo is a client composition root"
+type = "forbidden"
+source_modules = ["apps.agent_demo"]
+forbidden_modules = ["agentpay.application", "agentpay.infrastructure", "apps.api", "apps.worker",
+                     "apps.merchant_simulator", "apps.webhook_receiver", "sqlalchemy", "psycopg",
+                     "redis", "confluent_kafka", "openai"]
+
+[[tool.importlinter.contracts]]
+# docs/ARCHITECTURE.md §20.1, ADR-188: the reference receiver is what a tenant would write; it
+# shares no code with AgentPay, so the signature tests compare two independent implementations.
+# tests/unit/test_webhook_receiver_imports.py states the same rule as an AST check (stdlib only).
+name = "Webhook receiver imports nothing from agentpay"
+type = "forbidden"
+source_modules = ["apps.webhook_receiver"]
+forbidden_modules = ["agentpay", "apps.api", "apps.worker", "apps.merchant_simulator",
+                     "apps.agent_demo"]

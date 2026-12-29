@@ -80,6 +80,10 @@ def test_catalogue_matches_data_model() -> None:
         "execution.reconciliation_required",
         # M6-00b (DATA_MODEL §20.15): the platform operator's resolve-execution.
         "execution.reconciliation_resolved",
+        # M8-06b (DATA_MODEL §22.11).
+        "webhook_endpoint.created",
+        "webhook_endpoint.secret_rotated",
+        "webhook_endpoint.disabled",
     }
     assert METADATA_KEYS[AuditAction.GRANT_REJECTED] == {"grant_id", "reason", "fields"}
     assert METADATA_KEYS[AuditAction.EXECUTION_REQUESTED] == {
@@ -225,6 +229,7 @@ def test_resource_types_match_the_database_check() -> None:
         "spending_reservation",
         "authorization_grant",
         "execution_attempt",
+        "webhook_endpoint",
     }
 
 

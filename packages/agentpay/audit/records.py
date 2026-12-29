@@ -46,7 +46,8 @@ def _require_correlation_id(value: str) -> None:
         raise ValueError("correlation_id does not match the API pattern")
     if contains_plain_secret_prefix(value):
         raise ValueError(
-            "correlation_id must not contain an agent credential prefix or a grant token prefix"
+            "correlation_id must not contain an agent credential prefix, a grant token prefix or a"
+            " webhook secret prefix"
         )
 
 
@@ -279,7 +280,8 @@ def _check_request_path(path: str) -> None:
     # ADR-072 (4), ADR-120; the message never echoes the path, which may hold a secret.
     if contains_plain_secret_prefix(path):
         raise ValueError(
-            "request_path must not contain an agent credential prefix or a grant token prefix"
+            "request_path must not contain an agent credential prefix, a grant token prefix or a"
+            " webhook secret prefix"
         )
 
 
@@ -297,11 +299,14 @@ def _check_client_address(address: str) -> None:
 # other character (including '%', '?', '#', controls, spaces and non-ASCII) is percent-encoded.
 _PATH_SAFE = "/:@!$&'()*+,;=-._~"
 
-# ADR-072, ADR-120: ``agp_`` or ``grt_`` and the longest base64url run after it. The optional
-# ``%X`` takes an escape whose second hex digit is the run's ``a`` (decoded LF + ``gp_`` is
-# ``%0Agp_``), so no '%' is left without its two digits; ``g`` is never a hex digit, so it
-# never applies to ``grt_``. The possessive quantifier keeps the scan linear.
-_CREDENTIAL_RUN = re.compile(r"(?:%[0-9A-F])?(?:agp|grt)_[A-Za-z0-9_-]*+", re.IGNORECASE | re.ASCII)
+# ADR-072, ADR-120, ADR-180: ``agp_``, ``grt_`` or ``whsec_`` and the longest base64url run
+# after it. The optional ``%X`` takes an escape whose second hex digit is the run's ``a``
+# (decoded LF + ``gp_`` is ``%0Agp_``), so no '%' is left without its two digits; ``g`` and
+# ``w`` are never hex digits, so it never applies to ``grt_`` or ``whsec_``. The possessive
+# quantifier keeps the scan linear.
+_CREDENTIAL_RUN = re.compile(
+    r"(?:%[0-9A-F])?(?:agp|grt|whsec)_[A-Za-z0-9_-]*+", re.IGNORECASE | re.ASCII
+)
 REDACTED_MARKER = "[REDACTED]"
 """Replaces a credential run. The encoder always escapes '[' and ']', so a literal '[' in a
 stored path is this marker and a client can neither forge nor hide one."""
@@ -318,8 +323,8 @@ def normalise_request_path(path: object) -> str:
     1. The decoded path is percent-encoded again (UTF-8; '%' itself becomes ``%25``, so an
        unredacted result maps back to one decoded path) and given a leading ``/`` if it lacks
        one. A lone surrogate, which UTF-8 cannot encode, becomes ``%3F``.
-    2. Every ``agp_`` or ``grt_`` run is replaced by ``[REDACTED]`` (ADR-072, QA-M1-05-1,
-       ADR-120). After encoding, because ``a``, ``g``, ``p``, ``r``, ``t`` and ``_`` are never
+    2. Every ``agp_``, ``grt_`` or ``whsec_`` run is replaced by ``[REDACTED]`` (ADR-072,
+       QA-M1-05-1, ADR-120, ADR-180). After encoding, because ASCII letters and ``_`` are never
        escaped, and runs that only appear once encoded are caught too.
     3. The result is cut to 2,048 characters without splitting a marker or an escape;
        redaction can lengthen a path, so the limit comes last.

@@ -26,6 +26,7 @@ const RESOURCE_TYPE_LABELS: Readonly<Record<AuditResourceType, string>> = {
   spending_reservation: "Budget hold",
   authorization_grant: "Grant",
   execution_attempt: "Execution",
+  webhook_endpoint: "Webhook endpoint",
 };
 
 const FIELD_LABELS: Readonly<Record<AuditFilterField, string>> = {

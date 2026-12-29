@@ -151,15 +151,24 @@ class ScriptedCounter:
 def test_every_route_of_the_inventory_has_exactly_one_class() -> None:
     by_class = {c: [k for k, v in ROUTE_CLASSES.items() if v is c] for c in RateLimitClass}
     assert {c: len(routes) for c, routes in by_class.items()} == {
-        RateLimitClass.AUTHORITY_GRANT: 7,
-        RateLimitClass.AUTHORITY_REMOVAL: 4,
+        RateLimitClass.AUTHORITY_GRANT: 8,
+        RateLimitClass.AUTHORITY_REMOVAL: 6,
         RateLimitClass.PURCHASE_CREATE: 1,
-        RateLimitClass.READ: 11,
+        RateLimitClass.READ: 15,
     }
-    assert len(ROUTE_CLASSES) == 23
+    assert len(ROUTE_CLASSES) == 30
     # M7 (API_SPEC §19.6): both new routes are reads.
     assert route_class("GET", "/v1/audit-events") is RateLimitClass.READ
     assert route_class("GET", "/v1/humans/me") is RateLimitClass.READ
+    # M8 (API_SPEC §20.4): the agent's own allow-list is a read.
+    assert route_class("GET", "/v1/agents/me/allowed-merchants") is RateLimitClass.READ
+    # M8 (API_SPEC §21.11.3): the three webhook reads are reads.
+    for path in (
+        "/v1/webhook-endpoints",
+        "/v1/webhook-endpoints/{webhook_endpoint_id}",
+        "/v1/webhook-endpoints/{webhook_endpoint_id}/deliveries",
+    ):
+        assert route_class("GET", path) is RateLimitClass.READ
     assert {method for (method, _), c in ROUTE_CLASSES.items() if c is RateLimitClass.READ} == {
         "GET"
     }
@@ -177,12 +186,17 @@ def test_the_classes_are_the_adr_145_table() -> None:
         ("POST", "/v1/purchase-requests/{request_id}/approve"),
         ("POST", "/v1/purchase-requests/{request_id}/authorization"),
         ("POST", "/v1/authorizations/{grant_id}/execute"),
+        # M8 (API_SPEC §21.11.3, ADR-181 (3)): fails closed, it opens a data channel.
+        ("POST", "/v1/webhook-endpoints"),
     }
     removal = {
         ("POST", "/v1/purchase-requests/{request_id}/deny"),
         ("POST", "/v1/authorizations/{grant_id}/revoke"),
         ("POST", "/v1/agents/{agent_id}/revoke"),
         ("POST", "/v1/agents/{agent_id}/credentials/rotate"),
+        # M8: removing a data channel stays possible during a limiter outage.
+        ("POST", "/v1/webhook-endpoints/{webhook_endpoint_id}/disable"),
+        ("POST", "/v1/webhook-endpoints/{webhook_endpoint_id}/rotate-secret"),
     }
     assert {k for k, v in ROUTE_CLASSES.items() if v is RateLimitClass.AUTHORITY_GRANT} == grant
     assert {k for k, v in ROUTE_CLASSES.items() if v is RateLimitClass.AUTHORITY_REMOVAL} == removal
@@ -207,7 +221,7 @@ def _app() -> FastAPI:
 
 def test_the_app_serves_exactly_the_classified_v1_routes() -> None:
     served = route_methods(_app().routes)
-    assert len(served) == len(set(served)) == 23
+    assert len(served) == len(set(served)) == 30
     assert set(served) == set(ROUTE_CLASSES)
 
 
@@ -587,11 +601,13 @@ def _concurrently(calls: int, threads: int, call: Callable[[], Any]) -> list[Any
         return list(pool.map(one, range(calls)))
 
 
-@pytest.mark.parametrize("round_trip", [0.001, 0.005])
-def test_every_concurrent_call_to_a_healthy_redis_is_counted(round_trip: float) -> None:
-    client = HealthyRedis(round_trip)
-    counter = RedisWindowCounter(client, TIMEOUT)  # type: ignore[arg-type]
+@pytest.mark.parametrize("wave", [50, 10])
+def test_every_concurrent_call_to_a_healthy_redis_is_counted(wave: int) -> None:
+    # wave 50: all 50 INCRs in flight at once; wave 10: five overlapping groups of ten.
+    client = WaveRedis(wave)
+    counter = _answered_in_time(client)
     results = _concurrently(50, 50, lambda: counter.increment("purchase_create", "agent", AGENT))
+    assert client.waves == 50 // wave
     assert [r for r in results if r is None] == []
     assert sorted(r.count for r in results) == list(range(1, 51))
     assert sum(client.counts.values()) == 50
@@ -618,9 +634,66 @@ def test_waiting_for_a_worker_counts_against_the_whole_call_bound() -> None:
     assert all(elapsed < TIMEOUT + MARGIN for _, elapsed in results)
 
 
+class WaveRedis:
+    """Counts per key as Redis does, but holds each transaction until ``wave`` of them are
+    inside ``execute`` at once: every wave of INCRs is provably in flight together, with no
+    sleep standing in for latency."""
+
+    def __init__(self, wave: int) -> None:
+        self.counts: dict[str, int] = {}
+        self.waves = 0
+        self._lock = threading.Lock()
+        # A wave that never fills is a hang: break the barrier and fail loudly instead.
+        self._wave = threading.Barrier(wave, action=self._wave_full, timeout=30)
+
+    def _wave_full(self) -> None:
+        self.waves += 1
+
+    def pipeline(self, transaction: bool = True) -> WavePipeline:
+        return WavePipeline(self)
+
+
+class WavePipeline:
+    def __init__(self, client: WaveRedis) -> None:
+        self._client = client
+        self._key = ""
+
+    def incr(self, key: str) -> None:
+        self._key = key
+
+    def expire(self, key: str, seconds: int, nx: bool = False) -> None:
+        return None
+
+    def execute(self) -> list[Any]:
+        self._client._wave.wait()
+        with self._client._lock:
+            count = self._client.counts.get(self._key, 0) + 1
+            self._client.counts[self._key] = count
+        return [count, True]
+
+
+ANSWERED_IN_TIME = 3600.0
+"""A call bound no answer here reaches. With the monotonic clock frozen, the only way a call
+can be unavailable is Redis not answering at all, never the machine being slow to schedule a
+thread (which made these tests fail open, or closed, on a loaded runner)."""
+
+
+def _answered_in_time(client: WaveRedis) -> RedisWindowCounter:
+    """The default worker pool (more workers than the API's 40 threads, M6 security review F1):
+    a smaller pool could never fill a wave, so the barrier would break and the test fail."""
+    return RedisWindowCounter(
+        client,  # type: ignore[arg-type]
+        ANSWERED_IN_TIME,
+        Clock(T0),
+        monotonic=lambda: 0.0,
+    )
+
+
 def test_one_agent_cannot_exceed_its_limit_by_sending_concurrently() -> None:
+    calls = 200
+    client = WaveRedis(API_THREADPOOL_SIZE)
     measured, registry = metrics()
-    limiter = RateLimiter(RedisWindowCounter(HealthyRedis(0.002), TIMEOUT), measured)  # type: ignore[arg-type]
+    limiter = RateLimiter(_answered_in_time(client), measured)
 
     def create() -> int:
         try:
@@ -629,15 +702,20 @@ def test_one_agent_cannot_exceed_its_limit_by_sending_concurrently() -> None:
             return error.problem.status
         return 201
 
-    statuses = _concurrently(200, API_THREADPOOL_SIZE, create)
+    statuses = _concurrently(calls, API_THREADPOOL_SIZE, create)
+    # Every call reached Redis in a full wave of API_THREADPOOL_SIZE concurrent INCRs.
+    assert client.waves == calls // API_THREADPOOL_SIZE
+    assert sum(client.counts.values()) == calls
     assert statuses.count(201) == LIMITS[RateLimitClass.PURCHASE_CREATE]
     assert statuses.count(429) == 200 - LIMITS[RateLimitClass.PURCHASE_CREATE]
     assert unavailable(registry, "purchase_create", "allowed") == 0.0
 
 
 def test_concurrent_authority_grants_are_not_refused_while_redis_answers() -> None:
+    # Two waves of 25: the 40 API threads keep 25 fail-closed calls in flight at once, twice.
+    client = WaveRedis(25)
     measured, registry = metrics()
-    limiter = RateLimiter(RedisWindowCounter(HealthyRedis(0.002), TIMEOUT), measured)  # type: ignore[arg-type]
+    limiter = RateLimiter(_answered_in_time(client), measured)
 
     def execute() -> int:
         # 50 calls from one approver: under the limit of 60, so every one must be admitted.
@@ -648,6 +726,8 @@ def test_concurrent_authority_grants_are_not_refused_while_redis_answers() -> No
         return 200
 
     statuses = _concurrently(50, API_THREADPOOL_SIZE, execute)
+    assert client.waves == 2
+    assert sum(client.counts.values()) == 50
     assert statuses == [200] * 50
     assert unavailable(registry, "authority_grant", "refused") == 0.0
 
@@ -757,11 +837,11 @@ def test_unavailable_fails_closed_for_authority_grant_only() -> None:
             assert headers == {"Retry-After": "1"}
         else:
             limiter.check(method, path, human(), ORIGIN)
-    assert unavailable(registry, "authority_grant", "refused") == 7.0
+    assert unavailable(registry, "authority_grant", "refused") == 8.0
     assert unavailable(registry, "authority_grant", "allowed") == 0.0
-    assert unavailable(registry, "authority_removal", "allowed") == 4.0
+    assert unavailable(registry, "authority_removal", "allowed") == 6.0
     assert unavailable(registry, "purchase_create", "allowed") == 1.0
-    assert unavailable(registry, "read", "allowed") == 11.0
+    assert unavailable(registry, "read", "allowed") == 15.0
     for limit_class in ("authority_removal", "purchase_create", "read"):
         assert unavailable(registry, limit_class, "refused") == 0.0
     assert sum(limited(registry, c.value, p) for c in RateLimitClass for p in PRINCIPAL_TYPES) == 0

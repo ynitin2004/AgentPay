@@ -90,6 +90,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/agents/me/allowed-merchants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Merchant IDs the calling agent's current policy allows (a hint, not a check). */
+        get: operations["list_allowed_merchants_v1_agents_me_allowed_merchants_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/agents/{agent_id}": {
         parameters: {
             query?: never;
@@ -364,6 +381,92 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/webhook-endpoints": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the tenant's webhook endpoints, newest first, by keyset cursor. */
+        get: operations["list_webhook_endpoints_v1_webhook_endpoints_get"];
+        put?: never;
+        /** Register a webhook endpoint; its signing secret is shown once. */
+        post: operations["register_webhook_endpoint_v1_webhook_endpoints_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/webhook-endpoints/{webhook_endpoint_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One webhook endpoint of the caller's tenant (never its secret). */
+        get: operations["get_webhook_endpoint_v1_webhook_endpoints__webhook_endpoint_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/webhook-endpoints/{webhook_endpoint_id}/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Delivery attempts of one webhook endpoint, newest first. */
+        get: operations["list_webhook_deliveries_v1_webhook_endpoints__webhook_endpoint_id__deliveries_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/webhook-endpoints/{webhook_endpoint_id}/disable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Disable a webhook endpoint (terminal); pending deliveries are cancelled. */
+        post: operations["disable_webhook_endpoint_v1_webhook_endpoints__webhook_endpoint_id__disable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/webhook-endpoints/{webhook_endpoint_id}/rotate-secret": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Issue a new signing secret (shown once); the old one signs for one more hour. */
+        post: operations["rotate_webhook_secret_v1_webhook_endpoints__webhook_endpoint_id__rotate_secret_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/humans/me": {
         parameters: {
             query?: never;
@@ -428,6 +531,15 @@ export interface components {
             /** Revoked At */
             revoked_at: string | null;
             credential: components["schemas"]["CredentialResponse"];
+        };
+        /**
+         * AllowedMerchantsResponse
+         * @description ``200`` of ``GET /v1/agents/me/allowed-merchants`` (API_SPEC §20.4): merchant IDs only,
+         *     sorted ascending. No limit, threshold, currency, blocked list, expiry or version.
+         */
+        AllowedMerchantsResponse: {
+            /** Merchant Ids */
+            merchant_ids: string[];
         };
         /**
          * ApprovalResponse
@@ -672,6 +784,33 @@ export interface components {
             /** Secret */
             secret: string;
         };
+        /**
+         * IssuedWebhookEndpointResponse
+         * @description The ``201`` of create (§21.3) and rotate (§21.5.2): the only place ``secret`` appears.
+         *     Built only after the transaction committed; never logged or stored.
+         */
+        IssuedWebhookEndpointResponse: {
+            /** Webhook Endpoint Id */
+            webhook_endpoint_id: string;
+            /** Url */
+            url: string;
+            /** Event Types */
+            event_types: string[];
+            /** Status */
+            status: string;
+            /** Secret Id */
+            secret_id: string;
+            /** Secret Created At */
+            secret_created_at: string;
+            /** Previous Secret Expires At */
+            previous_secret_expires_at: string | null;
+            /** Created At */
+            created_at: string;
+            /** Disabled At */
+            disabled_at: string | null;
+            /** Secret */
+            secret: string;
+        };
         /** PolicyLimitResponse */
         PolicyLimitResponse: {
             /** Currency */
@@ -856,6 +995,73 @@ export interface components {
             status: string;
             /** Created At */
             created_at: string;
+        };
+        /** WebhookDeliveryListResponse */
+        WebhookDeliveryListResponse: {
+            /** Data */
+            data: components["schemas"]["WebhookDeliveryResponse"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /**
+         * WebhookDeliveryResponse
+         * @description One delivery (API_SPEC §21.4.3): never a body, header, signature, timestamp sent,
+         *     secret, resolved address or receiver text.
+         */
+        WebhookDeliveryResponse: {
+            /** Delivery Id */
+            delivery_id: string;
+            /** Event Id */
+            event_id: string;
+            /** Event Type */
+            event_type: string;
+            /** Status */
+            status: string;
+            /** Attempt Count */
+            attempt_count: number;
+            /** Created At */
+            created_at: string;
+            /** Last Attempt At */
+            last_attempt_at: string | null;
+            /** Next Attempt At */
+            next_attempt_at: string | null;
+            /** Last Response Status */
+            last_response_status: number | null;
+            /** Last Failure */
+            last_failure: string | null;
+            /** Completed At */
+            completed_at: string | null;
+        };
+        /** WebhookEndpointListResponse */
+        WebhookEndpointListResponse: {
+            /** Data */
+            data: components["schemas"]["WebhookEndpointResponse"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /**
+         * WebhookEndpointResponse
+         * @description The endpoint representation without ``secret`` (API_SPEC §21.2).
+         */
+        WebhookEndpointResponse: {
+            /** Webhook Endpoint Id */
+            webhook_endpoint_id: string;
+            /** Url */
+            url: string;
+            /** Event Types */
+            event_types: string[];
+            /** Status */
+            status: string;
+            /** Secret Id */
+            secret_id: string;
+            /** Secret Created At */
+            secret_created_at: string;
+            /** Previous Secret Expires At */
+            previous_secret_expires_at: string | null;
+            /** Created At */
+            created_at: string;
+            /** Disabled At */
+            disabled_at: string | null;
         };
     };
     responses: never;
@@ -1212,6 +1418,62 @@ export interface operations {
             };
             /** @description Missing or unusable credential */
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Authentication cannot complete */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
+    list_allowed_merchants_v1_agents_me_allowed_merchants_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllowedMerchantsResponse"];
+                };
+            };
+            /** @description Missing or unusable credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Not an agent with purchase:create */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Any query parameter */
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2863,7 +3125,7 @@ export interface operations {
         parameters: {
             query?: {
                 /** @description Only events about this resource type (approvers: purchase requests and holds). */
-                resource_type?: "tenant" | "agent" | "agent_credential" | "tenant_membership" | "policy_version" | "purchase_request" | "spending_reservation" | "authorization_grant" | "execution_attempt";
+                resource_type?: "tenant" | "agent" | "agent_credential" | "tenant_membership" | "policy_version" | "purchase_request" | "spending_reservation" | "authorization_grant" | "execution_attempt" | "webhook_endpoint";
                 /** @description Only events about this resource (any letter case). */
                 resource_id?: string;
                 /** @description Only this action name, such as `approval.approved`. */
@@ -2920,6 +3182,535 @@ export interface operations {
                 };
             };
             /** @description Invalid or forbidden query parameter */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Authentication cannot complete */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
+    list_webhook_endpoints_v1_webhook_endpoints_get: {
+        parameters: {
+            query?: {
+                /** @description Only endpoints in this state. */
+                status?: "ACTIVE" | "DISABLED";
+                /** @description Page size. Digits only. */
+                limit?: number;
+                /** @description Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`). */
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookEndpointListResponse"];
+                };
+            };
+            /** @description Invalid cursor */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Missing or unusable credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Not a human with tenant_admin in its tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Server-owned field or invalid input */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Authentication cannot complete */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
+    register_webhook_endpoint_v1_webhook_endpoints_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Url */
+                    url: string;
+                    /** Event Types */
+                    event_types: string[];
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuedWebhookEndpointResponse"];
+                };
+            };
+            /** @description Idempotency-Key is not accepted */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Missing or unusable credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Not a human with tenant_admin in its tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Body is not application/json */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Server-owned field or invalid input */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Authentication cannot complete */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
+    get_webhook_endpoint_v1_webhook_endpoints__webhook_endpoint_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                webhook_endpoint_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookEndpointResponse"];
+                };
+            };
+            /** @description Missing or unusable credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Not a human with tenant_admin in its tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description No such webhook endpoint in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Server-owned field or invalid input */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Authentication cannot complete */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
+    list_webhook_deliveries_v1_webhook_endpoints__webhook_endpoint_id__deliveries_get: {
+        parameters: {
+            query?: {
+                /** @description Only deliveries in this state. */
+                status?: "PENDING" | "SUCCEEDED" | "DEAD" | "CANCELLED";
+                /** @description Only deliveries of this event type. */
+                event_type?: "purchase_request.created" | "purchase_request.approved" | "purchase_request.denied" | "purchase_request.cancelled" | "purchase_request.expired" | "grant.issued" | "execution.requested" | "execution.succeeded" | "execution.failed" | "execution.reconciliation_required";
+                /** @description Page size. Digits only. */
+                limit?: number;
+                /** @description Opaque `next_cursor` of the previous page, sent with the same filters (else `400 invalid_cursor`). */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                webhook_endpoint_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookDeliveryListResponse"];
+                };
+            };
+            /** @description Invalid cursor */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Missing or unusable credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Not a human with tenant_admin in its tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description No such webhook endpoint in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Server-owned field or invalid input */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Authentication cannot complete */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
+    disable_webhook_endpoint_v1_webhook_endpoints__webhook_endpoint_id__disable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                webhook_endpoint_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WebhookEndpointResponse"];
+                };
+            };
+            /** @description Idempotency-Key is not accepted */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Missing or unusable credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Not a human with tenant_admin in its tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description No such webhook endpoint in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Body is not application/json */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Server-owned field or invalid input */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Authentication cannot complete */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+        };
+    };
+    rotate_webhook_secret_v1_webhook_endpoints__webhook_endpoint_id__rotate_secret_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                webhook_endpoint_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** Current Secret Id */
+                    current_secret_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuedWebhookEndpointResponse"];
+                };
+            };
+            /** @description Idempotency-Key is not accepted */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Missing or unusable credential */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Not a human with tenant_admin in its tenant */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description No such webhook endpoint in the caller's tenant */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Body too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Body is not application/json */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": unknown;
+                };
+            };
+            /** @description Server-owned field or invalid input */
             422: {
                 headers: {
                     [name: string]: unknown;

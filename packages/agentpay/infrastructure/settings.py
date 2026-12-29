@@ -6,6 +6,7 @@ Values may also come from a ``.env`` file in the current working directory (see
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
@@ -33,6 +34,11 @@ APP_ROLE = "agentpay_app"
 
 DATABASE_DRIVER = "postgresql+psycopg"
 
+LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY = "YWdlbnRwYXktbG9jYWwtb25seS13ZWJob29rLWtleS0"
+"""The local-only ``AGENTPAY_WEBHOOK_ENCRYPTION_KEY`` in ``compose.yaml``, the ``Makefile``,
+``.env.example`` and CI: unpadded base64url of the 32 ASCII bytes
+``agentpay-local-only-webhook-key-``. Not a secret; refused in ``hosted`` (ADR-179)."""
+
 Environment = Literal["local", "test", "hosted"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 RateLimitBackend = Literal["redis", "memory", "disabled"]
@@ -56,6 +62,36 @@ def parse_broker_list(value: str) -> tuple[tuple[str, int], ...]:
             raise ValueError("broker port must be between 1 and 65535")
         brokers.append((host, port))
     return tuple(brokers)
+
+
+# One DNS label: letters, digits and '-', not at either end. An IPv4 dotted quad is labels of
+# digits, so it passes too; a bracketed IPv6 literal, a port, a scheme or a wildcard does not.
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.ASCII)
+_MAX_HOST_LENGTH = 253
+
+
+def parse_host_list(value: str) -> frozenset[str]:
+    """Parse a comma-separated list of exact host names (``AGENTPAY_WEBHOOK_LOCAL_HOSTS``).
+
+    Empty text is the empty set. Entries are trimmed and lower-cased; an empty entry, or one
+    that is not a dot-separated DNS host name, is refused. Messages never echo an entry.
+    """
+    if not value.strip():
+        return frozenset()
+    hosts: set[str] = set()
+    for raw in value.split(","):
+        host = raw.strip().lower()
+        if not host:
+            raise ValueError("webhook_local_hosts must not contain an empty entry")
+        if len(host) > _MAX_HOST_LENGTH or not all(
+            _HOST_LABEL.fullmatch(label) for label in host.split(".")
+        ):
+            raise ValueError(
+                "each webhook_local_hosts entry must be an exact host name (letters, digits,"
+                " '-' and '.'; no scheme, port, path or wildcard)"
+            )
+        hosts.add(host)
+    return frozenset(hosts)
 
 
 class MissingDatabaseCredentialError(RuntimeError):
@@ -190,6 +226,23 @@ class Settings(BaseSettings):
     rate_limit_redis_timeout_seconds: float = Field(default=0.2, ge=0.01, le=2)
     reconciliation_interval_seconds: int = Field(default=900, ge=60, le=86400)
 
+    # ---- M8 signed webhooks (DATA_MODEL §22.5, §22.12; ADR-179, ADR-186, ADR-187) ----
+    # The signing-secret encryption key: base64url of exactly 32 bytes, and its key ID (the
+    # ADR-060 key-ID pattern), the grant-key pattern (ADR-124). No defaults; the API (seal) and
+    # the webhook sender (open) build agentpay.infrastructure.webhook_secret_box from them and
+    # refuse to start when either is missing or malformed, or in hosted when the key is the
+    # local literal, the credential pepper or the grant key. Alembic needs neither.
+    webhook_encryption_key: SecretStr | None = None
+    webhook_encryption_key_id: str | None = None
+    # Comma-separated exact host names exempt from the webhook URL host and address rules and
+    # allowed plain http (API_SPEC §21.9.3), e.g. the demo receiver. local and test only.
+    webhook_local_hosts: str = ""
+    # The webhook sender's attempt loop (§22.7). The lease must exceed the 10 s send timeout
+    # (a contract constant, API_SPEC §21.8) + 5, as the outbox lease does.
+    webhook_poll_interval_seconds: float = Field(default=1.0, ge=0.05, le=60)
+    webhook_lease_seconds: int = Field(default=30, ge=15, le=600)
+    webhook_send_concurrency: int = Field(default=8, ge=1, le=32)
+
     @model_validator(mode="before")
     @classmethod
     def _default_rate_limit_backend(cls, data: object) -> object:
@@ -216,15 +269,37 @@ class Settings(BaseSettings):
             raise ValueError("execution_lease_seconds must be at least the simulator timeout + 5")
         return self
 
+    @model_validator(mode="after")
+    def _validate_webhook_local_hosts(self) -> Settings:
+        # API_SPEC §21.9.3: the exemption exists for the demo and test receiver only. The
+        # message names the setting and the rule, never the listed hosts.
+        if self.environment == "hosted" and self.webhook_local_host_names:
+            raise ValueError(
+                "webhook_local_hosts must be empty in the hosted environment"
+                " (AGENTPAY_WEBHOOK_LOCAL_HOSTS)"
+            )
+        return self
+
     @field_validator("redpanda_bootstrap_servers")
     @classmethod
     def _validate_brokers(cls, value: str) -> str:
         parse_broker_list(value)
         return value
 
+    @field_validator("webhook_local_hosts")
+    @classmethod
+    def _validate_webhook_local_hosts_list(cls, value: str) -> str:
+        parse_host_list(value)
+        return value
+
     @property
     def redpanda_brokers(self) -> tuple[tuple[str, int], ...]:
         return parse_broker_list(self.redpanda_bootstrap_servers)
+
+    @property
+    def webhook_local_host_names(self) -> frozenset[str]:
+        """``AGENTPAY_WEBHOOK_LOCAL_HOSTS`` as lower-case exact host names; empty by default."""
+        return parse_host_list(self.webhook_local_hosts)
 
     def app_database_url(self) -> URL:
         """Runtime connection: the application role, which cannot run DDL."""

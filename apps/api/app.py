@@ -21,6 +21,7 @@ from agentpay.application.create_policy_version import CreatePolicyVersion
 from agentpay.application.create_purchase_request import CreatePurchaseRequest
 from agentpay.application.create_tenant import CreateTenant
 from agentpay.application.deny_purchase_request import DenyPurchaseRequest
+from agentpay.application.disable_webhook_endpoint import DisableWebhookEndpoint
 from agentpay.application.execute_grant import ExecuteGrant
 from agentpay.application.get_agent import GetAgent
 from agentpay.application.get_current_policy import GetCurrentPolicy
@@ -28,10 +29,13 @@ from agentpay.application.get_execution import GetExecution
 from agentpay.application.get_purchase_request import GetPurchaseRequest
 from agentpay.application.issue_grant import IssueGrant
 from agentpay.application.list_agents import ListAgents
+from agentpay.application.list_allowed_merchants import ListAllowedMerchants
 from agentpay.application.list_approval_queue import ListApprovalQueue
 from agentpay.application.list_audit_events import ListAuditEvents
 from agentpay.application.list_policy_versions import ListPolicyVersions
 from agentpay.application.list_purchase_requests import ListPurchaseRequests
+from agentpay.application.list_webhook_deliveries import ListWebhookDeliveries
+from agentpay.application.list_webhook_endpoints import GetWebhookEndpoint, ListWebhookEndpoints
 from agentpay.application.ports import (
     AUTHENTICATION_UNAVAILABLE_PRINCIPAL_TYPES,
     AuthenticationUnavailableCause,
@@ -42,13 +46,16 @@ from agentpay.application.ports import (
     RejectionRecordFailureCounter,
     RejectionRecordTable,
     SecurityEventCounter,
+    WebhookSecretBox,
 )
 from agentpay.application.record_rejection import RecordRejection
 from agentpay.application.register_agent import RegisterAgent
+from agentpay.application.register_webhook_endpoint import RegisterWebhookEndpoint
 from agentpay.application.repositories import AuditEventReader
 from agentpay.application.revoke_agent import RevokeAgent
 from agentpay.application.revoke_grant import RevokeGrant
 from agentpay.application.rotate_credential import RotateCredential
+from agentpay.application.rotate_webhook_secret import RotateWebhookSecret
 from agentpay.application.unit_of_work import UnitOfWorkFactory
 from agentpay.application.update_agent import UpdateAgent
 from agentpay.audit.records import SecurityEventReason
@@ -66,6 +73,7 @@ from agentpay.infrastructure.readiness import (
     dependency_readiness_checks,
 )
 from agentpay.infrastructure.settings import DEFAULT_RESERVATION_TTL_SECONDS, Settings
+from agentpay.infrastructure.webhook_secret_box import SigningSecrets
 from agentpay.observability.metrics import (
     AuthenticationMetrics,
     HttpMetrics,
@@ -95,12 +103,14 @@ from apps.api.routers.humans import humans_router
 from apps.api.routers.policies import policies_router
 from apps.api.routers.purchase_requests import purchase_requests_router
 from apps.api.routers.tenants import tenants_router
+from apps.api.routers.webhook_endpoints import webhook_endpoints_router
 from apps.api.services import (
     AuditServices,
     GrantServices,
     IdentityAdminServices,
     PolicyServices,
     PurchaseServices,
+    WebhookServices,
 )
 
 _NATIVE_TELEMETRY_OFF: TelemetryConfig = {
@@ -189,6 +199,7 @@ def policy_services(
         create_policy_version=CreatePolicyVersion(uow_factory, clock, ids),
         get_current_policy=GetCurrentPolicy(uow_factory, clock),
         list_policy_versions=ListPolicyVersions(uow_factory, clock),
+        list_allowed_merchants=ListAllowedMerchants(uow_factory, clock),
         record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
     )
 
@@ -271,6 +282,33 @@ def audit_services(
     )
 
 
+def webhook_services(
+    uow_factory: UnitOfWorkFactory,
+    box: WebhookSecretBox,
+    record_failures: RejectionRecordFailureCounter,
+    counter: SecurityEventCounter,
+    *,
+    local_hosts: frozenset[str],
+) -> WebhookServices:
+    """Wire the webhook-endpoint use cases (API_SPEC §21.2-§21.5, DATA_MODEL §22.6). ``box`` comes
+    from ``webhook_secret_box_from_values``, which the process entrypoint calls at startup
+    (ADR-179, F-129); ``local_hosts`` is ``Settings.webhook_local_host_names``."""
+    clock = SystemClock()
+    ids = UuidV7Generator()
+    secrets = SigningSecrets()
+    return WebhookServices(
+        register_webhook_endpoint=RegisterWebhookEndpoint(
+            uow_factory, clock, ids, secrets, box, local_hosts=local_hosts
+        ),
+        list_webhook_endpoints=ListWebhookEndpoints(uow_factory, clock),
+        get_webhook_endpoint=GetWebhookEndpoint(uow_factory, clock),
+        disable_webhook_endpoint=DisableWebhookEndpoint(uow_factory, clock, ids),
+        rotate_webhook_secret=RotateWebhookSecret(uow_factory, clock, ids, secrets, box),
+        list_webhook_deliveries=ListWebhookDeliveries(uow_factory),
+        record_rejection=RecordRejection(uow_factory, clock, ids, record_failures, counter),
+    )
+
+
 def rate_limit_metrics(metrics: AuthenticationMetrics) -> RateLimitMetrics:
     """The two ADR-145 counters on the process registry, with the closed label sets."""
     return RateLimitMetrics(
@@ -296,6 +334,7 @@ def create_app(
     http_metrics: HttpMetrics | None = None,
     limiter: RateLimiter | None = None,
     audits: AuditServices | None = None,
+    webhooks: WebhookServices | None = None,
 ) -> FastAPI:
     """Build the API. ``readiness_checks`` defaults to ``dependency_readiness_checks``.
 
@@ -309,9 +348,11 @@ def create_app(
 
     ``agent_auth`` is what every endpoint authenticates with; without it they answer
     ``503 authentication_unavailable`` (fail closed). The human-only endpoints also need
-    ``identity_admin`` (tenants and agents) or ``policies`` (policy endpoints), and the
-    purchase-request endpoint ``purchases``, the grant and execution endpoints ``grants``, and
-    the audit-history endpoint ``audits``; each fails closed the same way without it.
+    ``identity_admin`` (tenants and agents) or ``policies`` (policy endpoints and the agent's own
+    allow-list, ``GET /v1/agents/me/allowed-merchants``), and the
+    purchase-request endpoint ``purchases``, the grant and execution endpoints ``grants``, the
+    audit-history endpoint ``audits``, and the webhook-endpoint routes ``webhooks``; each fails
+    closed the same way without it.
     ``GET /v1/humans/me`` needs only ``agent_auth``. The process entrypoint always supplies all
     of them.
 
@@ -345,9 +386,17 @@ def create_app(
         app.include_router(metrics_router(lambda: render_metrics(registry)))
     human_access = HumanAccess(agent_auth if identity_admin is not None else None)
     app.include_router(tenants_router(human_access.platform_admin, identity_admin))
+    # ADR-173, OQ-M8-2: the agent's own allow-list needs purchase:create and the policy reads.
+    allow_list_agent = AgentAuthentication(agent_auth if policies is not None else None).context(
+        Scope.PURCHASE_CREATE
+    )
     app.include_router(
         agents_router(
-            AgentAuthentication(agent_auth).principal, human_access.tenant_admin, identity_admin
+            AgentAuthentication(agent_auth).principal,
+            human_access.tenant_admin,
+            identity_admin,
+            allow_list_agent,
+            policies,
         )
     )
     policy_access = HumanAccess(agent_auth if policies is not None else None)
@@ -403,6 +452,9 @@ def create_app(
     # ADR-167: tenant admins read every row, approvers purchase and hold rows only.
     audit_access = HumanAccess(agent_auth if audits is not None else None)
     app.include_router(audit_events_router(audit_access.audit_reader, audits))
+    # API_SPEC §21.2: tenant_admin only; agents and approvers are refused (W9).
+    webhook_access = HumanAccess(agent_auth if webhooks is not None else None)
+    app.include_router(webhook_endpoints_router(webhook_access.tenant_admin, webhooks))
     # ADR-168: any seeded human; built from the principal authentication already resolved.
     app.include_router(
         humans_router(

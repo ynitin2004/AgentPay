@@ -1140,6 +1140,7 @@ def _no_pepper_in_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
 def test_the_api_process_refuses_to_start_without_a_pepper() -> None:
     """QA-M1-04-1, fixed in M1-05. The control builds the same app with the pepper, so the
     refusal is caused by the missing pepper and nothing else."""
+    from agentpay.infrastructure.settings import LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY
     from apps.api.main import build_app
 
     database = {
@@ -1147,6 +1148,9 @@ def test_the_api_process_refuses_to_start_without_a_pepper() -> None:
         # M5 (ADR-124): the API also refuses to start without a grant hash key.
         "grant_hash_key": "agentpay-local-only",
         "grant_hash_key_id": "local",
+        # M8 (ADR-179): and without a webhook encryption key.
+        "webhook_encryption_key": LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY,
+        "webhook_encryption_key_id": "local",
     }
     with pytest.raises(CredentialPepperConfigurationError, match="AGENTPAY_CREDENTIAL_PEPPER"):
         build_app(_settings(environment="test", **database))

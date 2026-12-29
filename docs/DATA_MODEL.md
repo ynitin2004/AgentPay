@@ -38,13 +38,20 @@ reconciliation (g). It follows ADR-138 to ADR-148 (all accepted 2026-12-24). §2
 /v1/humans/me` read, and the dev token service's database role. No table, column or constraint
 changes. It follows ADR-164 to ADR-171 (accepted 2026-12-28).
 
+**M8 (2026-12-28)** adds §22: the allowed-merchants read (no schema change) and signed webhooks:
+`webhook_endpoints` (with the encrypted current and previous signing secrets), `webhook_deliveries`,
+the `whsec_` backstops, the `webhook_endpoint` audit resource type, the fan-out consumer and the
+sender transactions. It follows ADR-173 to ADR-189 (`Proposed` rows need the user's acceptance
+before code). §22.9 extends §20.12.
+
 Contents: 1 Conventions · 2 Identity invariants · 3 Tables · 4 Privileges · 5 Agent credential
 hashing · 6 Human token verification · 7 Authentication-path writes · 8 State machines ·
 9 Transaction boundaries · 10 Lock order · 11 Audit and security-event catalogue ·
 12 Constraint-to-error mapping · 13 Settings · 14 Layer placement · 15 Open items ·
 16 M2: policies, purchase requests, idempotency · 17 M3: budget buckets and reservations ·
 18 M4: approvals and request expiry · 19 M5: grants, execution, simulator store ·
-20 M6: outbox, inbox, events, recovery · 21 M7: audit read, humans/me, token-service role
+20 M6: outbox, inbox, events, recovery · 21 M7: audit read, humans/me, token-service role ·
+22 M8: allowed merchants, signed webhooks
 
 ---
 
@@ -4639,3 +4646,501 @@ The token service also reads `AGENTPAY_ENVIRONMENT`, `AGENTPAY_HUMAN_JWT_ISSUER`
 | DM-29 | `security_events.client_address` for console traffic is the console server's address | ADR-165 (5); the proxy (M9) decides forwarded-address handling |
 | DM-30 | Existing local Postgres volumes lack `agentpay_token_service`; the M7 migration then fails by design | `make bootstrap-roles` once (idempotent), recorded in `MEMORY.md` by M7-00a |
 | DM-31 | A dev token cannot be revoked before `exp` | Local only; 900 s default, 3,600 s cap (ADR-164) |
+
+---
+
+## 22. M8: allowed merchants, signed webhooks (2026-12-28)
+
+Sources: API_SPEC §20.4 (allowed merchants), §21 (signed webhooks); AGENT_RUNTIME §2–§6; plan §4
+(`webhook-sender`), §6 "optional later tables", §9; ADR-173 to ADR-189. Skill applied:
+`supabase-postgres-best-practices` (explicit constraint names; partial unique indexes for "one
+active per tenant" rules; one partial index per hot queue predicate; composite FK whose index
+leads the listing index; `SKIP LOCKED` claim in one statement; short transactions with no network
+call; column-limited `UPDATE` grants and no `DELETE`).
+
+The agent runtime (`agent_runtime`, `apps/agent_demo`) owns **no table and no database access**:
+it is an HTTP client of the API (ADR-183). The only M8 schema is for webhooks.
+
+### 22.1 Allowed-merchants read (M8-02c; ADR-173)
+
+No schema change. Use case `list_allowed_merchants` (application), one read-only statement as
+`agentpay_app`, no lock, no audit (reads are not audited; R13/R16/R18 rejections as today):
+
+```sql
+SELECT a.status, pv.allowed_merchants, pv.valid_until
+  FROM agentpay.agents a
+  LEFT JOIN agentpay.spending_policies sp
+         ON sp.tenant_id = a.tenant_id AND sp.agent_id = a.id
+  LEFT JOIN agentpay.policy_versions pv
+         ON pv.tenant_id = sp.tenant_id AND pv.policy_id = sp.id AND pv.version = sp.current_version
+ WHERE a.tenant_id = :tenant_id AND a.id = :agent_id;      -- both from the verified credential
+```
+
+(Join columns as built in §16; the developer uses the same "current version" read the purchase
+path uses, §16.8, rather than a second definition.) The rule mapping the row to the response is pure
+(`policy` module): `[]` when no version, `now >= valid_until`, or agent `SUSPENDED`; otherwise
+`allowed_merchants` sorted ascending. Nothing else from the version leaves the use case.
+
+### 22.2 Webhook invariants and what enforces them
+
+| ID | Invariant | Database | Application |
+| --- | --- | --- | --- |
+| WH-1 | At most 10 `ACTIVE` endpoints per tenant, under concurrent creates | `slot smallint CHECK (slot BETWEEN 1 AND 10)` + partial unique `webhook_endpoints_active_slot_key (tenant_id, slot) WHERE status = 'ACTIVE'` | Lowest free slot chosen in the insert (§22.6 W-C) |
+| WH-2 | No two `ACTIVE` endpoints of a tenant share a normalised URL | Partial unique `webhook_endpoints_active_url_key (tenant_id, url) WHERE status = 'ACTIVE'` | URL normalised before insert (`events.webhook_targets`) |
+| WH-3 | `DISABLED` is terminal; a disabled endpoint holds no secret material | Trigger `webhook_endpoints_forbid_reopen`; `CHECK`s linking status, `disabled_at` and the secret columns | Disable use case clears both secrets |
+| WH-4 | At most two secrets per endpoint; the previous one is distinct and has an expiry | Previous-secret columns all-or-none `CHECK`; `previous_secret_id <> secret_id` | Rotate moves current → previous, discards the old previous |
+| WH-5 | One delivery per (endpoint, event) | `webhook_deliveries_endpoint_event_key UNIQUE (endpoint_id, event_id)` | Fan-out `INSERT ... ON CONFLICT DO NOTHING`; consumer inbox (IN-1) |
+| WH-6 | A delivery belongs to an endpoint of the same tenant | Composite FK `(tenant_id, endpoint_id) → webhook_endpoints (tenant_id, id)` | Fan-out selects endpoints by the event's tenant |
+| WH-7 | Terminal deliveries (`SUCCEEDED`, `DEAD`, `CANCELLED`) never reopen; body and identity never change | Trigger `webhook_deliveries_forbid_reopen`; column grants | §22.7 fenced updates |
+| WH-8 | No delivery is created for a disabled endpoint; none stays `PENDING` after disable | Fan-out takes `FOR SHARE` on endpoint rows; disable takes `FOR UPDATE` and cancels in one transaction | §22.6 W-F, W-D |
+| WH-9 | No secret-shaped text in any stored text, body or URL | `whsec_` added beside `agp_`/`grt_` in every backstop (§22.5); new columns refuse all three | `domain.credential_marker` (ADR-180) |
+| WH-10 | The signing secret is never stored in plaintext and never readable by the API after `201` | `secret_ciphertext bytea` only; no plaintext column | AES-256-GCM with row-bound AAD (ADR-179); only the worker decrypts |
+
+### 22.3 Tables
+
+#### `webhook_endpoints` (new)
+
+The current and previous secrets are columns on the endpoint, not a separate table: there are never
+more than two, the pair changes together under one row lock, and a third table would add a join and
+a lock to every claim for no use case (ADR-185).
+
+```sql
+CREATE TABLE agentpay.webhook_endpoints (
+  id                          uuid        NOT NULL,   -- UUIDv7; webhook_endpoint_id
+  tenant_id                   uuid        NOT NULL,
+  url                         text        NOT NULL,   -- normalised (API_SPEC §21.9.2)
+  event_types                 text[]      NOT NULL,   -- sorted, unique (application)
+  status                      text        NOT NULL,
+  slot                        smallint    NOT NULL,   -- WH-1; meaningless once DISABLED
+  secret_id                   uuid        NOT NULL,   -- current secret's ID (kept after disable)
+  secret_created_at           timestamptz NOT NULL,
+  secret_ciphertext           bytea       NULL,       -- nonce || ciphertext || tag; NULL iff DISABLED
+  secret_key_id               text        NULL,       -- encryption key ID; NULL iff DISABLED
+  previous_secret_id          uuid        NULL,
+  previous_secret_ciphertext  bytea       NULL,
+  previous_secret_key_id      text        NULL,
+  previous_secret_expires_at  timestamptz NULL,
+  created_at                  timestamptz NOT NULL,
+  updated_at                  timestamptz NOT NULL,
+  disabled_at                 timestamptz NULL,
+  CONSTRAINT webhook_endpoints_pkey PRIMARY KEY (id),
+  CONSTRAINT webhook_endpoints_tenant_id_key UNIQUE (tenant_id, id),         -- composite FK target
+  CONSTRAINT webhook_endpoints_tenant_fkey FOREIGN KEY (tenant_id)
+      REFERENCES agentpay.tenants (id) ON DELETE RESTRICT,
+  CONSTRAINT webhook_endpoints_status_valid CHECK (status IN ('ACTIVE', 'DISABLED')),
+  CONSTRAINT webhook_endpoints_slot_range CHECK (slot BETWEEN 1 AND 10),
+  CONSTRAINT webhook_endpoints_url_valid CHECK (
+      char_length(url) BETWEEN 1 AND 2048
+      AND url ~ '^https?://[!-~]+$'                    -- ASCII printable, no space
+      AND url !~ '#'                                    -- no fragment
+      AND url !~* 'agp_' AND url !~* 'grt_' AND url !~* 'whsec_'),
+  CONSTRAINT webhook_endpoints_event_types_valid CHECK (
+      cardinality(event_types) BETWEEN 1 AND 10
+      AND array_ndims(event_types) = 1
+      AND array_position(event_types, NULL) IS NULL
+      AND event_types <@ ARRAY[
+        'purchase_request.created', 'purchase_request.approved', 'purchase_request.denied',
+        'purchase_request.cancelled', 'purchase_request.expired', 'grant.issued',
+        'execution.requested', 'execution.succeeded', 'execution.failed',
+        'execution.reconciliation_required']::text[]),
+  CONSTRAINT webhook_endpoints_disabled_iff CHECK ((status = 'DISABLED') = (disabled_at IS NOT NULL)),
+  CONSTRAINT webhook_endpoints_secret_iff_active CHECK (
+      (status = 'ACTIVE') = (secret_ciphertext IS NOT NULL)
+      AND (secret_ciphertext IS NULL) = (secret_key_id IS NULL)),
+  CONSTRAINT webhook_endpoints_previous_all_or_none CHECK (
+      (previous_secret_id IS NULL) = (previous_secret_ciphertext IS NULL)
+      AND (previous_secret_id IS NULL) = (previous_secret_key_id IS NULL)
+      AND (previous_secret_id IS NULL) = (previous_secret_expires_at IS NULL)
+      AND (previous_secret_id IS NULL OR status = 'ACTIVE')),
+  CONSTRAINT webhook_endpoints_previous_distinct CHECK (previous_secret_id <> secret_id),  -- NULL passes
+  CONSTRAINT webhook_endpoints_ciphertext_size CHECK (
+      octet_length(secret_ciphertext) BETWEEN 29 AND 512
+      AND octet_length(previous_secret_ciphertext) BETWEEN 29 AND 512),     -- NULL passes
+  CONSTRAINT webhook_endpoints_key_id_format CHECK (
+      secret_key_id ~ '^[a-z0-9][a-z0-9-]{0,15}$'
+      AND previous_secret_key_id ~ '^[a-z0-9][a-z0-9-]{0,15}$'),            -- ADR-060 key-ID rule
+  CONSTRAINT webhook_endpoints_timestamps CHECK (
+      isfinite(created_at) AND isfinite(updated_at) AND isfinite(secret_created_at)
+      AND updated_at >= created_at AND secret_created_at >= created_at
+      AND (disabled_at IS NULL OR disabled_at >= created_at)
+      AND (previous_secret_expires_at IS NULL OR isfinite(previous_secret_expires_at)))
+);
+-- WH-1 and WH-2: partial, so a disabled endpoint frees its slot and its URL.
+CREATE UNIQUE INDEX webhook_endpoints_active_slot_key
+  ON agentpay.webhook_endpoints (tenant_id, slot) WHERE status = 'ACTIVE';
+CREATE UNIQUE INDEX webhook_endpoints_active_url_key
+  ON agentpay.webhook_endpoints (tenant_id, url) WHERE status = 'ACTIVE';
+-- GET /v1/webhook-endpoints keyset (created_at DESC, id DESC), tenant-scoped.
+CREATE INDEX webhook_endpoints_tenant_created_idx
+  ON agentpay.webhook_endpoints (tenant_id, created_at DESC, id DESC);
+```
+
+The fan-out lookup (`tenant_id`, `status = 'ACTIVE'`, at most 10 rows) uses
+`webhook_endpoints_active_slot_key`. `webhook_endpoints_tenant_fkey` is covered by the leading
+`tenant_id` of the unique and listing indexes. Event-type ordering and uniqueness are application
+rules (the representation sorts them); a `CHECK` cannot cheaply express "sorted".
+
+**Trigger** `webhook_endpoints_forbid_reopen BEFORE INSERT OR UPDATE`, function
+`agentpay.forbid_webhook_endpoint_reopen()` (`SECURITY INVOKER`, `REVOKE EXECUTE ... FROM PUBLIC`):
+an `INSERT` must be `ACTIVE` with no previous secret (`webhook_endpoints_created_active`); any
+`UPDATE` of a `DISABLED` row is refused (`webhook_endpoints_terminal`); an `UPDATE` that changes
+`id`, `tenant_id`, `url`, `event_types`, `slot` or `created_at` is refused
+(`webhook_endpoints_identity_immutable`; the app role cannot write those columns anyway, so this
+binds the owner). Errors use `ERRCODE = 'check_violation'` with the named constraint, as §20.3.
+
+#### `webhook_deliveries` (new)
+
+```sql
+CREATE TABLE agentpay.webhook_deliveries (
+  id                    uuid        NOT NULL,   -- UUIDv7; delivery_id
+  tenant_id             uuid        NOT NULL,   -- the event's tenant
+  endpoint_id           uuid        NOT NULL,
+  event_id              uuid        NOT NULL,   -- the outbox event; AgentPay-Webhook-Id
+  event_type            text        NOT NULL,
+  body                  text        NOT NULL,   -- exact bytes sent on every attempt (API_SPEC §21.6.2)
+  status                text        NOT NULL,
+  attempt_count         smallint    NOT NULL,   -- claims so far
+  next_attempt_at       timestamptz NULL,       -- due instant, and the lease while claimed; NULL iff terminal
+  last_attempt_at       timestamptz NULL,
+  last_response_status  smallint    NULL,
+  last_failure          text        NULL,
+  created_at            timestamptz NOT NULL,
+  completed_at          timestamptz NULL,
+  CONSTRAINT webhook_deliveries_pkey PRIMARY KEY (id),
+  CONSTRAINT webhook_deliveries_endpoint_event_key UNIQUE (endpoint_id, event_id),          -- WH-5
+  CONSTRAINT webhook_deliveries_endpoint_fkey FOREIGN KEY (tenant_id, endpoint_id)
+      REFERENCES agentpay.webhook_endpoints (tenant_id, id) ON DELETE RESTRICT,             -- WH-6
+  CONSTRAINT webhook_deliveries_status_valid CHECK (
+      status IN ('PENDING', 'SUCCEEDED', 'DEAD', 'CANCELLED')),
+  CONSTRAINT webhook_deliveries_event_type_valid CHECK (event_type IN (
+      'purchase_request.created', 'purchase_request.approved', 'purchase_request.denied',
+      'purchase_request.cancelled', 'purchase_request.expired', 'grant.issued',
+      'execution.requested', 'execution.succeeded', 'execution.failed',
+      'execution.reconciliation_required')),
+  CONSTRAINT webhook_deliveries_body_valid CHECK (
+      octet_length(body) BETWEEN 2 AND 8192
+      AND body ~ '^\{[ -~]*\}$'                         -- compact ASCII JSON object (ensure_ascii)
+      AND body !~* 'agp_' AND body !~* 'grt_' AND body !~* 'whsec_'),
+  CONSTRAINT webhook_deliveries_attempt_count_range CHECK (attempt_count BETWEEN 0 AND 8),
+  CONSTRAINT webhook_deliveries_pending_iff_due CHECK (
+      (status = 'PENDING') = (next_attempt_at IS NOT NULL)),
+  CONSTRAINT webhook_deliveries_completed_iff CHECK (
+      (status = 'PENDING') = (completed_at IS NULL)),
+  CONSTRAINT webhook_deliveries_succeeded_shape CHECK (
+      status <> 'SUCCEEDED'
+      OR (last_response_status BETWEEN 200 AND 299 AND last_failure IS NULL AND attempt_count >= 1)),
+  CONSTRAINT webhook_deliveries_dead_shape CHECK (status <> 'DEAD' OR attempt_count = 8),
+  CONSTRAINT webhook_deliveries_response_status_range CHECK (
+      last_response_status BETWEEN 100 AND 599),                                 -- NULL passes
+  CONSTRAINT webhook_deliveries_last_failure_valid CHECK (last_failure IN (
+      'timeout', 'dns_failed', 'address_not_allowed', 'connection_failed', 'tls_failed',
+      'redirect_not_followed', 'non_2xx_response', 'secret_unavailable')),        -- NULL passes
+  CONSTRAINT webhook_deliveries_timestamps CHECK (
+      isfinite(created_at)
+      AND (next_attempt_at IS NULL OR isfinite(next_attempt_at))
+      AND (last_attempt_at IS NULL OR last_attempt_at >= created_at)
+      AND (completed_at IS NULL OR completed_at >= created_at))
+);
+-- Claim queue (§22.7 S1): due PENDING rows in due order. Small unless receivers are down.
+CREATE INDEX webhook_deliveries_due_idx
+  ON agentpay.webhook_deliveries (next_attempt_at, id) WHERE status = 'PENDING';
+-- GET .../deliveries keyset and the disable cancel (W-D); also indexes the composite FK.
+CREATE INDEX webhook_deliveries_endpoint_created_idx
+  ON agentpay.webhook_deliveries (tenant_id, endpoint_id, created_at DESC, id DESC);
+```
+
+`secret_unavailable` is a worker-side failure (the row's encryption key ID is not loaded, possible
+only after an M9 key rotation); API_SPEC §21.4.3 tells clients to tolerate added values.
+`webhook_deliveries_dead_shape` ties `DEAD` to the 8-attempt contract; if the attempt count ever
+becomes a setting this `CHECK` changes by migration. The body is stored once per delivery so every
+attempt sends identical bytes after the outbox row is purged (7 days, ADR-140) and the event is
+never re-projected.
+
+**Trigger** `webhook_deliveries_forbid_reopen BEFORE INSERT OR UPDATE`, function
+`agentpay.forbid_webhook_delivery_reopen()`:
+
+| Case | Rule | Constraint name |
+| --- | --- | --- |
+| `INSERT` | `status = 'PENDING'`, `attempt_count = 0`, `next_attempt_at >= created_at`, every `last_*` and `completed_at` NULL | `webhook_deliveries_created_pending` |
+| `UPDATE` changing `id`, `tenant_id`, `endpoint_id`, `event_id`, `event_type`, `body`, `created_at` | Refused | `webhook_deliveries_content_immutable` |
+| `OLD.status` in `SUCCEEDED`, `DEAD` | Any change refused | `webhook_deliveries_terminal` |
+| `OLD.status = 'CANCELLED'` | Only `last_attempt_at`, `last_response_status`, `last_failure` may change (recording the one in-flight attempt, API_SPEC §21.5.1); status and counters never | `webhook_deliveries_terminal` |
+| `OLD.status = 'PENDING'` | `NEW.attempt_count IN (OLD.attempt_count, OLD.attempt_count + 1)` | `webhook_deliveries_attempt_monotonic` |
+
+### 22.4 State machines (pure, `agentpay.events.webhook_delivery`; ADR-186)
+
+Endpoint: `ACTIVE → DISABLED` (disable). Delivery, with the conditional update that makes each
+transition safe under concurrency:
+
+| Transition | Who | Conditional update (fence) |
+| --- | --- | --- |
+| `— → PENDING` | Fan-out consumer | `INSERT ... ON CONFLICT ON CONSTRAINT webhook_deliveries_endpoint_event_key DO NOTHING` |
+| claim (`PENDING`, `attempt_count + 1`, lease) | Sender S1 | `... WHERE status = 'PENDING' AND next_attempt_at <= :now AND attempt_count < 8 ... FOR UPDATE SKIP LOCKED` |
+| `PENDING → SUCCEEDED` | Sender S3 | `WHERE id = :id AND status = 'PENDING' AND attempt_count = :claimed` |
+| `PENDING → PENDING` (retry scheduled) | Sender S3 | same fence, `attempt_count < 8` |
+| `PENDING → DEAD` | Sender S3 (8th failure), or S1 (8th claim's lease expired unrecorded) | same fence / `attempt_count = 8 AND next_attempt_at <= :now` |
+| `PENDING → CANCELLED` | Disable use case | `WHERE tenant_id = :t AND endpoint_id = :e AND status = 'PENDING'`, under the endpoint `FOR UPDATE` |
+| record on `CANCELLED` | Sender S3 | `WHERE id = :id AND status = 'CANCELLED' AND attempt_count = :claimed`, `last_*` only |
+
+Retry schedule after failed attempt n = 1…7 (API_SPEC §21.8.2): 30 s, 120 s, 600 s, 1,800 s,
+3,600 s, 10,800 s, 21,600 s, each multiplied by a uniform factor in [0.9, 1.1]. Code constants.
+
+### 22.5 Secret storage (ADR-179) and the `whsec_` backstops (ADR-180)
+
+**Encryption.** `secret_ciphertext = nonce (12 random bytes) || AESGCM(key).encrypt(nonce,
+plaintext, aad)` (ciphertext plus 16-byte tag), `plaintext` = the UTF-8 `whsec_...` string (49
+bytes), `aad = b"agentpay/webhook-secret/v1|" + tenant_id + b"|" + endpoint_id + b"|" + secret_id`
+(lower-case hyphenated UUID strings). The AAD binds a ciphertext to its tenant, endpoint and secret
+ID, so copying a ciphertext into another row, another tenant or the other secret column fails
+authentication; moving current → previous on rotation keeps the bytes valid because the AAD names
+the secret ID, not the column. Implemented in `infrastructure/webhook_secret_box.py` with
+`cryptography`'s `AESGCM`, behind the application port `WebhookSecretBox` (`seal(...)`,
+`open(...)`). The API process only seals; only the `webhook-sender` opens.
+
+**Key settings.** `AGENTPAY_WEBHOOK_ENCRYPTION_KEY` (base64url, exactly 32 bytes decoded) and
+`AGENTPAY_WEBHOOK_ENCRYPTION_KEY_ID` (`^[a-z0-9][a-z0-9-]{0,15}$`), the grant-key pattern (ADR-124)
+rather than one combined list. Both processes refuse to start if either is missing or malformed;
+in `hosted` a key equal to the local literal, the credential pepper or the grant key is refused.
+Messages name the setting and the rule, never a value. A previous-keys setting for re-encryption is
+deferred to M9 (OQ-M8-13); `secret_key_id` is stored now so that needs no migration.
+
+**Plaintext lifetime.** API: generated before `BEGIN`, sealed, returned once in the `201`, never
+logged; the response is not stored (no idempotency record, API_SPEC §21.2). Worker: opened per
+attempt, held in a local variable while signing, dropped; never logged, never in an exception or
+span.
+
+**`whsec_` backstops.** Every `CHECK` that refuses `agp_` and `grt_` today gains `AND <col> !~*
+'whsec_'`, drop-and-re-add under the same name in one `ALTER TABLE` per table (M5 step 6 pattern;
+`ADD CONSTRAINT` validates existing rows, so a stored `whsec_` value stops the upgrade loudly and
+nothing is rewritten): `tenants_name_no_credential`, `agents_name_no_credential`,
+`purchase_requests_purpose_valid`, `purchase_requests_description_valid`, `approvals_note_valid`,
+`audit_events_correlation_id_format`, `security_events_path_no_credential`,
+`security_events_correlation_id_format`, `idempotency_records_key_format`,
+`outbox_events_correlation_id_format`, `outbox_events_payload_valid`. The developer lists them from
+the catalogue (`pg_constraint` where the definition contains `grt_`) and the migration test asserts
+the two lists are equal, so none is missed.
+
+### 22.6 Transactions: API use cases (M8-06b)
+
+Every transaction `SET LOCAL lock_timeout = '2s'`. Secrets, secret IDs, endpoint IDs and
+ciphertexts are produced **before** `BEGIN` (CPU only; no network anywhere in these use cases).
+
+| # | Use case | Reads | Locks (in order) | Writes | Commits together |
+| --- | --- | --- | --- | --- | --- |
+| W-C | Create endpoint | — | none on existing rows; unique-index waits only | Insert with the lowest free slot (statement below); audit `webhook_endpoint.created` | endpoint + audit |
+| W-L | List / get / list deliveries | Tenant-scoped keyset reads | none | — | read-only |
+| W-D | Disable | Endpoint by `(tenant_id, id)` | endpoint `FOR UPDATE` → its `PENDING` deliveries (by the `UPDATE`) | Endpoint `DISABLED`, `disabled_at`, every secret column NULL; deliveries `CANCELLED`; audit with `cancelled_delivery_count` (only when it was `ACTIVE`) | endpoint + deliveries + audit |
+| W-R | Rotate secret | Endpoint by `(tenant_id, id)` | endpoint `FOR UPDATE` | Previous ← current (with `previous_secret_expires_at = now + 3,600 s`), current ← new; old previous discarded; audit `webhook_endpoint.secret_rotated` | endpoint + audit |
+
+W-C insert (one statement; `0` rows → `409 webhook_endpoint_limit_reached`):
+
+```sql
+INSERT INTO agentpay.webhook_endpoints
+  (id, tenant_id, url, event_types, status, slot, secret_id, secret_created_at,
+   secret_ciphertext, secret_key_id, created_at, updated_at)
+SELECT :id, :tenant_id, :url, :event_types, 'ACTIVE', s.slot, :secret_id, :now,
+       :ciphertext, :key_id, :now, :now
+  FROM generate_series(1, 10) AS s(slot)
+ WHERE NOT EXISTS (SELECT 1 FROM agentpay.webhook_endpoints e
+                    WHERE e.tenant_id = :tenant_id AND e.status = 'ACTIVE' AND e.slot = s.slot)
+ ORDER BY s.slot LIMIT 1
+RETURNING id;
+```
+
+Unique violation on `webhook_endpoints_active_url_key` → `409 webhook_endpoint_url_conflict`.
+Unique violation on `webhook_endpoints_active_slot_key` (a concurrent create committed the same
+slot) → roll back to a savepoint taken before the insert and run it again; each such conflict means
+one more committed `ACTIVE` endpoint, so after at most 10 retries the statement returns 0 rows and
+the limit answer is exact. A concurrent create of the same URL waits on the unique index and then
+gets the conflict. No tenant-row lock is needed (the app role has no `UPDATE` on `tenants`, so it
+could not take one: ADR-159).
+
+W-D, W-R: `SELECT ... FROM agentpay.webhook_endpoints WHERE tenant_id = :t AND id = :id FOR UPDATE`;
+no row → `404`. W-D on `DISABLED` → `200`, nothing written. W-R on `DISABLED` → `409
+webhook_endpoint_disabled`; `current_secret_id <> secret_id` → `409
+webhook_secret_rotation_conflict`. The representation's `previous_secret_expires_at` is projected
+as `null` once it is in the past (the expired ciphertext stays until the next rotate or disable and
+is never used, §22.7 S2).
+
+### 22.7 Transactions: fan-out and sender (M8-06c; ADR-182, ADR-186)
+
+Process `python -m apps.worker webhooks` (Compose service `webhook-sender`), as `agentpay_app`. It
+runs two loops in one process, as the execution worker does (ADR-143): the fan-out consumer and the
+attempt loop.
+
+**F — fan-out** (consumer `webhook-fanout`, group `webhook-fanout`, topics
+`agentpay.purchase-requests.v1` and `agentpay.executions.v1`; ADR-142 base unchanged; a type outside
+API_SPEC §21.6.1 is `ignored`). One transaction per message:
+
+1. `INSERT INTO agentpay.consumer_inbox ... ON CONFLICT DO NOTHING` (duplicate → rollback, commit offset).
+2. `SELECT id FROM agentpay.webhook_endpoints WHERE tenant_id = :envelope_tenant AND status =
+   'ACTIVE' AND :event_type = ANY(event_types) AND created_at <= :occurred_at ORDER BY id FOR SHARE`.
+   `FOR SHARE` serialises with W-D: a disable that commits first makes the re-checked row fail
+   `status = 'ACTIVE'`; a fan-out that commits first leaves a `PENDING` row that W-D then cancels
+   (WH-8). The app role holds column `UPDATE` on this table, which `FOR SHARE` requires.
+3. Body built once by `events.webhooks.build_body(envelope)` (whitelist projection, compact,
+   `ensure_ascii`, ≤ 8 KiB else raise → handler failure → DLQ `handler_failed`, a bug).
+4. One `INSERT ... ON CONFLICT ON CONSTRAINT webhook_deliveries_endpoint_event_key DO NOTHING` per
+   endpoint: `status 'PENDING'`, `attempt_count 0`, `next_attempt_at = created_at = :now`.
+5. `COMMIT`; then the consumer base commits the offset.
+
+Zero matching endpoints still commits the inbox row (so a redelivery is a cheap duplicate).
+
+**S — attempts** (loop every `WEBHOOK_POLL_INTERVAL_SECONDS`):
+
+- **S1 claim**, one transaction: (a) the expired-final-lease sweep `UPDATE ... SET status = 'DEAD',
+  next_attempt_at = NULL, completed_at = :now WHERE status = 'PENDING' AND attempt_count = 8 AND
+  next_attempt_at <= :now`; (b) the claim:
+
+  ```sql
+  WITH due AS (
+    SELECT id FROM agentpay.webhook_deliveries
+     WHERE status = 'PENDING' AND next_attempt_at <= :now AND attempt_count < 8
+     ORDER BY next_attempt_at, id LIMIT :batch          -- 20
+       FOR UPDATE SKIP LOCKED)
+  UPDATE agentpay.webhook_deliveries d
+     SET attempt_count = d.attempt_count + 1,
+         next_attempt_at = :now + make_interval(secs => :lease),   -- the lease
+         last_attempt_at = :now
+    FROM due WHERE d.id = due.id
+  RETURNING d.id, d.tenant_id, d.endpoint_id, d.event_id, d.attempt_count, d.body;
+  ```
+
+  (c) read the claimed rows' endpoints by `(tenant_id, id)` (no lock): `url`, `status`, current
+  and previous `secret_id`/ciphertext/key ID and `previous_secret_expires_at`. `COMMIT`.
+- **S2 send**, no transaction and no connection held: for each claimed row, on a bounded thread pool
+  (`WEBHOOK_SEND_CONCURRENCY`) so one slow receiver does not hold up the batch: skip with
+  `CANCELLED` handling if the endpoint read showed `DISABLED`; open the current secret (and the
+  previous one while `previous_secret_expires_at > now`); sign with a fresh timestamp (API_SPEC
+  §21.6.3); resolve and check addresses, connect pinned, `POST`, 10 s total, no redirects, no
+  environment proxy, read ≤ 1 KiB (ADR-187). Classify into `2xx` or a `last_failure` value.
+- **S3 record**, one short transaction per row with the fences of §22.4: success → `SUCCEEDED`,
+  `completed_at`, `last_response_status`, `last_failure = NULL`, `next_attempt_at = NULL`; failure
+  with `attempt_count < 8` → `next_attempt_at = :now + schedule[attempt_count]`; failure at 8 →
+  `DEAD`. Zero rows → retry the `CANCELLED` record form; zero again → fenced (re-claimed after the
+  lease), log at WARNING with the delivery ID only.
+
+The lease (`WEBHOOK_LEASE_SECONDS`, 30) exceeds the 10 s send timeout plus margin, so a live attempt
+is never re-claimed. A crash anywhere between S1 and S3 leaves the row `PENDING` with the lease as
+its due time; it is re-claimed after the lease and the same body is sent again (at least once).
+
+### 22.8 Privileges and retention
+
+```sql
+GRANT SELECT, INSERT ON agentpay.webhook_endpoints, agentpay.webhook_deliveries TO agentpay_app;
+GRANT UPDATE (status, updated_at, disabled_at, secret_id, secret_created_at, secret_ciphertext,
+              secret_key_id, previous_secret_id, previous_secret_ciphertext,
+              previous_secret_key_id, previous_secret_expires_at)
+      ON agentpay.webhook_endpoints TO agentpay_app;
+GRANT UPDATE (status, attempt_count, next_attempt_at, last_attempt_at, last_response_status,
+              last_failure, completed_at)
+      ON agentpay.webhook_deliveries TO agentpay_app;
+```
+
+| Table | SELECT | INSERT | UPDATE | DELETE |
+| --- | --- | --- | --- | --- |
+| `webhook_endpoints` | yes | yes | the eleven columns above | **no** |
+| `webhook_deliveries` | yes | yes | the seven columns above | **no** |
+
+No `agentpay_token_service` access. Retention: none in M8; delivery rows accumulate (one per
+event per subscribed endpoint, at most 10 endpoints). DM-32.
+
+### 22.9 Lock order from M8 (extends §20.12)
+
+`webhook_endpoints` then `webhook_deliveries`, after every purchase-path table and after
+`consumer_inbox`. No transaction locks a webhook row together with a purchase, reservation, grant
+or execution row, so the purchase-path order is unchanged.
+
+| Use case | Locks, in order |
+| --- | --- |
+| Fan-out F | inbox insert → endpoints `FOR SHARE` → delivery inserts (fresh) |
+| Disable W-D | endpoint `FOR UPDATE` → that endpoint's `PENDING` deliveries |
+| Rotate W-R | endpoint `FOR UPDATE` |
+| Create W-C | unique-index entries of the new row only |
+| Sender S1 | deliveries `SKIP LOCKED`; endpoints read without lock |
+| Sender S3 | one delivery row |
+
+S1 locks deliveries and only reads endpoints, while W-D locks the endpoint then deliveries: W-D may
+wait for an S1 batch (milliseconds) but S1 never waits for an endpoint lock, so no cycle exists.
+
+### 22.10 Migration (ADR-189)
+
+One revision `*_m8_webhooks.py`, `down_revision = "7d3e5a91c2b4"`, owned by M8-06a, in this order:
+
+1. `CREATE TABLE webhook_endpoints`, its three indexes, function and trigger.
+2. `CREATE TABLE webhook_deliveries`, its two indexes, function and trigger.
+3. The `whsec_` backstops (§22.5), one `ALTER TABLE` per table.
+4. `audit_events_resource_type_valid` widened with `webhook_endpoint`.
+5. Privileges (§22.8); `REVOKE EXECUTE ... FROM PUBLIC` on both new functions.
+
+`downgrade()` refuses (raises, nothing changed) while any `webhook_endpoints` row or any
+`audit_events` row with `resource_type = 'webhook_endpoint'` exists (locks both tables first);
+otherwise it reverses 5 → 1 and restores every M7 constraint definition exactly.
+`KNOWN_SCHEMA_REVISIONS` gains the revision; `agentpay.infrastructure.db.tables` mirrors both
+tables. Indexes are built inside the migration transaction (DM-15). No new role, so existing
+volumes need no bootstrap step.
+
+### 22.11 Audit catalogue addition (M8)
+
+| Action | Actor | Resource | `metadata` keys |
+| --- | --- | --- | --- |
+| `webhook_endpoint.created` | `human` | `webhook_endpoint` | `url_host`, `event_types`, `secret_id` |
+| `webhook_endpoint.secret_rotated` | `human` | `webhook_endpoint` | `secret_id`, `previous_secret_id`, `previous_secret_expires_at` |
+| `webhook_endpoint.disabled` | `human` | `webhook_endpoint` | `cancelled_delivery_count` |
+
+`webhook_endpoint` is not in `APPROVER_AUDIT_RESOURCE_TYPES` (ADR-167). `READ_METADATA_KEYS`
+(ADR-169) gains these keys. Delivery attempts are not audited (API_SPEC §21.11.2).
+
+### 22.12 Settings added in M8 (`AGENTPAY_` prefix unless stated)
+
+| Setting | Type, default, range | Used by |
+| --- | --- | --- |
+| `WEBHOOK_ENCRYPTION_KEY` | secret, base64url of 32 bytes; no default (local literal in Compose, `.env.example`, CI) | API (seal), `webhook-sender` (open) |
+| `WEBHOOK_ENCRYPTION_KEY_ID` | key-ID pattern; no default | same |
+| `WEBHOOK_LOCAL_HOSTS` | comma list of exact host names, default empty; non-empty refused in `hosted` | API, `webhook-sender` (API_SPEC §21.9.3) |
+| `WEBHOOK_POLL_INTERVAL_SECONDS` | `float`, 1.0, 0.05–60 | `webhook-sender` |
+| `WEBHOOK_LEASE_SECONDS` | `int`, 30, 15–600 (must exceed 10 + 5) | S1 |
+| `WEBHOOK_SEND_CONCURRENCY` | `int`, 8, 1–32 | S2 |
+| `WEBHOOK_RECEIVER_*` (no `AGENTPAY_` prefix) | bind, port, admin token | `apps/webhook_receiver` (ADR-188) |
+
+Contract numbers (8 attempts, schedule, 10 s timeout, 1 KiB read, 10 endpoints, 3,600 s overlap,
+8 KiB body) are code constants because API_SPEC §21 publishes them. Agent-runtime and LLM settings
+are AGENT_RUNTIME §4.8; they are read by `apps/agent_demo` only, never by the API or a worker.
+
+### 22.13 Metric families added in M8 (`observability/metrics.py`, M8-06c)
+
+| Name | Type, labels (closed sets) |
+| --- | --- |
+| `agentpay_webhook_deliveries_created_total` | counter |
+| `agentpay_webhook_attempts_total` | counter, `result` ∈ `succeeded` + the eight `last_failure` values |
+| `agentpay_webhook_deliveries_completed_total` | counter, `status` ∈ `SUCCEEDED`, `DEAD`, `CANCELLED` |
+| `agentpay_webhook_pending_deliveries` | gauge |
+| `agentpay_webhook_oldest_pending_age_seconds` | gauge (0 when none) |
+
+No tenant, endpoint, URL or host label. `CANCELLED` is counted by the API's disable (via the
+observed Unit of Work, ADR-152) or not at all; the developer picks one and documents it.
+
+### 22.14 Layer placement (M8; adds to §21.8)
+
+| Layer | M8 content |
+| --- | --- |
+| `agentpay.domain` | `credential_marker.py`: `whsec_` joins `SECRET_PREFIXES` (ADR-180) |
+| `agentpay.policy` | Allowed-merchant projection rule (§22.1) |
+| `agentpay.events` (pure) | `webhooks.py` (catalogue subset, `build_body` projections, `sign`/header format, dual signatures), `webhook_targets.py` (URL syntax, normalisation, registration policy, the `address` rule shared with send time), `webhook_delivery.py` (states, fences as data, schedule with jitter as a pure function of a supplied random value, failure codes) |
+| `agentpay.audit` | Three actions, `webhook_endpoint` resource type, metadata allow-lists |
+| `agentpay.application` | `list_allowed_merchants.py`; `register_webhook_endpoint.py`, `list_webhook_endpoints.py`, `disable_webhook_endpoint.py`, `rotate_webhook_secret.py`, `list_webhook_deliveries.py`; `handle_webhook_fanout.py`; `deliver_webhooks.py` (S1–S3 over a `WebhookDeliveryStore` port, a `WebhookSender` port and the `WebhookSecretBox` port); repository protocol `WebhookEndpointRepository` |
+| `agentpay.infrastructure` | `db/tables.py`; `db/repositories.py` (endpoints); `db/webhook_delivery_store.py` (F, S1, S3, gauges); `webhook_secret_box.py` (AES-GCM, key settings); `webhook_client.py` (resolver, address check, pinned `httpx2` connection, no redirects, `trust_env=False`); `settings.py` |
+| `apps/api` | `routers/webhook_endpoints.py`, `webhook_schemas.py`, `routers/agents.py` (allowed merchants), `rate_limits.py`, `app.py`, `services.py` |
+| `apps/worker` | `webhooks.py` (role `webhooks`), `__main__.py` |
+| `apps/webhook_receiver` | Reference receiver (ADR-188); imports nothing from `agentpay` |
+| `agentpay.agent_runtime`, `apps/agent_demo` | No database access (ADR-183) |
+
+### 22.15 Open items (M8)
+
+| # | Item | Handling |
+| --- | --- | --- |
+| DM-32 | `webhook_deliveries` has no retention (no `DELETE` for the app role) | Portfolio volume is small; a purge of terminal rows older than N days needs an ADR and a `DELETE` grant (M9 or later) |
+| DM-33 | Fan-out depends on the broker; with Redpanda down, deliveries are created late (the outbox keeps every event) | Accepted (ADR-182); no outbox-table fallback reader |
+| DM-34 | An expired previous-secret ciphertext stays in the row until the next rotate or disable | Never used after expiry (S2 checks the time); clearing it would need a sweeper with no other use |
+| DM-35 | Encryption-key rotation (re-sealing rows under a new key ID) is not built | M9 (OQ-M8-13); `secret_key_id` already stored |
+| DM-36 | `last_attempt_at` is the claim instant, not the response instant | Within 10 s; documented for the deliveries read |

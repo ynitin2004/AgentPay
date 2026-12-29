@@ -159,7 +159,11 @@ describe("AuditTimelineView: approver restriction (§19.1a)", () => {
   it("offers a tenant admin every type and no restriction line", async () => {
     signIn(["tenant_admin", "approver"], () => json(page([])));
     renderTimeline();
-    expect(within(screen.getByLabelText("Resource type")).getAllByRole("option")).toHaveLength(10);
+    const adminValues = within(screen.getByLabelText("Resource type"))
+      .getAllByRole("option")
+      .map((option) => (option as HTMLOptionElement).value);
+    expect(adminValues).toHaveLength(11);
+    expect(adminValues).toContain("webhook_endpoint");
     expect(screen.queryByText(/You see purchase and budget hold events only/)).toBeNull();
     await screen.findByText("No audit events match these filters.");
   });

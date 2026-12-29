@@ -61,6 +61,9 @@ ALL_TABLES = (
     # DATA_MODEL §20.3 (M6-02a)
     "outbox_events",
     "consumer_inbox",
+    # DATA_MODEL §22.3 (M8-06a)
+    "webhook_endpoints",
+    "webhook_deliveries",
 )
 EVENT_TABLES = ("audit_events", "security_events")
 
@@ -251,6 +254,25 @@ NULLABLE: dict[str, set[str]] = {
     # DATA_MODEL §20.3: set by M6-07 / a failed delivery / the ack only.
     "outbox_events": {"trace_context", "last_error_code", "published_at"},
     "consumer_inbox": set(),
+    # DATA_MODEL §22.3: the secret material is NULL once DISABLED; the previous secret exists
+    # only during a rotation's overlap.
+    "webhook_endpoints": {
+        "secret_ciphertext",
+        "secret_key_id",
+        "previous_secret_id",
+        "previous_secret_ciphertext",
+        "previous_secret_key_id",
+        "previous_secret_expires_at",
+        "disabled_at",
+    },
+    # DATA_MODEL §22.3: attempt and outcome columns.
+    "webhook_deliveries": {
+        "next_attempt_at",
+        "last_attempt_at",
+        "last_response_status",
+        "last_failure",
+        "completed_at",
+    },
 }
 
 
@@ -391,25 +413,71 @@ def test_every_required_column_rejects_an_explicit_null(
             "event_type": "execution.requested",
             "processed_at": NOW,
         },
+        "webhook_endpoints": {
+            "id": _id(),
+            "tenant_id": tenant.tenant_id,
+            "url": "https://hooks.example.test/agentpay",
+            "event_types": ["purchase_request.approved"],
+            "status": "ACTIVE",
+            "slot": 1,
+            "secret_id": _id(),
+            "secret_created_at": NOW,
+            "secret_ciphertext": b"\x01" * 60,
+            "secret_key_id": "local",
+            "created_at": NOW,
+            "updated_at": NOW,
+        },
+        "webhook_deliveries": {
+            "id": _id(),
+            "tenant_id": tenant.tenant_id,
+            "endpoint_id": _id(),
+            "event_id": _id(),
+            "event_type": "purchase_request.approved",
+            "body": "{}",
+            "status": "PENDING",
+            "attempt_count": 0,
+            "next_attempt_at": NOW,
+            "created_at": NOW,
+        },
     }
 
+    # The M8 BEFORE INSERT triggers (DATA_MODEL §22.3, WH-3/WH-7) refuse a row not created
+    # ACTIVE / PENDING-and-unattempted before NOT NULL is evaluated, so a NULL in these columns
+    # is refused by the trigger's named check; test_exactly_the_data_model_columns_are_nullable
+    # proves the NOT NULL itself is declared.
+    refused_by_creation_trigger = {
+        ("webhook_endpoints", "status"): "webhook_endpoints_created_active",
+        ("webhook_deliveries", "status"): "webhook_deliveries_created_pending",
+        ("webhook_deliveries", "attempt_count"): "webhook_deliveries_created_pending",
+    }
+    trigger_probed: set[tuple[str, str]] = set()
     checked = 0
     for table, column in migrator.execute(_REQUIRED_COLUMNS, (SCHEMA,)).fetchall():
         row = dict(valid[table])
         row[column] = None  # also overrides a column DEFAULT (platform_admin, metadata, ...)
+        trigger_constraint = refused_by_creation_trigger.get((table, column))
+        if trigger_constraint is not None:
+            with pytest.raises(errors.CheckViolation) as refused, conn.transaction():
+                _insert(conn, table, row)
+            assert refused.value.diag.constraint_name == trigger_constraint, (table, column)
+            trigger_probed.add((table, column))
+            checked += 1
+            continue
         with pytest.raises(errors.NotNullViolation) as caught, conn.transaction():
             _insert(conn, table, row)
         assert caught.value.diag.column_name == column, (table, column)
         checked += 1
+    assert trigger_probed == set(refused_by_creation_trigger)
     # 57 columns in DATA_MODEL §3, 15 of them nullable; 51 in §16.3, 6 of them nullable;
     # 21 in §17.3, 1 of them nullable. M4 (§18.3): §16.3 tables gain 2 columns, both nullable,
     # and idempotency_records.agent_id becomes nullable; approvals has 12, 4 of them nullable.
     # M5 (§19.3): authorization_grants has 15, 2 of them nullable; execution_attempts has 20,
     # 6 of them nullable. M6 (§20.3): outbox_events has 15, 3 of them nullable; consumer_inbox
-    # has 4, none nullable.
+    # has 4, none nullable. M8 (§22.3): webhook_endpoints has 17, 7 of them nullable;
+    # webhook_deliveries has 14, 5 of them nullable.
     assert checked == (
         (57 - 15) + ((51 + 2) - (6 + 3)) + (21 - 1) + (12 - 4) + (15 - 2) + (20 - 6)
-        + (15 - 3) + 4
+        + (15 - 3) + 4 + (17 - 7) + (14 - 5)
     )  # fmt: skip
 
 

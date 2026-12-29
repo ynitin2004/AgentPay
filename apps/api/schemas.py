@@ -1,4 +1,4 @@
-"""Transport schemas of the tenant and agent endpoints (API_SPEC §6.3-§6.9).
+"""Transport schemas of the tenant and agent endpoints (API_SPEC §6.3-§6.9, §20.4).
 
 Request models check transport shape only: strict JSON types and no unknown field (``422
 validation_error``). The rules (name, scopes, lifetime, status transitions) belong to
@@ -177,3 +177,10 @@ class RotatedAgentResponse(_AgentFields):
 class AgentListResponse(_Response):
     data: list[AgentResponse]
     next_cursor: str | None
+
+
+class AllowedMerchantsResponse(_Response):
+    """``200`` of ``GET /v1/agents/me/allowed-merchants`` (API_SPEC §20.4): merchant IDs only,
+    sorted ascending. No limit, threshold, currency, blocked list, expiry or version."""
+
+    merchant_ids: list[str]

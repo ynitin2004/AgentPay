@@ -1,9 +1,14 @@
 """Agent endpoints under ``/v1/agents`` (API_SPEC §6.4-§6.10).
 
-``GET /v1/agents/me`` is the agent endpoint (M1-05). The others are for a human with
-``tenant_admin`` in its tenant (M1-06): the tenant always comes from the caller's context,
-never from the request. ``/me`` is declared before ``/{agent_id}`` so it is never read as an
-agent ID.
+``GET /v1/agents/me`` is the agent endpoint (M1-05), and ``GET /v1/agents/me/allowed-merchants``
+the agent's own allow-list (M8-02c, API_SPEC §20.4, ADR-173): agent credential with
+``purchase:create`` only, no body and no query parameter, merchant IDs only, ``Cache-Control:
+no-store``. Tenant and agent come from the credential; the route takes nothing that could name
+another agent, and no ``/v1/agents/{agent_id}/allowed-merchants`` exists.
+
+The others are for a human with ``tenant_admin`` in its tenant (M1-06): the tenant always comes
+from the caller's context, never from the request. ``/me`` and ``/me/allowed-merchants`` are
+declared before ``/{agent_id}`` so they are never read as an agent ID.
 
 Each handler validates transport input and calls one use case. ``agent_id`` is taken as text
 and parsed after the body and query checks: a malformed ID is a ``404`` like an unknown one
@@ -20,7 +25,7 @@ from typing import Annotated, Any, NoReturn
 from fastapi import APIRouter, Depends, Response
 from pydantic import BaseModel, ConfigDict
 
-from agentpay.application.context import AdminContext
+from agentpay.application.context import AdminContext, AgentContext
 from agentpay.application.errors import AgentNotFoundError, ApplicationError
 from agentpay.application.list_agents import MAX_PAGE_SIZE, MIN_PAGE_SIZE
 from agentpay.application.record_rejection import canonical_uuid
@@ -51,13 +56,14 @@ from apps.api.request_input import (
 from apps.api.schemas import (
     AgentListResponse,
     AgentResponse,
+    AllowedMerchantsResponse,
     IssuedAgentResponse,
     RegisterAgentRequest,
     RotateCredentialRequest,
     RotatedAgentResponse,
     UpdateAgentRequest,
 )
-from apps.api.services import IdentityAdminServices
+from apps.api.services import IdentityAdminServices, PolicyServices
 from apps.api.use_case_errors import (
     INPUT_RULE_ERRORS,
     conflict_problem,
@@ -122,11 +128,27 @@ def agents_router(
     authenticated_agent: Callable[..., AgentPrincipal],
     tenant_admin: Callable[..., AdminContext],
     services: IdentityAdminServices | None,
+    allow_list_agent: Callable[..., AgentContext],
+    policies: PolicyServices | None,
 ) -> APIRouter:
     """``services`` is ``None`` only in an application built without identity wiring, whose
-    ``tenant_admin`` dependency fails closed (``503``) before any handler runs."""
+    ``tenant_admin`` dependency fails closed (``503``) before any handler runs; likewise
+    ``policies`` and ``allow_list_agent`` (an agent with ``purchase:create``)."""
     router = APIRouter(prefix="/v1/agents", tags=["agents"])
     record = None if services is None else services.record_rejection
+
+    def wired_policies() -> PolicyServices:
+        if policies is None:  # pragma: no cover - unreachable behind the fail-closed access
+            raise RuntimeError("policy services are not wired")
+        return policies
+
+    # No query field: tenant_id / agent_id are 422 forbidden_field (R18), anything else 422
+    # validation_error (API_SPEC §20.4).
+    allow_list_input = admin_input(
+        allow_list_agent,
+        InputRules(BodyRule.IGNORED),
+        None if policies is None else policies.record_rejection,
+    )
 
     def wired() -> IdentityAdminServices:
         if services is None:  # pragma: no cover - unreachable behind the fail-closed access
@@ -243,6 +265,24 @@ def agents_router(
                 expires_at=audit_timestamp(principal.expires_at),
             ),
         )
+
+    @router.get(
+        "/me/allowed-merchants",
+        summary="Merchant IDs the calling agent's current policy allows (a hint, not a check).",
+        responses={
+            401: {"description": "Missing or unusable credential", **_PROBLEM},
+            403: {"description": "Not an agent with purchase:create", **_PROBLEM},
+            422: {"description": "Any query parameter", **_PROBLEM},
+            503: {"description": "Authentication cannot complete", **_PROBLEM},
+        },
+    )
+    def list_allowed_merchants(
+        given: Annotated[AdminRequest[AgentContext], Depends(allow_list_input)],
+        response: Response,
+    ) -> AllowedMerchantsResponse:
+        merchant_ids = wired_policies().list_allowed_merchants(given.caller)
+        response.headers["Cache-Control"] = "no-store"
+        return AllowedMerchantsResponse(merchant_ids=list(merchant_ids))
 
     @router.get(
         "/{agent_id}",

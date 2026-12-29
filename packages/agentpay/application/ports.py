@@ -113,3 +113,46 @@ class RejectionRecordFailureCounter(Protocol):
         """Count one rejection record lost in its own transaction while the ``4xx`` stood;
         called after the write has failed and rolled back."""
         ...
+
+
+# ---- M8 webhook signing secrets (ADR-179, DATA_MODEL §22.5) ----
+
+
+class SealedWebhookSecret(Protocol):
+    """What an endpoint row stores for one secret: ``nonce || ciphertext || tag`` and the
+    encryption key ID. Never the plaintext."""
+
+    @property
+    def ciphertext(self) -> bytes: ...
+
+    @property
+    def key_id(self) -> str: ...
+
+
+class WebhookSecretBox(Protocol):
+    """AES-256-GCM with the AAD bound to tenant, endpoint and secret ID
+    (``agentpay.infrastructure.webhook_secret_box``). The API process only seals; only the
+    ``webhook-sender`` opens (ADR-179)."""
+
+    def seal(
+        self, *, tenant_id: uuid.UUID, endpoint_id: uuid.UUID, secret_id: uuid.UUID, secret: Secret
+    ) -> SealedWebhookSecret: ...
+
+    def open(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        endpoint_id: uuid.UUID,
+        secret_id: uuid.UUID,
+        ciphertext: bytes,
+        key_id: str,
+    ) -> Secret:
+        """The plaintext, or an error when the key ID is not loaded or the ciphertext does not
+        authenticate for this row. Never unauthenticated bytes."""
+        ...
+
+
+class SigningSecretGenerator(Protocol):
+    def new_signing_secret(self) -> Secret:
+        """``whsec_`` and 43 base64url characters from the OS CSPRNG (API_SPEC §21.9.1)."""
+        ...

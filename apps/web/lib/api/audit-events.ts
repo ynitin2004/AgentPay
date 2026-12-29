@@ -132,6 +132,7 @@ export const AUDIT_RESOURCE_TYPES: readonly AuditResourceType[] = [
   "spending_reservation",
   "authorization_grant",
   "execution_attempt",
+  "webhook_endpoint",
 ];
 
 /**

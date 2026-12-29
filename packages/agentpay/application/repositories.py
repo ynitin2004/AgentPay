@@ -29,6 +29,7 @@ from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.reservation import ReservationStatus
 from agentpay.events.catalogue import AggregateType, EventType, Topic
 from agentpay.events.payloads import JsonValue
+from agentpay.events.webhook_delivery import DeliveryStatus, EndpointStatus
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import RevocationReason, StoredCredential
 from agentpay.identity.principals import Role
@@ -333,6 +334,17 @@ class PolicyVersionRow:
         return f"PolicyVersionRow(id={self.id!s}, version={self.version})"
 
 
+@dataclass(frozen=True, slots=True)
+class AllowListSourceRow:
+    """What the allowed-merchants read needs (DATA_MODEL §22.1): the agent's status and, from
+    its current version, the allow-list and expiry. ``allowed_merchants`` and ``valid_until``
+    are ``None`` when the agent has no version; nothing else of the version is selected."""
+
+    agent_status: AgentStatus
+    allowed_merchants: tuple[str, ...] | None
+    valid_until: datetime | None
+
+
 class SpendingPolicyRepository(Protocol):
     """``spending_policies``: the per-agent serialisation point of a policy ``PUT`` (§16.9).
     Nothing deletes a policy; only ``current_version`` and ``updated_at`` ever change."""
@@ -366,6 +378,13 @@ class PolicyVersionRepository(Protocol):
     def current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> PolicyVersionRow | None:
         """The version ``spending_policies.current_version`` points at; ``None`` if the agent
         has no policy."""
+        ...
+
+    def current_allow_list(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID
+    ) -> AllowListSourceRow | None:
+        """One unlocked statement (DATA_MODEL §22.1): the agent left-joined to the version
+        ``current`` returns. ``None`` if the agent is not in the tenant."""
         ...
 
     def list_versions(
@@ -1209,3 +1228,138 @@ class SettledExecution:
     status: ExecutionStatus
     attempt_count: int
     last_error_code: AttemptErrorCode | None
+
+
+# ---- M8 webhook endpoints (DATA_MODEL §22.3, §22.6; ADR-185) ----
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookEndpointRow:
+    """An endpoint as the API reads it: never a ciphertext or key ID, and never the previous
+    secret's ID beyond what the use cases need for the audit row."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    url: str
+    event_types: tuple[str, ...]
+    status: EndpointStatus
+    secret_id: uuid.UUID
+    secret_created_at: datetime
+    previous_secret_id: uuid.UUID | None
+    previous_secret_expires_at: datetime | None
+    created_at: datetime
+    updated_at: datetime
+    disabled_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class NewWebhookEndpoint:
+    """The W-C insert: an ``ACTIVE`` endpoint with its sealed first secret. The slot is chosen
+    by the repository (the lowest free one)."""
+
+    id: uuid.UUID
+    tenant_id: uuid.UUID
+    url: str
+    event_types: tuple[str, ...]
+    secret_id: uuid.UUID
+    secret_ciphertext: bytes
+    secret_key_id: str
+    created_at: datetime
+
+    def __repr__(self) -> str:
+        return f"NewWebhookEndpoint(id={self.id!r}, tenant_id={self.tenant_id!r})"
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookSecretRotation:
+    """The W-R update: the current secret becomes the previous one until
+    ``previous_secret_expires_at``; the new sealed secret becomes current."""
+
+    expected_secret_id: uuid.UUID
+    new_secret_id: uuid.UUID
+    new_secret_ciphertext: bytes
+    new_secret_key_id: str
+    previous_secret_expires_at: datetime
+    rotated_at: datetime
+
+    def __repr__(self) -> str:
+        return (
+            f"WebhookSecretRotation(expected_secret_id={self.expected_secret_id!r},"
+            f" new_secret_id={self.new_secret_id!r})"
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WebhookDeliveryRow:
+    """A delivery as ``GET .../deliveries`` shows it (API_SPEC §21.4.3): no body, headers,
+    signature or address."""
+
+    id: uuid.UUID
+    event_id: uuid.UUID
+    event_type: str
+    status: DeliveryStatus
+    attempt_count: int
+    created_at: datetime
+    last_attempt_at: datetime | None
+    next_attempt_at: datetime | None
+    last_response_status: int | None
+    last_failure: str | None
+    completed_at: datetime | None
+
+
+class WebhookEndpointRepository(Protocol):
+    """``webhook_endpoints`` and the endpoint-scoped reads and cancels of
+    ``webhook_deliveries``. Lock order: endpoint, then its deliveries (DATA_MODEL §22.9)."""
+
+    def add(self, endpoint: NewWebhookEndpoint) -> int | None:
+        """Insert with the lowest free slot; the slot taken, or ``None`` when the tenant has
+        ``MAX_ACTIVE_ENDPOINTS`` ``ACTIVE`` endpoints. A concurrent create that took the same
+        slot is retried under a savepoint. Raises ``WebhookEndpointUrlConflictError``."""
+        ...
+
+    def get(self, tenant_id: uuid.UUID, endpoint_id: uuid.UUID) -> WebhookEndpointRow | None: ...
+
+    def lock(self, tenant_id: uuid.UUID, endpoint_id: uuid.UUID) -> WebhookEndpointRow | None:
+        """``SELECT ... FOR UPDATE`` (W-D, W-R)."""
+        ...
+
+    def list_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        status: EndpointStatus | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[WebhookEndpointRow]:
+        """Newest first by ``(created_at, id)``, strictly after ``after``."""
+        ...
+
+    def disable(self, tenant_id: uuid.UUID, endpoint_id: uuid.UUID, now: datetime) -> bool:
+        """``ACTIVE -> DISABLED`` and every secret column cleared (WH-3). ``False`` if the row
+        was not ``ACTIVE``."""
+        ...
+
+    def rotate_secret(
+        self, tenant_id: uuid.UUID, endpoint_id: uuid.UUID, rotation: WebhookSecretRotation
+    ) -> bool:
+        """Fenced on ``ACTIVE`` and the expected current secret ID. ``False`` if either moved."""
+        ...
+
+    def cancel_pending_deliveries(
+        self, tenant_id: uuid.UUID, endpoint_id: uuid.UUID, now: datetime
+    ) -> int:
+        """Every ``PENDING`` delivery of the endpoint ``-> CANCELLED``; the count."""
+        ...
+
+    def list_deliveries(
+        self,
+        tenant_id: uuid.UUID,
+        endpoint_id: uuid.UUID,
+        *,
+        status: DeliveryStatus | None,
+        event_type: str | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[WebhookDeliveryRow]:
+        """Newest first by ``(created_at, id)``, strictly after ``after``."""
+        ...

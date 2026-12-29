@@ -29,6 +29,7 @@ from agentpay.application.errors import (
     PolicyVersionConflictError,
     RevokedRowUpdateError,
     TenantNameConflictError,
+    WebhookEndpointUrlConflictError,
 )
 from agentpay.application.purchase_views import (
     ApprovalView,
@@ -41,6 +42,7 @@ from agentpay.application.purchase_views import (
 from agentpay.application.repositories import (
     AgentRow,
     AgentWithCredential,
+    AllowListSourceRow,
     ApprovalRow,
     AuditEventRow,
     BudgetBucketRow,
@@ -56,6 +58,7 @@ from agentpay.application.repositories import (
     IdempotencyRecordRow,
     LockedGrant,
     LockedPurchaseRequest,
+    NewWebhookEndpoint,
     OutboxEventRow,
     PolicyLimitRow,
     PolicyVersionRow,
@@ -65,6 +68,9 @@ from agentpay.application.repositories import (
     SpendingReservationRow,
     TenantMembershipRow,
     TenantRow,
+    WebhookDeliveryRow,
+    WebhookEndpointRow,
+    WebhookSecretRotation,
 )
 from agentpay.audit.actions import ResourceType
 from agentpay.audit.records import AuditRecord, SecurityEventRecord
@@ -74,6 +80,8 @@ from agentpay.domain.grant import GrantStatus
 from agentpay.domain.purchase import Decision, PurchaseStatus, ReasonCode
 from agentpay.domain.purchase import can_transition as purchase_can_transition
 from agentpay.domain.reservation import ReservationStatus
+from agentpay.events.webhook_delivery import DeliveryStatus, EndpointStatus
+from agentpay.events.webhooks import MAX_ACTIVE_ENDPOINTS
 from agentpay.identity.agents import AgentStatus
 from agentpay.identity.credentials import (
     LAST_USED_WRITE_INTERVAL,
@@ -102,6 +110,8 @@ from agentpay.infrastructure.db.tables import (
     spending_reservations,
     tenant_memberships,
     tenants,
+    webhook_deliveries,
+    webhook_endpoints,
 )
 from agentpay.observability.tracing import outgoing_trace_headers
 
@@ -711,6 +721,16 @@ _pv = policy_versions.c
 _pl = policy_limits.c
 
 
+def _is_current_version() -> sa.ColumnElement[bool]:
+    """The one definition of "current version" (DATA_MODEL §16.8): the version
+    ``spending_policies.current_version`` points at, within the policy's tenant."""
+    return sa.and_(
+        _pv.tenant_id == _sp.tenant_id,
+        _pv.policy_id == _sp.id,
+        _pv.version == _sp.current_version,
+    )
+
+
 class SqlSpendingPolicyRepository:
     """Implements ``agentpay.application.repositories.SpendingPolicyRepository``. The
     application role may update only ``current_version`` and ``updated_at`` (DATA_MODEL §16.4).
@@ -822,20 +842,35 @@ class SqlPolicyVersionRepository:
     def current(self, tenant_id: uuid.UUID, agent_id: uuid.UUID) -> PolicyVersionRow | None:
         statement = (
             sa.select(policy_versions)
-            .select_from(
-                policy_versions.join(
-                    spending_policies,
-                    sa.and_(
-                        _sp.id == _pv.policy_id,
-                        _sp.current_version == _pv.version,
-                        _sp.tenant_id == _pv.tenant_id,
-                    ),
-                )
-            )
+            .select_from(policy_versions.join(spending_policies, _is_current_version()))
             .where(_sp.tenant_id == tenant_id, _sp.agent_id == agent_id)
         )
         rows = self._with_limits(tenant_id, self._connection.execute(statement).mappings().all())
         return rows[0] if rows else None
+
+    def current_allow_list(
+        self, tenant_id: uuid.UUID, agent_id: uuid.UUID
+    ) -> AllowListSourceRow | None:
+        # DATA_MODEL §22.1: one statement, no lock, only the three columns the rule needs.
+        statement = (
+            sa.select(_a.status, _pv.allowed_merchants, _pv.valid_until)
+            .select_from(
+                agents.outerjoin(
+                    spending_policies,
+                    sa.and_(_sp.tenant_id == _a.tenant_id, _sp.agent_id == _a.id),
+                ).outerjoin(policy_versions, _is_current_version())
+            )
+            .where(_a.tenant_id == tenant_id, _a.id == agent_id)
+        )
+        row = self._connection.execute(statement).mappings().one_or_none()
+        if row is None:
+            return None
+        allowed = row["allowed_merchants"]
+        return AllowListSourceRow(
+            agent_status=AgentStatus(row["status"]),
+            allowed_merchants=None if allowed is None else tuple(allowed),
+            valid_until=row["valid_until"],
+        )
 
     def list_versions(
         self,
@@ -2503,3 +2538,292 @@ class SqlSecurityEventRepository:
                 correlation_id=record.correlation_id,
             )
         )
+
+
+# ---- M8 webhook endpoints (DATA_MODEL §22.3, §22.6; ADR-185) ----
+
+_w = webhook_endpoints.c
+_wd = webhook_deliveries.c
+
+_SLOT_TAKEN = "webhook_endpoints_active_slot_key"
+_URL_TAKEN = "webhook_endpoints_active_url_key"
+_ENDPOINT_READ_COLUMNS = (
+    _w.id,
+    _w.tenant_id,
+    _w.url,
+    _w.event_types,
+    _w.status,
+    _w.secret_id,
+    _w.secret_created_at,
+    _w.previous_secret_id,
+    _w.previous_secret_expires_at,
+    _w.created_at,
+    _w.updated_at,
+    _w.disabled_at,
+)
+"""Never a ciphertext or key ID: the API seals and never reads a secret back (ADR-179)."""
+
+
+def _webhook_endpoint_row(row: sa.RowMapping) -> WebhookEndpointRow:
+    return WebhookEndpointRow(
+        id=row["id"],
+        tenant_id=row["tenant_id"],
+        url=row["url"],
+        event_types=tuple(row["event_types"]),
+        status=EndpointStatus(row["status"]),
+        secret_id=row["secret_id"],
+        secret_created_at=row["secret_created_at"],
+        previous_secret_id=row["previous_secret_id"],
+        previous_secret_expires_at=row["previous_secret_expires_at"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        disabled_at=row["disabled_at"],
+    )
+
+
+def _webhook_delivery_row(row: sa.RowMapping) -> WebhookDeliveryRow:
+    return WebhookDeliveryRow(
+        id=row["id"],
+        event_id=row["event_id"],
+        event_type=row["event_type"],
+        status=DeliveryStatus(row["status"]),
+        attempt_count=row["attempt_count"],
+        created_at=row["created_at"],
+        last_attempt_at=row["last_attempt_at"],
+        next_attempt_at=row["next_attempt_at"],
+        last_response_status=row["last_response_status"],
+        last_failure=row["last_failure"],
+        completed_at=row["completed_at"],
+    )
+
+
+def _after(
+    created_at: sa.ColumnElement[datetime],
+    row_id: sa.ColumnElement[uuid.UUID],
+    after: tuple[datetime, uuid.UUID],
+) -> sa.ColumnElement[bool]:
+    after_created_at, after_id = after
+    return sa.tuple_(created_at, row_id) < sa.tuple_(
+        sa.literal(after_created_at, created_at.type), sa.literal(after_id, row_id.type)
+    )
+
+
+class SqlWebhookEndpointRepository:
+    """Implements ``agentpay.application.repositories.WebhookEndpointRepository``."""
+
+    def __init__(self, connection: sa.Connection) -> None:
+        self._connection = connection
+
+    def _insert_lowest_free_slot(self, endpoint: NewWebhookEndpoint) -> sa.Insert:
+        # DATA_MODEL §22.6 W-C: one statement; no row when every slot is held.
+        slots = (
+            sa.func.generate_series(1, MAX_ACTIVE_ENDPOINTS)
+            .table_valued("slot")
+            .render_derived(name="s")
+        )
+        held = webhook_endpoints.alias("e")
+        occupied = sa.exists().where(
+            held.c.tenant_id == endpoint.tenant_id,
+            held.c.status == EndpointStatus.ACTIVE.value,
+            held.c.slot == slots.c.slot,
+        )
+        values = sa.select(
+            sa.literal(endpoint.id, _w.id.type),
+            sa.literal(endpoint.tenant_id, _w.tenant_id.type),
+            sa.literal(endpoint.url, _w.url.type),
+            sa.literal(list(endpoint.event_types), _w.event_types.type),
+            sa.literal(EndpointStatus.ACTIVE.value, _w.status.type),
+            slots.c.slot,
+            sa.literal(endpoint.secret_id, _w.secret_id.type),
+            sa.literal(endpoint.created_at, _w.secret_created_at.type),
+            sa.literal(endpoint.secret_ciphertext, _w.secret_ciphertext.type),
+            sa.literal(endpoint.secret_key_id, _w.secret_key_id.type),
+            sa.literal(endpoint.created_at, _w.created_at.type),
+            sa.literal(endpoint.created_at, _w.updated_at.type),
+        )
+        values = values.select_from(slots).where(~occupied).order_by(slots.c.slot).limit(1)
+        return (
+            sa.insert(webhook_endpoints)
+            .from_select(
+                [
+                    "id",
+                    "tenant_id",
+                    "url",
+                    "event_types",
+                    "status",
+                    "slot",
+                    "secret_id",
+                    "secret_created_at",
+                    "secret_ciphertext",
+                    "secret_key_id",
+                    "created_at",
+                    "updated_at",
+                ],
+                values,
+            )
+            .returning(_w.slot)
+        )
+
+    def add(self, endpoint: NewWebhookEndpoint) -> int | None:
+        statement = self._insert_lowest_free_slot(endpoint)
+        # Each slot conflict means one more committed ACTIVE endpoint, so after at most
+        # MAX_ACTIVE_ENDPOINTS retries the statement inserts nothing and the limit is exact.
+        for _ in range(MAX_ACTIVE_ENDPOINTS + 1):
+            try:
+                with self._connection.begin_nested():
+                    slot = self._connection.execute(statement).scalar_one_or_none()
+            except IntegrityError as error:
+                name = _constraint_name(error)
+                if name == _SLOT_TAKEN:
+                    continue
+                if name == _URL_TAKEN:
+                    raise WebhookEndpointUrlConflictError() from error
+                raise
+            return None if slot is None else int(slot)
+        raise InvariantViolationError("the slot retry did not converge")
+
+    def get(self, tenant_id: uuid.UUID, endpoint_id: uuid.UUID) -> WebhookEndpointRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(*_ENDPOINT_READ_COLUMNS).where(
+                    _w.tenant_id == tenant_id, _w.id == endpoint_id
+                )
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _webhook_endpoint_row(row)
+
+    def lock(self, tenant_id: uuid.UUID, endpoint_id: uuid.UUID) -> WebhookEndpointRow | None:
+        row = (
+            self._connection.execute(
+                sa.select(*_ENDPOINT_READ_COLUMNS)
+                .where(_w.tenant_id == tenant_id, _w.id == endpoint_id)
+                .with_for_update()
+            )
+            .mappings()
+            .one_or_none()
+        )
+        return None if row is None else _webhook_endpoint_row(row)
+
+    def list_page(
+        self,
+        tenant_id: uuid.UUID,
+        *,
+        status: EndpointStatus | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[WebhookEndpointRow]:
+        statement = sa.select(*_ENDPOINT_READ_COLUMNS).where(_w.tenant_id == tenant_id)
+        if status is not None:
+            statement = statement.where(_w.status == status.value)
+        if after is not None:
+            statement = statement.where(_after(_w.created_at, _w.id, after))
+        statement = statement.order_by(_w.created_at.desc(), _w.id.desc()).limit(limit)
+        rows = self._connection.execute(statement).mappings().all()
+        return [_webhook_endpoint_row(row) for row in rows]
+
+    def disable(self, tenant_id: uuid.UUID, endpoint_id: uuid.UUID, now: datetime) -> bool:
+        result = self._connection.execute(
+            sa.update(webhook_endpoints)
+            .where(
+                _w.tenant_id == tenant_id,
+                _w.id == endpoint_id,
+                _w.status == EndpointStatus.ACTIVE.value,
+            )
+            .values(
+                status=EndpointStatus.DISABLED.value,
+                disabled_at=now,
+                updated_at=now,
+                # WH-3: a disabled endpoint holds no secret material.
+                secret_ciphertext=None,
+                secret_key_id=None,
+                previous_secret_id=None,
+                previous_secret_ciphertext=None,
+                previous_secret_key_id=None,
+                previous_secret_expires_at=None,
+            )
+        )
+        return result.rowcount == 1
+
+    def rotate_secret(
+        self, tenant_id: uuid.UUID, endpoint_id: uuid.UUID, rotation: WebhookSecretRotation
+    ) -> bool:
+        # The SET expressions read the row before the update, so current moves to previous
+        # and the old previous is overwritten (discarded) in one statement.
+        result = self._connection.execute(
+            sa.update(webhook_endpoints)
+            .where(
+                _w.tenant_id == tenant_id,
+                _w.id == endpoint_id,
+                _w.status == EndpointStatus.ACTIVE.value,
+                _w.secret_id == rotation.expected_secret_id,
+            )
+            .values(
+                previous_secret_id=_w.secret_id,
+                previous_secret_ciphertext=_w.secret_ciphertext,
+                previous_secret_key_id=_w.secret_key_id,
+                previous_secret_expires_at=rotation.previous_secret_expires_at,
+                secret_id=rotation.new_secret_id,
+                secret_ciphertext=rotation.new_secret_ciphertext,
+                secret_key_id=rotation.new_secret_key_id,
+                secret_created_at=rotation.rotated_at,
+                updated_at=rotation.rotated_at,
+            )
+        )
+        return result.rowcount == 1
+
+    def cancel_pending_deliveries(
+        self, tenant_id: uuid.UUID, endpoint_id: uuid.UUID, now: datetime
+    ) -> int:
+        result = self._connection.execute(
+            sa.update(webhook_deliveries)
+            .where(
+                _wd.tenant_id == tenant_id,
+                _wd.endpoint_id == endpoint_id,
+                _wd.status == DeliveryStatus.PENDING.value,
+            )
+            .values(
+                status=DeliveryStatus.CANCELLED.value,
+                next_attempt_at=None,
+                # A delivery created by a worker clock slightly ahead of this one must still
+                # satisfy completed_at >= created_at.
+                completed_at=sa.func.greatest(
+                    sa.literal(now, _wd.completed_at.type), _wd.created_at
+                ),
+            )
+        )
+        return int(result.rowcount)
+
+    def list_deliveries(
+        self,
+        tenant_id: uuid.UUID,
+        endpoint_id: uuid.UUID,
+        *,
+        status: DeliveryStatus | None,
+        event_type: str | None,
+        after: tuple[datetime, uuid.UUID] | None,
+        limit: int,
+    ) -> list[WebhookDeliveryRow]:
+        statement = sa.select(
+            _wd.id,
+            _wd.event_id,
+            _wd.event_type,
+            _wd.status,
+            _wd.attempt_count,
+            _wd.created_at,
+            _wd.last_attempt_at,
+            _wd.next_attempt_at,
+            _wd.last_response_status,
+            _wd.last_failure,
+            _wd.completed_at,
+        ).where(_wd.tenant_id == tenant_id, _wd.endpoint_id == endpoint_id)
+        if status is not None:
+            statement = statement.where(_wd.status == status.value)
+        if event_type is not None:
+            statement = statement.where(_wd.event_type == event_type)
+        if after is not None:
+            statement = statement.where(_after(_wd.created_at, _wd.id, after))
+        statement = statement.order_by(_wd.created_at.desc(), _wd.id.desc()).limit(limit)
+        rows = self._connection.execute(statement).mappings().all()
+        return [_webhook_delivery_row(row) for row in rows]

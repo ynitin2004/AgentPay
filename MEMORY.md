@@ -29,14 +29,24 @@ Date every environment fact. Delete entries that stop being true; do not append 
   M6 (events, observability, recovery) merged (PR #7, 2026-12-28); `main` tagged `v0.1.0`. Report: `docs/reports/M6.md`.
   Observability profile: `make obs-up`; Grafana 3300, Prometheus 9390, Jaeger 16686, OTLP 4318.
   Benchmarks: `make bench-m6` (`scripts/bench_m6.py`).
-  M7 (approval console) on branch `m7/console` (2026-12-28); not merged until the user merges the PR.
+  M7 (approval console) merged (PR #8, `ee6910e`). Report: `docs/reports/M7.md`.
+  M8 (demo agent, LLM extraction, signed webhooks) on branch `m8/agent-runtime` (2026-12-28); not merged
+  until the user merges the PR. Report: `docs/reports/M8.md`. `make demo` (scripted, no key) ends with
+  verified signed webhooks; `make demo-llm` needs `AGENTPAY_LLM_API_KEY` in `.env` (user's OpenAI key,
+  `gpt-4o-mini`, small budget: tests never call it; the live check used 1 call). The API and the
+  webhook sender refuse to start without `AGENTPAY_WEBHOOK_ENCRYPTION_KEY`.
   Report: `docs/reports/M7.md`. Console in `apps/web` (Next.js, npm, runs on the host): `make web-install`,
   `web-lint`, `web-test`, `web-e2e`, `web-api` (re-export OpenAPI + regenerate types); dev server on
   127.0.0.1:3000, Playwright e2e on 3100; live suite `apps/web/e2e-live/` (see TESTING.md). Local sign-in:
   `make dev-auth-up` starts the `local`-profile dev token service on 127.0.0.1:8095 (ADR-164/172).
   **An existing local Postgres volume needs `make bootstrap-roles` once before the M7 migration**
   (role `agentpay_token_service`, ADR-166); otherwise `make up` stops at `migrate`.
-  Migrations head: `7d3e5a91c2b4` (M7: audit resource index, token-service column grants). M6 was `083e20abea67` (outbox_events, consumer_inbox, reconciliation exit). M5 was `3ce4f2d51d45` (grants, executions, nine-state requests,
+  Migrations head (branch `m8/agent-runtime`, M8-06a, 2026-12-28): `054dda388d6a` (M8:
+  `webhook_endpoints`, `webhook_deliveries`, `whsec_` backstops, audit resource type
+  `webhook_endpoint`; no new role, no bootstrap step). The webhook encryption key's local-only
+  literal is `LOCAL_ONLY_WEBHOOK_ENCRYPTION_KEY` in `infrastructure/settings.py` (also in
+  `compose.yaml`, `Makefile`, `.env.example`, CI; allowlisted in `.gitleaks.toml`).
+  M7 was `7d3e5a91c2b4` (audit resource index, token-service column grants). M6 was `083e20abea67` (outbox_events, consumer_inbox, reconciliation exit). M5 was `3ce4f2d51d45` (grants, executions, nine-state requests,
   scope backfill, `grt_` backstops, audit resource types `authorization_grant`/`execution_attempt`).
   M4 was `69a91957fb9a` (approvals, request
   `expires_at`, human idempotency records), M3 `f86fd9327d90`, M2 `f4472ce48603`. A worker process
@@ -52,8 +62,11 @@ Date every environment fact. Delete entries that stop being true; do not append 
   there: run `uv run pytest tests/integration tests/security` once (under the Docker lock) before
   pushing. CI failures are readable without sign-in as public annotations (ADR-078). The API process
   needs `AGENTPAY_CREDENTIAL_PEPPER`, `AGENTPAY_CREDENTIAL_PEPPER_ID`, the app-role
-  password and, from M5, `AGENTPAY_GRANT_HASH_KEY` / `AGENTPAY_GRANT_HASH_KEY_ID` to start
-  (local literals in `compose.yaml`, `Makefile`, `.env.example`, CI env). The execution worker
+  password, from M5 `AGENTPAY_GRANT_HASH_KEY` / `AGENTPAY_GRANT_HASH_KEY_ID`, and from M8-06b
+  `AGENTPAY_WEBHOOK_ENCRYPTION_KEY` (unpadded base64url of 32 bytes) /
+  `AGENTPAY_WEBHOOK_ENCRYPTION_KEY_ID` to start (local literals in `compose.yaml`, `Makefile`,
+  `.env.example`, CI env; the integration harness's `PostgresInstance.settings()` adds the
+  webhook literal). The execution worker
   needs the same grant-hash settings as the API.
 - The repository on GitHub is public: never commit local paths, account details, or secrets.
 
@@ -62,8 +75,8 @@ Date every environment fact. Delete entries that stop being true; do not append 
 - Compose project `agentpay` (`compose.yaml` at the root); volumes `agentpay_postgres-data`, `agentpay_redpanda-data`.
 - Images: `postgres:16.14-alpine`, `redis:7.4.12-alpine`, `redpandadata/redpanda:v26.3.2`, API on `python:3.12.16-slim`.
 - Memory limits: postgres 1 GiB, redis 256 MiB, redpanda 1.5 GiB (`--memory=1G --smp=1`), api 512 MiB,
-  worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB, outbox-publisher 256 MiB:
-  about 4.25 GiB in total (M6-15). One-shots `migrate` (256 MiB) and `redpanda-config` (128 MiB,
+  worker 256 MiB, merchant-simulator 256 MiB, execution-worker 256 MiB, outbox-publisher 256 MiB,
+  webhook-sender 256 MiB (M8-06c, `python -m apps.worker webhooks`): about 4.5 GiB in total. One-shots `migrate` (256 MiB) and `redpanda-config` (128 MiB,
   sets `auto_create_topics_enabled=false`) exit first. Profile `observability` adds 768 MiB (5 GiB).
 - Host ports, all on 127.0.0.1: **API 8080**, Postgres 5432, **Redis 6380**, Redpanda 9092,
   **merchant simulator 8090** (`SIMULATOR_PUBLISHED_PORT` overrides).
